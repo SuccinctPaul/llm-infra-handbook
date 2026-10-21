@@ -1,0 +1,166 @@
+---
+title: 深挖 · 推理 Kernel 优化
+description: GPU 执行模型、FlashAttention 的 tile 与 online softmax、GEMM/CUTLASS、融合算子、MoE GroupGEMM 与通信 kernel。
+sidebar_position: 2.7
+---
+
+# 深挖：推理 Kernel 优化
+
+> 本篇回答两个问题：引擎里的 kernel 在做什么？什么时候该自己写？
+
+## 1. GPU 执行模型速览
+
+| 概念 | 含义 | 对 kernel 的意义 |
+|---|---|---|
+| SM / warp | 执行单元 / 32 线程组 | 线程数应为 warp 整数倍；分支发散会串行化 |
+| Occupancy | 活跃 warp / 最大 warp | 决定能否用计算掩盖访存延迟 |
+| 内存层次 | 寄存器 → 共享内存 → L2 → HBM | 数据是瓶颈时，核心是**减少 HBM 访问次数** |
+| 合并访存 | 相邻线程访问相邻地址 | 非合并访问带宽可掉数倍（paged KV 的要点） |
+| Tensor Core | 矩阵乘专用单元 | 需满足对齐与布局（如 16 字节对齐）才能启用 |
+
+推理的真相：**decode 是带宽受限**，优化目标是"每个字节多做点事"，而非"多算"。
+
+## 2. FlashAttention：为什么快
+
+核心思想两条：
+
+```text
+1) 分块（tiling）：把 Q/K/V 切成小块放进共享内存，避免把 L×L 的注意力矩阵写回 HBM
+2) online softmax：流式更新 running max 与 running sum，保证单遍扫描即可得到精确结果
+```
+
+online softmax 递推（数值稳定的关键）：
+
+```text
+对新块 S_i：
+  m_new = max(m_old, rowmax(S_i))
+  l_new = exp(m_old − m_new) · l_old + rowsum(exp(S_i − m_new))
+  O_new = exp(m_old − m_new) · O_old + exp(S_i − m_new) · (P_i · V_i)
+```
+
+推理侧的变体：
+
+- **prefill**：标准 FlashAttention（compute-bound），长序列可 split-KV 并行；
+- **decode**：Q 长度为 1（GEMV 形态，memory-bound），需要 paged 版本按 block table gather K/V；
+- **paged 版要点**：block 内 token 连续 → 合并访存；block table 小 → 可常驻共享内存/L2；
+- **GQA 友好**：同一 KV 头被多个 Q 头复用，算术强度提升（见深挖·注意力第 3 节）。
+
+## 3. GEMM 与 CUTLASS
+
+```text
+标准 GEMM 优化套路：
+  分块（tile M×N×K）→ 共享内存 stage → 寄存器累加 → double buffering 掩盖加载延迟
+  → 向量化加载（128-bit）→ 避免 bank conflict（padding/swizzle）→ 写回合并
+```
+
+为什么手写 kernel 常比 cuBLAS/CUTLASS 慢：库里已经处理了
+
+1. 不同形状/对齐的 kernel 特化选择（heuristic）；
+2. swizzle 消除 bank conflict；
+3. 软件流水与异步拷贝（T4/A100+ 的 `cp.async`、Hopper 的 TMA）；
+4. split-k、stream-k 的负载均衡。
+
+**实践建议**：先用 CUTLASS/cuBLAS，profile 确认瓶颈后再定制；定制时只改最关键的那一个算子。
+
+### 3.1 后端选择：写 kernel 之前的"能力协商"
+
+本节讲的是**怎么把已经写好的 kernel 组合起来跑**，而不是自己写 kernel。现代引擎把每类计算都抽象为"后端注册表"，由引擎按配置自动挑选：
+
+```text
+attention 后端（部分）：
+  FLASH_ATTN(FA2/FA3/FA4) / FLASHINFER / FLASHMLA / TRITON_ATTN /
+  FLEX_ATTENTION / TRTLLM_RAGGED / ROCm AITER / CPU_ATTN
+
+挑选规则：优先级顺序遍历 → 逐个校验（dtype / KV dtype / block size /
+         head size / sink / 非因果 / DCP / 计算能力）→ 取第一个兼容者
+```
+
+**为什么这件事值得单独一节**：因为**同一个模型换一张卡、换一个 KV 精度、pin 一个 block_size，都可能让实际跑起来的 kernel 完全换人**，性能画像不能外推。手动指定 backend 时校验失败会直接报错（而不是静默回退），报错里的 `Reason` 列表就是诊断入口。
+
+同时要注意**特性之间的互斥**（如多 LoRA × 投机解码、池化模型 × 投机解码）——这是"参数明明合法却报错"的唯一来源。
+
+> 完整的后端优先级表、兼容性矩阵与排错决策树见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)。
+
+## 4. 融合算子（fusion）
+
+decode 的每一步由许多小算子组成，每次 kernel launch 都有固定开销，且中间结果往返 HBM。融合把这些合并：
+
+| 融合 | 收益 |
+|---|---|
+| MatMul + Bias + Activation | 省一次写回 + 一次读 |
+| RMSNorm + Residual | 同上 |
+| RoPE + QKV 投影 | 省一次 K/V 的往返 |
+| 量化（per-token scale）+ GEMM | 在 GEMM 内部完成缩放，避免单独一趟 |
+| Sampling（top-k/top-p + softmax） | 单次扫描完成（避免多次全量排序） |
+
+RMSNorm 融合示例（Triton，简化）：
+
+```python
+import torch, triton, triton.language as tl
+
+@triton.jit
+def fused_rmsnorm_silu(x_ptr, w_ptr, out_ptr, N, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < N
+    x = tl.load(x_ptr + row * N + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+    var = tl.sum(x * x, axis=0) / N
+    xhat = x * tl.rsqrt(var + eps)          # RMSNorm
+    y = xhat * w * tl.sigmoid(xhat * w)     # SwiGLU 的 SiLU 门控（示意）
+    tl.store(out_ptr + row * N + cols, y, mask=mask)
+
+# 调用：每行一个 program
+# fused_rmsnorm_silu[(rows,)](x, w, out, N, 1e-6, BLOCK=1024)
+```
+
+## 5. MoE 的专用 kernel
+
+MoE 层的关键不是矩阵乘本身，而是**路由带来的不规则性**：
+
+```text
+流程：router 计算 top-k → token 按专家分组（permutation / sort）
+     → 每个专家一个 GroupGEMM（形状各异）→ 反 permutation 还原顺序 → combine
+```
+
+- **GroupGEMM**：把"按专家分组后的 token 批"拼成一个大矩阵乘，提升算术强度；代价是需要专家权重常驻片上/寄存器；
+- **Wide-EP 的影响**：每卡专家数减少 → 权重加载压力下降 → GroupGEMM 可复用已加载权重 → 算术强度上升（第 9 章）；
+- **通信 kernel**：dispatch/combine 的 all-to-all 是 MoE 的命门；DeepEP 提供 high-throughput（大批）与 low-latency（小批、纯 RDMA）两种模式，二者不能在同一通信组共存——这是 PD 分离在 MoE 下的必然性来源。
+
+## 6. 通信 kernel 与 CUDA graph
+
+- all-reduce：ring（带宽最优）与 tree（延迟最优）两种拓扑，小消息用 tree；
+- all-to-all：MoE 专用，直接 RDMA 低延迟路径；
+- **CUDA graph 的坑**：动态 shape（如变化的专家数量/token 数）会让捕获的 graph 失效；大规模 EP 下需要自研 kernel 从显存读取通信大小（NVIDIA 在 NVL72 上的做法）；
+- 复用前提：kernel 形状稳定 → 这也是"固定 batch 桶"等技巧的动机。
+
+## 7. 优化流程（正确顺序）
+
+```text
+1) profile：Nsight Systems 看时间线与 gap，Nsight Compute 看单 kernel 的瓶颈类型
+2) roofline：判断 compute-bound 还是 memory-bound（用第 1.8 篇的工具箱）
+3) 换库/换后端：FlashAttention 后端、CUTLASS/cuBLAS、Triton 后端
+4) 融合：合并相邻小算子，减少 launch 与 HBM 往返
+5) 定制 kernel：只针对占比最高的 1–2 个算子
+6) 回归：在目标 batch/SLO 区间复测（不要只看单算子加速比）
+```
+
+## 8. 陷阱清单
+
+| 陷阱 | 表现 | 处置 |
+|---|---|---|
+| 非合并访存 | 带宽远低于峰值 | 保证 block 内连续、对齐 128-bit |
+| bank conflict | 共享内存吞吐掉数倍 | padding / swizzle |
+| 占用率过低 | 延迟无法掩盖 | 减小寄存器/共享内存用量 |
+| 只看 FLOPs | 优化后无收益 | 先看 roofline，decode 看带宽 |
+| 动态 shape | CUDA graph 频繁重捕获 | 形状分桶、自研动态 kernel |
+| 精度不一致 | 输出分布漂移（影响投机解码） | 统一累加精度（FP32）与比较精度 |
+
+## 小结
+
+Kernel 优化的信条是：**先确认瓶颈类型，再动刀**。推理侧绝大多数收益来自"减少 HBM 访问"（融合、分页、复用），而不是"算得更快"。
+
+## 参考资料
+
+- [FlashAttention](https://arxiv.org/abs/2205.14135)
+- [CUTLASS](https://github.com/NVIDIA/cutlass)｜[Triton](https://triton-lang.org/)

@@ -1,0 +1,83 @@
+---
+title: 第 6 章 · 量化与压缩
+description: 数值格式谱系、量化粒度、PTQ/QAT 算法、MoE 专家量化趋势与 KV Cache 量化。
+sidebar_position: 1.6
+---
+
+# 第 6 章 量化与压缩
+
+## 功能概述
+
+- **定位**：量化是显存与带宽的最后杠杆。本章建立数值格式、粒度、算法的完整地图，并覆盖 MoE 量化的最新趋势。
+- **前置知识**：浮点表示基础。
+- **产出**：能为模型-硬件组合选择量化方案，并设计精度验收标准。
+
+## 核心内容
+
+### 6.1 数值格式谱系
+
+| 格式 | 位宽 | 硬件支持 | 典型用途 |
+|---|---|---|---|
+| FP16/BF16 | 16 | 全平台 | 默认推理精度 |
+| FP8 (E4M3/E5M2) | 8 | Hopper+、昇腾等 | 权重/激活/KV |
+| NVFP4 / FP4 | 4 | Blackwell+ | 权重（MoE 专家为主） |
+| INT8 | 8 | 全平台 | 权重/激活 |
+| INT4 (AWQ/GPTQ) | 4 | 全平台 | 权重 only |
+
+### 6.2 量化粒度
+
+per-tensor → per-token → per-group → per-channel，粒度越细精度越好、kernel 越复杂。MoE 场景下常见"专家低精度 + 注意力/dense 高精度"的混合策略（如专家 INT4/FP4、其余 FP8）。
+
+### 6.3 PTQ vs QAT
+
+- **PTQ**（训练后量化）：GPTQ（逐层误差补偿）、AWQ（激活感知）、SmoothQuant（激活平滑）、QuaRot（旋转消除离群值）；
+- **QAT**（量化感知训练）：质量最好但需训练资源，适合自有模型；
+- 生产默认 PTQ；验收不过再考虑 QAT。
+
+### 6.4 MoE 量化新趋势【前沿】
+
+专家承载 95%+ 的 MoE 权重，是量化的主战场：业界出现专家单独精度（如 FP4/NVFP4）而注意力与 dense 层保持 FP8 的做法；DeepSeek 等技术报告已出现独立的专家数据类型字段。量化从"模型级决策"变成"组件级决策"。
+
+### 6.5 KV Cache 量化
+
+FP8 KV Cache 近乎免费的显存减半（长上下文场景收益巨大），已是引擎默认可选项。
+
+### 6.6 精度保持与评估
+
+- 评估维度：困惑度、下游任务指标、业务 A/B；
+- 验收标准应写进部署流水线：量化版本 vs FP16 基线的任务指标差小于阈值才允许上线。
+
+## 配置与命令参考
+
+| 场景 | 配置示例 |
+|---|---|
+| AWQ 权重部署 | `vllm serve TheBloke/Llama-2-7B-AWQ --quantization awq` |
+| FP8 权重 | `vllm serve ... --quantization fp8` |
+| FP8 KV Cache | `--kv-cache-dtype fp8` |
+| NVFP4（Blackwell） | `--quantization nvfp4`（以官方文档为准） |
+
+## 使用示例：量化精度验收脚本
+
+```python
+# 伪代码：量化版本与 FP16 基线的任务指标对比（接入自有评测集）
+def evaluate(checkpoint, eval_set):
+    engine = load_engine(checkpoint)
+    scores = [score(engine.generate(prompt), ref) for prompt, ref in eval_set]
+    return sum(scores) / len(scores)
+
+baseline = evaluate("Qwen2.5-7B-Instruct-fp16", eval_set)
+awq = evaluate("Qwen2.5-7B-Instruct-awq", eval_set)
+drop = (baseline - awq) / baseline
+print(f"相对掉点: {drop:.2%}")          # 验收阈值示例：小于 2% 允许上线
+assert drop < 0.02, "量化掉点超限，回退或改用 QAT"
+```
+
+## 小结
+
+量化的本质是用精度换显存与带宽。在推理经济学里，这是一笔通常划算的交易——但必须用数据证明"划算"，而不是假设。
+
+## 参考资料
+
+- [GPTQ: Accurate Post-Training Quantization](https://arxiv.org/abs/2210.17323)
+- [AWQ: Activation-aware Weight Quantization](https://arxiv.org/abs/2306.00978)
+- [SmoothQuant: Accurate and Efficient Post-Training Quantization](https://arxiv.org/abs/2211.10438)

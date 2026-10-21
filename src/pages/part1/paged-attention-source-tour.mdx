@@ -1,0 +1,140 @@
+---
+title: 深挖 · PagedAttention 源码走读
+description: vLLM V1 BlockPool/KVCacheManager 与 SGLang RadixCache 的源码级走读、命中率实验与调优参数。
+sidebar_position: 1.9
+---
+
+# 深挖：PagedAttention 源码走读
+
+> 本篇面向需要改引擎或排查显存问题的读者。路径与类名随版本演进，以主干分支为准。
+
+## 1. vLLM V1 的内存管理层
+
+### 1.1 关键对象
+
+| 对象 | 职责 |
+|---|---|
+| `KVCacheConfig` | 由 profiling 结果推导的 KV 配置：层数、页大小、每卡 block 数、KV dtype |
+| `KVCacheBlock` | 单个物理块（block_size 个 token），带 `ref_cnt` 引用计数 |
+| `BlockPool` | 空闲块栈 + 全块池；`get_new_blocks()` / `free_blocks()` / `cache_full_blocks()` |
+| `KVCacheManager` | 请求级 API：分配/追加/释放、前缀块匹配（`get_computed_blocks`） |
+| `BlockTable` | 请求 → 物理块列表（逻辑到物理的映射，即"页表"） |
+| `SingleTypeKVCacheCoordinator` | 统一/混合 KV 类型（如 full attention 与 sliding window 共存）时的协调器 |
+
+### 1.2 分配路径（伪码）
+
+```python
+def allocate(self, request, num_new_tokens):
+    # 1) 前缀匹配：按 block 粒度哈希 token 序列，命中则复用（ref_cnt += 1）
+    computed = self.coordinator.get_computed_blocks(request)      # 命中块
+    new_blocks = self.block_pool.get_new_blocks(len_needed)        # 未命中部分新分配
+    self.block_tables[request.request_id] = computed + new_blocks  # 组装页表
+    return new_blocks
+```
+
+哈希的粒度是**整个 block**：只有完整 block 才能被复用，所以尾部不足一个 block 的 token 永远无法命中——这解释了为什么 `block-size` 越小命中率越高（但管理开销越大）。
+
+### 1.3 释放与前缀共享
+
+```python
+def free(self, request_id):
+    for blk in self.block_tables[request_id]:
+        blk.ref_cnt -= 1
+        if blk.ref_cnt == 0:
+            self.block_pool.free_block_queue.append(blk)   # 归还空闲栈
+```
+
+前缀共享的正确性来自引用计数：多个请求共享同一物理块，只有当最后一个使用者释放时才归还。**写时隔离**由"新 token 只写入新分配的块"保证——已完成的块只读。
+
+### 1.4 抢占路径
+
+```text
+KV 池耗尽 → 选择受害者（通常是最新加入/优先级最低的请求）
+  → recompute：丢弃其 blocks（ref_cnt 归零），请求退回 waiting，重来时重新 prefill
+  → swap（V0 有、V1 默认移除）：把 blocks 拷到 CPU，恢复时拷回
+```
+
+V1 选 recompute 的理由（第 3 章）：PCIe 拷贝在长上下文下的成本超过重算，且分页让重算只涉及未共享部分。
+
+## 2. SGLang 的 RadixCache
+
+### 2.1 数据结构
+
+```text
+TreeNode: { children: Dict[token/page_hash -> TreeNode], value: KVIndices,
+            last_access_time, ref_count, lock_ref }
+RadixCache: { root, reset(), match_prefix(key), insert(key, value),
+              evictable_size(), evict(num), inc_lock_ref/dec_lock_ref }
+```
+
+- 键是 **token 序列**（页面级：radix tree 的边可压缩多 token）；
+- `match_prefix` 返回最长匹配前缀对应的 KV indices；
+- 淘汰策略：LRU，从叶子向上递归删除；正在被请求使用的节点由 `lock_ref` 保护不被淘汰；
+- cache-aware 调度（`--schedule-policy lpm`）：按匹配长度排序，优先调度命中长的请求（策略名与参数以官方文档为准）。
+
+### 2.2 与 vLLM 的差异
+
+| 维度 | vLLM 块哈希 | SGLang RadixTree |
+|---|---|---|
+| 索引结构 | 哈希表（block 粒度） | 基数树（可变前缀粒度） |
+| 命中粒度 | 整块 | 任意长度前缀（按页对齐） |
+| 淘汰 | 类 LRU（按块） | 树形 LRU（叶→根） |
+| 调度耦合 | 较弱 | 强（lpm 调度策略） |
+| 溢出 | 依赖外部（LMCache） | HiCache 分层到主机内存 |
+
+## 3. 命中率实验：怎么测才可信
+
+```python
+# 命中率 = 命中 token / 总 prompt token（注意：按 token 计，不是按请求计）
+def hit_rate(engine_metrics):
+    hits = engine_metrics["gpu_prefix_cache_hits_total"]
+    queries = engine_metrics["gpu_prefix_cache_queries_total"]
+    return hits / max(hits + queries, 1)
+```
+
+```bash
+# 实验脚本：同一批请求在两种路由下的命中率对比
+# 1) 轮询路由（基线）  2) 会话亲和路由（实验组）
+for i in $(seq 1 10); do
+  curl -s http://gateway:8000/v1/chat/completions \
+    -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+    -d "{\"model\":\"qwen2.5-7b\",\"messages\":[{\"role\":\"system\",\"content\":\"$SYS_PROMPT\"},{\"role\":\"user\",\"content\":\"问题 $i\"}]}" > /dev/null
+done
+curl -s http://vllm-0:8000/metrics | grep prefix_cache
+```
+
+实验要点：
+
+1. **固定系统提示**：前缀污染（把日期/trace_id 放进开头）会让命中率归零；
+2. **固定路由**：副本 > 1 时必须做亲和，否则命中率约等于 1/副本数；
+3. **按 token 加权**：一个长请求命中比十个短请求命中更值钱；
+4. **稳态测量**：冷启动阶段命中率必然低，取稳态窗口。
+
+## 4. 调优参数对照
+
+| 症状 | 可能原因 | 调参 |
+|---|---|---|
+| 命中率 < 20% | 前缀不稳定 / 路由轮询 | 稳定前缀、会话亲和路由 |
+| 命中率随副本增加下降 | 缓存分散 | 一致性哈希 + 亲和 |
+| 抢占频繁 | KV 池过小 / 并发过高 | 降 `--max-num-seqs`、增 `--gpu-memory-utilization`、缩短最大上下文 |
+| 显存够但并发上不去 | 激活峰值（prefill chunk 过大） | 调小 `--max-num-batched-tokens` / `--chunked-prefill-size` |
+| OOM 于长请求 | 单请求 KV 超限 | 限制 `--max-model-len`、启用 FP8 KV |
+| 命中率高但 TTFT 没降 | 命中 token 占比低 / 路由到错实例 | 查 `cached_tokens` 占比（API 侧） |
+
+## 5. 源码走读路线建议
+
+```text
+vLLM:  vllm/v1/core/kv_cache_manager.py → block_pool.py → kv_cache_coordinator.py
+       → vllm/v1/worker/gpu_model_runner.py（KV 张量实际形状与绑定）
+SGLang: python/sglang/srt/mem_cache/radix_cache.py → memory_pool.py
+       → python/sglang/srt/managers/schedule_batch.py（调度与缓存的耦合点）
+```
+
+## 小结
+
+分页内存管理的实现难点不在"分块"，而在**引用计数 + 前缀哈希 + 淘汰策略**三者的正确性。读懂这三处，就能定位绝大多数显存与命中率问题。
+
+## 参考资料
+
+- [vLLM V1 代码](https://github.com/vllm-project/vllm)｜[SGLang 代码](https://github.com/sgl-project/sglang)
+- [PagedAttention 论文](https://arxiv.org/abs/2309.06180)

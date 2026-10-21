@@ -1,0 +1,139 @@
+---
+title: 深挖 · 投机解码的数学
+description: 接受率模型、期望加速公式、最优 draft 长度推导，以及与 batch、温度的交互和实测方法。
+sidebar_position: 1.10
+---
+
+# 深挖：投机解码的数学
+
+> 回答一个工程问题：什么情况下投机解码真的能加速？本篇给出可计算的判据。
+
+## 1. 基本模型
+
+设：
+
+- `α` = 单个 draft token 被 target 接受的概率（接受率）；
+- `k` = 每轮 draft 生成的 token 数；
+- `c` = draft 生成一个 token 的相对成本（以 target 单步耗时为 1）；
+- target 验证 k 个 token 的成本近似等于 1 次 target 前向（并行验证）。
+
+一轮投机（draft k 个 + 验证 1 次）**期望产出**的 token 数：
+
+```text
+E[N] = 1 + α + α² + ... + α^k = (1 − α^(k+1)) / (1 − α)
+```
+
+（验证至少产出 1 个 token，之后每个 draft token 以 α 概率被接受；一旦拒绝，后续全部作废。）
+
+## 2. 加速比
+
+```text
+一轮成本 = 1（target 验证）+ k · c（draft）
+无投机时产出 E[N] 个 token 需要 E[N] 次 target 前向 = E[N] 成本
+
+加速比 S(k) = E[N] / (1 + k·c) = (1 − α^(k+1)) / ((1 − α)(1 + k·c))
+```
+
+判据：**S(k) > 1 才值得开**。
+
+## 3. 数值示例
+
+| α（接受率） | k | c | S(k) | 结论 |
+|---|---|---|---|---|
+| 0.8 | 5 | 0.05 | (1−0.8⁶)/(0.2×1.25) ≈ 3.69/1.25 ≈ **2.95** | 大幅加速 |
+| 0.6 | 5 | 0.05 | (1−0.6⁶)/(0.4×1.25) ≈ 0.953/0.5 ≈ **1.91** | 明显加速 |
+| 0.4 | 5 | 0.05 | (1−0.4⁶)/(0.6×1.25) ≈ 0.996/0.75 ≈ **1.33** | 勉强 |
+| 0.2 | 5 | 0.05 | ≈ 0.9997/0.8 ≈ **1.25**… 严格算 ≈1.25 | 接近无收益 |
+| 0.8 | 5 | 0.5 | 3.69/3.5 ≈ **1.05** | draft 太贵，白干 |
+
+两个直觉：
+
+1. **α 是决定性的**：α 从 0.8 掉到 0.4，收益从 3× 掉到 1.3×；
+2. **draft 成本 c 同样致命**：c=0.5（draft 模型过大）时，即便 α=0.8 也几乎无收益。
+
+## 4. 最优 draft 长度 k\*
+
+对 k 求极值（离散情形直接枚举最稳妥）：
+
+```python
+def expected_tokens(alpha, k):
+    return (1 - alpha ** (k + 1)) / (1 - alpha)
+
+def speedup(alpha, k, c):
+    return expected_tokens(alpha, k) / (1 + k * c)
+
+def best_k(alpha, c, k_max=12):
+    ks = range(1, k_max + 1)
+    return max(ks, key=lambda k: speedup(alpha, k, c))
+
+for alpha in (0.2, 0.4, 0.6, 0.8):
+    for c in (0.02, 0.05, 0.2):
+        k = best_k(alpha, c)
+        print(f"α={alpha}, c={c} → k*={k}, S={speedup(alpha, k, c):.2f}")
+```
+
+经验规律：
+
+- α 越高 → k\* 越大（α=0.8 时可到 5–8）；
+- c 越大 → k\* 越小（draft 越贵越要少猜）；
+- α 低于约 0.3 时，任何 k 的收益都接近 1，此时应关闭投机解码。
+
+## 5. 接受率来自哪里
+
+- **温度**：temperature → 0 时 target 分布更尖锐，draft 与目标更易一致，α 升高；高温下 α 骤降。所以投机解码在**低温/确定性场景**（代码、抽取、分类）收益最好。
+- **draft 与目标的能力差距**：EAGLE/EAGLE-3 用 target 的隐层特征做草稿，比独立小模型 α 更高；MTP 是模型自带的草稿头，天然对齐。
+- **任务分布**：n-gram/prompt-lookup 在"输出与输入高度重合"（摘要、抽取、代码补全）场景 α 极高且零训练成本——这是它成为生产首选的原因。
+
+## 6. 与 batch 的交互（最容易被忽略）
+
+```text
+低 batch：decode 是 memory-bound，target 前向的瓶颈是权重读取
+          → 投机把多次前向合并成一次，节省的是"重复的权重读取" → 收益大
+高 batch：已经是 compute-bound，batch 已经很大
+          → 验证的额外 token 直接增加计算量，而省下的权重读取早已被摊薄 → 收益变小甚至为负
+```
+
+**结论**：投机解码是**低并发/低 batch 场景的延迟优化手段**，在高吞吐批处理场景收益有限。第 16 章的压测必须在目标并发区间内测量，不能拿单请求加速比去估算集群收益。
+
+## 7. 实测方法
+
+```bash
+# 1) 固定并发与温度，A/B 对比开关（控制变量）
+vllm serve Qwen/Qwen2.5-7B-Instruct --speculative-config '{"method": "ngram", "num_speculative_tokens": 5}'
+# 对照组：不启用
+```
+
+```promql
+# 2) 观测接受率相关指标（指标名以引擎实际导出为准）
+rate(vllm:spec_decode_num_accepted_tokens_total[5m])
+/ rate(vllm:spec_decode_num_draft_tokens_total[5m])     # 实际接受率 α 的估计
+
+# 3) 关注 ITL 与 goodput 的变化，而非单请求延迟
+histogram_quantile(0.9, sum(rate(time_per_output_token_seconds_bucket[5m])) by (le))
+```
+
+```text
+4) 判定流程：
+   测 α（跑 30 分钟真实流量）→ 代入 S(k) 公式 →
+   若 S > 1.15 且与 chunked prefill 兼容 → 开启并回归压测；
+   否则关闭（省下 draft 的显存与复杂度）。
+```
+
+## 8. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 开了没变快甚至变慢 | α 低 / c 高 / batch 已饱和 | 关掉；或换更小 draft、更小 k |
+| 与 chunked prefill 冲突 | 部分投机算法与分块 prefill 兼容性受限 | 优先选 n-gram 类兼容方案；实测两者组合 |
+| 显存吃紧 | draft 模型 + 额外 KV 占用 | 减小 `num_speculative_tokens`、共享 KV 池 |
+| 输出分布变化 | 验证阶段的数值精度差异 | 统一 logits 精度（FP32 比较），见深挖·注意力 |
+| 结构化输出下失效 | 约束解码与草稿冲突 | 评估是否需要在约束场景关闭投机 |
+
+## 小结
+
+投机解码不是免费的午餐，它是一笔**用 draft 的计算换 target 的前向次数**的交易。交易是否划算，取决于 α、c、k 三个数字——先测 α，再算 S(k)，最后才决定开不开。
+
+## 参考资料
+
+- [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192)
+- [EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty](https://arxiv.org/abs/2401.15077)

@@ -1,0 +1,25 @@
+{
+  "name": "llm-inference-handbook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "云端大模型推理手册：从模型原理到 MaaS 平台",
+  "scripts": {
+    "dev": "vocs dev",
+    "build": "vocs build",
+    "preview": "vocs preview",
+    "check": "node scripts/validate.mjs",
+    "check:json": "node scripts/validate.mjs --json",
+    "check:strict": "node scripts/validate.mjs --strict",
+    "new": "node scripts/new-page.mjs",
+    "sync-nav": "node scripts/sync-sidebar.mjs --check",
+    "stats": "node scripts/stats.mjs"
+  },
+  "dependencies": {
+    "react": "~19.3.0",
+    "react-dom": "~19.3.0",
+    "vocs": "latest",
+    "waku": "latest",
+    "vite": "latest"
+  }
+}

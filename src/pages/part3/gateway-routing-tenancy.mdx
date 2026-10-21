@@ -1,0 +1,110 @@
+---
+title: 第 13 章 · API 网关、智能路由与多租户
+description: OpenAI 兼容协议、推理网关（IGW/EPP）、缓存感知路由、多租户配额与计量。
+sidebar_position: 3.2
+---
+
+# 第 13 章 API 网关、智能路由与多租户
+
+## 功能概述
+
+- **定位**：流量入口决定整个系统的效率上限——路由错一步，缓存命中率与 P/D 配比都会打折。
+- **前置知识**：第 3、10、12 章。
+- **产出**：能设计网关与路由策略，落实多租户治理。
+
+## 核心内容
+
+### 13.1 协议层
+
+- **OpenAI 兼容**：`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`；
+- **SSE 流式**：逐 token 推送，连接保活与断线重试策略；
+- **gRPC**：内网服务间高性能通道；
+- **Batch API**：异步批量任务（AIBrix 等已提供生产级实现）。
+
+### 13.2 推理网关
+
+| 组件 | 定位 |
+|---|---|
+| K8s **Inference Gateway (IGW)** | 网关 API 标准 + Endpoint Picker Protocol (EPP) |
+| **AIBrix Gateway** | 引擎状态感知路由 + prefix/PD 感知 + 会话亲和 |
+| **Dynamo Smart Router** | KV 重叠度感知路由，避免重复计算 |
+
+### 13.3 智能路由策略
+
+| 策略 | 目标 | 适用 |
+|---|---|---|
+| prefix-cache-aware | 路由到已有前缀 KV 的实例 | 多轮对话、few-shot |
+| PD-aware | 按请求特征分配 P/D 池 | 长短 prompt 混合流量 |
+| load-aware | 均衡在途请求 | 通用 |
+| session affinity | 同会话落到同实例 | agentic 多轮 |
+| 语义路由 | 按内容选择模型/专家 | 多模型平台 |
+
+核心认知：**缓存是实例局部的，路由决定命中率**——轮询路由会把 RadixAttention/prefix cache 的收益打到零。
+
+### 13.4 多租户
+
+- 配额与限流：TPM/RPM 双维度的租户级配额；限流算法的选择（令牌桶 / 滑动窗口 / 自适应并发 / DRF 公平）见[延伸 · 网关性能、限流与背压](/part3/gateway-traffic-control)；
+- 公平性：防止单租户挤占 batch（公平性感知调度）；
+- oversubscribe：按历史峰值折扣出售容量，换取利用率；
+- 计量：token 级用量记录，对接计费。**计费真相以引擎返回的 `usage` 为准**，网关不自行计数——不同 tokenizer 实现/版本会造成 token 数差异（见[延伸 · 网关性能](/part3/gateway-traffic-control)第 2 节）。完整的计量口径、共享前缀归属与对账见[延伸 · 计量、计费与多租户账本](/part3/metering-billing)。
+
+### 13.5 模型与适配器管理
+
+- 多模型共服与模型声明（AIBrix ModelClaim）；
+- 多 LoRA 动态加载/卸载（高密度 LoRA 是 MaaS 的刚需）；
+- 模型预热（ModelWarmup）：扩容前把权重/镜像预取到节点。
+
+> 多 LoRA 的完整工程（显存账本、multi-LoRA kernel 代价、动态加载的安全边界、**adapter 与前缀缓存的正确性绑定**）见[延伸 · 多 LoRA 与适配器服务](/part3/lora-adapter-serving)。
+
+### 13.6 网关自身的性能
+
+网关是所有流量的必经之路，也是纯 CPU 系统（TLS、JSON、chat template 渲染、分词、多模态解码、SSE 扇出都在这里）。它的限流算法、准入控制与背压设计见[延伸 · 网关性能、限流与背压](/part3/gateway-traffic-control)。
+
+## 配置与命令参考：网关配置要素
+
+```text
+必配项：
+- 上游：引擎池 endpoints（含 P/D 分组）
+- 路由策略：cache-aware / PD-aware 及其权重
+- 限流：按 API Key 的 TPM/RPM
+- 超时与重试：TTFT 超时、流中断重试
+- 可观测：请求级 trace_id 贯穿网关-引擎
+```
+
+## 使用示例：OpenAI 兼容调用与 SSE
+
+```bash
+# 非流式
+curl http://gateway:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen2.5-7b", "messages": [{"role": "user", "content": "你好"}]}'
+
+# 流式（SSE）
+curl -N http://gateway:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen2.5-7b", "stream": true, "messages": [{"role": "user", "content": "写一首诗"}]}'
+```
+
+```python
+# Python 客户端（OpenAI SDK 兼容任意兼容网关）
+from openai import OpenAI
+client = OpenAI(base_url="http://gateway:8000/v1", api_key="sk-...")
+stream = client.chat.completions.create(
+    model="qwen2.5-7b",
+    messages=[{"role": "user", "content": "解释 PD 分离"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+## 小结
+
+网关与路由是"平台智能"最集中的一层：它同时决定缓存效率、SLO 达成与多租户公平性。下一章看平台如何为最贵的资源——KV Cache——建设基础设施。
+
+## 参考资料
+
+- [Kubernetes Inference Gateway](https://gateway-api-inference-extension.sigs.k8s.io/)
+- [AIBrix 文档](https://aibrix.readthedocs.io/)

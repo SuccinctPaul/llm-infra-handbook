@@ -1,0 +1,137 @@
+---
+title: 指标与监控 API
+description: Prometheus 指标命名规范、推理核心指标清单、PromQL 查询模板与看板定义。
+sidebar_position: 6.2
+---
+
+# 指标与监控 API
+
+## 命名规范
+
+```text
+<域>:<对象>_<度量>_<单位>
+示例：vllm:num_requests_running / vllm:time_to_first_token_seconds / vllm:gpu_cache_usage_perc
+原则：单位写在名字里（seconds / bytes / perc / total）；Counter 用 _total 后缀；分位数用 Histogram 而非预聚合
+标签基数控制：禁止把 request_id / user_id 作为 label（会打爆 TSDB）
+```
+
+## 推理核心指标（引擎层）
+
+| 指标 | 类型 | 含义 | 用途 |
+|---|---|---|---|
+| `num_requests_running` | Gauge | 在途请求数 | 并发饱和度 |
+| `num_requests_waiting` | Gauge | 排队请求数 | 扩缩容信号 |
+| `gpu_cache_usage_perc` | Gauge | KV Cache 占用率 | 显存压力/抢占预警 |
+| `num_preemptions_total` | Counter | 抢占次数 | 容量规划失衡告警 |
+| `time_to_first_token_seconds` | Histogram | TTFT | SLO 核心 |
+| `time_per_output_token_seconds` | Histogram | ITL/TPOT | SLO 核心 |
+| `e2e_request_latency_seconds` | Histogram | 端到端延迟 | 用户体验 |
+| `prompt_tokens_total` / `generation_tokens_total` | Counter | 吞吐 | 计费与容量 |
+| `gpu_prefix_cache_hits_total` / `queries_total` | Counter | 前缀缓存命中/查询 | 缓存效率 |
+| `request_success_total` / `request_failure_total` | Counter | 成败计数 | 可用性 |
+| `iteration_tokens_total` | Counter | 每步处理 token 数 | 调度器预算验证 |
+
+> 指标名随引擎版本演进，以实际 `/metrics` 输出为准；上表为语义契约。
+
+## 硬件与系统指标
+
+| 指标 | 来源 | 用途 |
+|---|---|---|
+| `DCGM_FI_DEV_GPU_UTIL` | DCGM Exporter | GPU 利用率 |
+| `DCGM_FI_DEV_FB_USED` | DCGM Exporter | 显存占用 |
+| `DCGM_FI_DEV_XID_ERRORS` | DCGM Exporter | 硬件故障（掉卡/ECC） |
+| `node_network_receive_bytes_total` | node-exporter | RDMA/以太网流量（PD 分离传输量） |
+
+## 网关与平台指标
+
+| 指标 | 用途 |
+|---|---|
+| `gateway_requests_total{tenant,model,status}` | 多租户用量与错误率 |
+| `gateway_route_cache_hit_ratio` | 缓存感知路由有效性 |
+| `gateway_pd_route_ratio{phase}` | P/D 流量配比 |
+| `kv_offload_bytes_total` / `kv_retrieve_bytes_total` | 分级缓存 IO |
+| `autoscaler_replicas` | 弹性行为追踪 |
+
+## PromQL 查询模板
+
+```promql
+# 1) P99 TTFT
+histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))
+
+# 2) 平均 ITL（用总量比总 token 更稳）
+rate(generation_tokens_seconds_total[5m])   # 若引擎导出
+# 或：sum(rate(e2e_request_latency_seconds_sum[5m])) / sum(rate(e2e_request_latency_seconds_count[5m]))
+
+# 3) 前缀缓存命中率
+sum(rate(gpu_prefix_cache_hits_total[5m]))
+/ clamp_min(sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])), 1e-9)
+
+# 4) goodput（SLO 达标请求占比 × 吞吐）
+sum(rate(request_success_total{slo="met"}[5m]))
+/ clamp_min(sum(rate(request_success_total[5m])), 1e-9)
+
+# 5) 抢占率（容量压力）
+rate(num_preemptions_total[5m])
+
+# 6) 排队深度（扩缩容信号）
+num_requests_waiting
+
+# 7) KV 显存压力
+gpu_cache_usage_perc
+```
+
+## 看板定义（Grafana 面板骨架）
+
+```json
+{
+  "title": "推理服务 SLO 看板",
+  "panels": [
+    {"type": "timeseries", "title": "QPS / 在途 / 排队", "targets": [{"expr": "num_requests_running"}, {"expr": "num_requests_waiting"}]},
+    {"type": "timeseries", "title": "TTFT P50/P95/P99", "targets": [{"expr": "histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))"}]},
+    {"type": "timeseries", "title": "KV Cache 使用率 / 抢占率", "targets": [{"expr": "gpu_cache_usage_perc"}, {"expr": "rate(num_preemptions_total[5m])"}]},
+    {"type": "gauge", "title": "前缀缓存命中率", "targets": [{"expr": "sum(rate(gpu_prefix_cache_hits_total[5m])) / (sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])))"}]},
+    {"type": "timeseries", "title": "goodput", "targets": [{"expr": "sum(rate(request_success_total[5m]))"}]}
+  ]
+}
+```
+
+## 使用示例：抓取配置
+
+```yaml
+# prometheus.yml 片段
+scrape_configs:
+  - job_name: vllm
+    metrics_path: /metrics
+    scrape_interval: 5s          # 推理指标变化快，建议 5s
+    static_configs:
+      - targets: ["vllm-0:8000", "vllm-1:8000"]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+  - job_name: dcgm
+    static_configs:
+      - targets: ["dcgm-exporter:9400"]
+```
+
+## 告警规则示例
+
+```yaml
+groups:
+  - name: inference-slo
+    rules:
+      - alert: TTFTP99Breach
+        expr: histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le)) > 2
+        for: 10m
+        labels: {severity: page}
+        annotations: {summary: "P99 TTFT 超过 2s"}
+      - alert: KVCachePreemptionStorm
+        expr: rate(num_preemptions_total[5m]) > 1
+        for: 5m
+        labels: {severity: warn}
+        annotations: {summary: "抢占风暴：KV Cache 容量不足或流量突增"}
+      - alert: PrefixCacheHitDrop
+        expr: (sum(rate(gpu_prefix_cache_hits_total[10m])) / (sum(rate(gpu_prefix_cache_hits_total[10m])) + sum(rate(gpu_prefix_cache_queries_total[10m])))) < 0.3
+        for: 15m
+        labels: {severity: warn}
+        annotations: {summary: "前缀命中率跌破 30%：检查路由策略与提示词前缀稳定性"}
+```

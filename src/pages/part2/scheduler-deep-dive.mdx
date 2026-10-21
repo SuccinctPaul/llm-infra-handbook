@@ -1,0 +1,134 @@
+---
+title: 深挖 · 推理调度器设计
+description: 调度器的问题定义、token 预算与优先级设计、V1 step 算法走读、抢占与公平性、调优参数。
+sidebar_position: 2.6
+---
+
+# 深挖：推理调度器设计
+
+> 调度器是推理引擎的"操作系统内核"。本篇把它形式化为一个决策问题，并给出可操作的调参路径。
+
+## 1. 问题定义
+
+每个 step，调度器要决定：
+
+```text
+决策 = { request_id → 本步处理多少 token }
+约束：Σ 本步 token ≤ token_budget；Σ 并发序列 ≤ max_num_seqs；KV 块足够
+目标：最大化 goodput（SLO 约束下的有效吞吐）
+```
+
+V1 的关键洞见：**不再区分 prefill 与 decode**，统一用"本步处理多少 token"表示——chunked prefill、prefix caching、投机解码因此能自然组合，而不是互相打架。
+
+## 2. 设计空间
+
+| 维度 | 取值 | 影响 |
+|---|---|---|
+| **token 预算** | 固定/自适应 | 大 → 吞吐高、TTFT 好、ITL 差；小 → 反之 |
+| **优先级** | FIFO / decode 优先 / 最长前缀优先(lpm) / 多级反馈 | 决定谁先被服务，影响尾延迟与命中率 |
+| **抢占** | recompute / swap / 不抢占 | 显存压力下的行为 |
+| **批处理组成** | 纯 decode / 混合 / 纯 prefill | 决定计算形态（compute vs memory bound） |
+| **准入** | 全接纳 / 限流 / 预测式早拒绝 | 过载时的系统保全 |
+
+## 3. V1 step 算法走读（伪码）
+
+```python
+def schedule_step(self):
+    budget = self.max_num_batched_tokens
+    scheduled = {}
+
+    # 1) 优先服务所有在途 decode 请求（低延迟、增量 1 token/请求）
+    for req in self.running:
+        if budget <= 0: break
+        scheduled[req] = min(req.remaining_tokens(), 1)
+        budget -= 1
+
+    # 2) 剩余预算给 waiting 中的 prefill（按优先级排序）
+    for req in self.waiting_by_priority():
+        if budget <= 0 or len(scheduled) >= self.max_num_seqs: break
+        n = min(req.num_prompt_tokens, budget)     # 不足则自动分块（chunked prefill）
+        if not self.kv_manager.can_allocate(req, n):
+            break                                   # KV 不足则停止接纳
+        scheduled[req] = n
+        budget -= n
+
+    # 3) 显存不足时抢占：选受害者，recompute 模式释放其 blocks
+    if self.kv_manager.under_pressure():
+        self.preempt()
+
+    return scheduled
+```
+
+三个要点：
+
+1. **decode 优先**是 V1 的默认策略——保证 ITL，代价是 TTFT 略升；
+2. **分块是预算的自然结果**：长 prompt 装不进剩余预算就切片，下次继续；
+3. **KV 检查在接纳之前**，避免分配后立刻抢占的抖动。
+
+## 4. token 预算的 tradeoff（最重要的一张表）
+
+| `max_num_batched_tokens` | TTFT | ITL/TPOT | 吞吐 | 适用 |
+|---|---|---|---|---|
+| 小（如 2048） | 差（prefill 排队久） | **好**（decode 不被打断） | 中 | 交互式、延迟敏感 |
+| 中（4096–8192） | 中 | 中 | 高 | 通用默认 |
+| 大（> 8192） | **好** | 差（单步变长） | 高 | 吞吐优先、长 prompt |
+
+调优方法：**先固定 SLO（如 ITL ≤ 30ms），再二分搜索最大可用预算**——这就是"在约束下求最大吞吐"的工程版本。
+
+## 5. 公平性与饥饿
+
+- 多租户下纯 FIFO 会让大租户饿死小租户；`lpm`（最长前缀优先）会让"无缓存命中"的请求长期排队；
+- 对策：加权公平队列（按 tenant 配额分配预算份额）、老化（等待超时提升优先级）、饥饿监控（队列等待时间的 P99，而非均值）；
+- SGLang 的经验：lpm 下若 P99 排队时间变长，应退回 `fcfs`。
+
+## 6. 抢占策略
+
+```text
+recompute：释放 KV，请求重来（V1 默认）
+  └ 成本 ∝ 已处理 token 的 prefill 计算；长上下文时代价大但无需 PCIe
+swap：拷到 CPU（V0 支持）
+  └ 成本 ∝ KV 字节 / PCIe 带宽；长上下文下通常更慢
+不抢占：排队等待
+  └ 可能导致队头阻塞与 SLO 全面恶化
+```
+
+选择依据：用第 1.8 篇的工具箱算"重算耗时 vs 拷贝耗时"，取小者。多数现代配置下 recompute 更优。
+
+## 7. 调度器何时成为瓶颈
+
+CPU 侧调度开销过高的迹象：
+
+- GPU 时间线上出现规律性 gap（Nsight 可见）；
+- 增大并发后吞吐不再增长甚至下降；
+- Python 进程 CPU 打满（py-spy 可见大量时间在调度/采样/输出处理）。
+
+对策（即 V1 重写的动机）：调度循环放入独立进程（EngineCore）、零拷贝与固定主机内存减少采样/输出往返、用 Rust/C++ 重写热点（SGLang 的 Rust radix core）。
+
+## 8. PD 分离下的两级调度
+
+```text
+全局调度器：决定请求去哪个 prefill 实例、哪个 decode 实例（KV 感知 + 负载感知）
+实例调度器：每个池内部按本篇的策略做 step 级调度
+```
+
+两级的优化目标不同：全局追求**缓存命中与池配比**，实例追求**单步预算与延迟**。
+
+## 9. 调优检查清单
+
+```text
+□ budget 是否在 SLO 约束下取到最大（二分搜索）
+□ 优先级策略是否造成饥饿（看 P99 排队时间）
+□ 抢占率是否异常（抢占 > 0 通常意味着容量规划问题，而非调度问题）
+□ 是否与投机解码兼容（部分算法与 chunked prefill 冲突）
+□ 多租户是否按配额获得预算份额
+□ 调度 CPU 是否成为瓶颈（py-spy / Nsight 验证）
+```
+
+## 小结
+
+调度器的本质是在"预算、优先级、抢占"三个旋钮上做约束优化。V1 的统一 token 预算把问题简化了，但没有消除 tradeoff——理解预算曲线，就理解了 80% 的引擎调参。
+
+## 参考资料
+
+- [vLLM V1 设计与优化文档](https://docs.vllm.ai/)
+- [SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills](https://arxiv.org/abs/2308.16369)

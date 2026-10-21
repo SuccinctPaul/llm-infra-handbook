@@ -1,0 +1,383 @@
+# 《云端大模型推理：从模型原理到 MaaS 平台》写作规划（v2）
+
+> **主题定位**：本书聚焦**云端大模型推理**，一切内容围绕一个核心目标展开——
+> **让读者能够从 0 开始理解、搭建并优化一套高可用、高性能、低成本的 Model-as-a-Service（MaaS）平台。**
+> 模型结构、硬件、算子、引擎、网关、缓存、调度，都是达成这一目标的手段；MaaS 工程是终点。
+
+---
+
+## 一、v2 修订说明（回应五个问题）
+
+### 1.1 PagedAttention 为什么必须放在地基层？
+旧版把它放在「硬件篇 / 内存系统优化（8.4）」是**错位**。PagedAttention 不是硬件特性，而是**推理服务场景下 KV Cache 的显存管理技术**（操作系统虚拟内存思想在推理中的移植），它与 Continuous Batching、Prefix Caching、RadixAttention 同属"推理服务基础原理"。
+**修订**：独立成为地基层第 3 章，并向上延伸到第 14 章（KV Cache 基础设施），形成"原理 → 引擎实现 → 平台化"的完整链路。
+
+### 1.2 补齐现代模型架构（Dense / MoE / MLA / 稀疏注意力）
+旧版第 1 章只有经典 Transformer。**修订**：第 1 章扩写为「现代大模型架构全景」，覆盖 Dense 基线（MHA→GQA/MQA、RMSNorm、SwiGLU、RoPE）、MoE（路由、专家粒度、共享专家、无辅助损失均衡）、MLA（KV Cache 压缩 90%+）、稀疏注意力（NSA / MoBA / DSA / SWA）、MTP，并给出 Llama 3/4、Qwen3、DeepSeek-V3/R1、Kimi K2、GPT-OSS 等当代架构的横向对比。
+
+### 1.3 多卡协同与异构算力：问题、方案、开放问题
+**修订**：第二部分用三章处理——
+- 第 9 章「多卡协同」：TP/PP/DP/DP-Attention/EP/ETP/CP 全景、集合通信开销模型、计算-通信重叠、大规模 MoE 专家并行（Wide-EP、EPLB、DeepEP 两种模式）、DeepSeek-R1 671B 部署解剖；
+- 第 10 章「PD 分离与 KVCache 中心化架构」：Mooncake / DistServe / SplitWise / Dynamo / llm-d、传输层（Transfer Engine / NIXL / RDMA）；
+- 第 11 章「异构算力」：**四层异构**（阶段异构 / 模块异构 / 实例异构 / 分层异构）、统一抽象与池化（HAMi vGPU、昇腾 vNPU、GPUStack、EffectiveGPU）、迁移成本，**开放问题单独成节（left open）**。
+
+### 1.4 新增 MaaS 平台篇
+云端推理的核心确实是 MaaS 平台工程。**修订**：第三部分整体新建（第 12–17 章）：平台总体架构、API 网关与智能路由、多租户、KV Cache 基础设施（含 Redis/Valkey）、调度弹性、可观测与 SLO、成本优化。
+
+### 1.5 三部分 → 四部分，是否合理？
+旧版三分法的问题：① MaaS 无处安放；② 引擎内部细节与平台工程混杂在一层；③ 硬件占比过重，与"从 0 搭建 MaaS"的目标不匹配。
+**修订为四层递进**：
+
+| 部分 | 回答的问题 | 章节 |
+|---|---|---|
+| 地基层 | 推理为什么慢、为什么贵？ | 1–6 |
+| 引擎层 | 怎么把模型在（多种）硬件上跑快？ | 7–11 |
+| 平台层 | 怎么把引擎变成高可用/低成本/多租户的 MaaS？ | 12–17 |
+| 生态实践层 | 业界怎么做？如何从零搭一个？ | 18–23 |
+
+---
+
+## 二、全书架构
+
+### 第一部分：地基层 —— 大模型与推理基础原理（第 1–6 章）
+
+**目标读者**：具备基本深度学习知识的工程师。读完能用第一性原理解释每一项优化的动机。
+
+#### 第 1 章 现代大模型架构全景
+- 1.1 Dense 架构基线：Llama 式解码器（MHA → GQA/MQA、RMSNorm、SwiGLU、RoPE 数学推导）
+- 1.2 MoE 架构：路由机制、专家粒度（粗粒度 vs 细粒度）、top-k 激活、共享专家
+- 1.3 DeepSeekMoE：256 细粒度专家 + 1 共享专家、无辅助损失负载均衡（bias 动态调整）
+- 1.4 MLA（Multi-head Latent Attention）：低秩潜空间压缩 KV，每 token 缓存 8.5B vs MHA 128B+、解耦 RoPE
+- 1.5 位置编码家族：RoPE、解耦 RoPE、YaRN 长度外推
+- 1.6 稀疏注意力路线：SWA、NSA（ACL 2025 Best Paper，9×/11.6× 加速）、MoBA、DSA
+- 1.7 多 Token 预测（MTP）：训练目标即推理加速器
+- 1.8 当代架构横向对比表：Llama 3/4、Qwen3(-MoE)、DeepSeek-V3/R1、Kimi K2、GPT-OSS、GLM（总参/激活参/注意力/KV 每 token/许可）
+- **实战**：从零实现一个微型 Transformer（含 GQA + MoE 路由）前向传播
+- **关键认知**：架构决策 = 推理成本决策（参数量、激活量、KV 大小决定部署形态）
+
+#### 第 2 章 推理的两阶段：Prefill 与 Decode
+- 2.1 前向传播拆解：prefill（compute-bound，大矩阵乘）vs decode（memory-bandwidth-bound，逐 token 读全部权重+KV）
+- 2.2 Roofline 定量分析：算术强度、带宽墙、为什么 decode 的 GPU 利用率低
+- 2.3 KV Cache：推理的核心数据结构与显存账本（每 token 每层多少字节的推导）
+- 2.4 吞吐-延迟权衡：batch size、并发数、排队论直觉、Little's Law
+- 2.5 指标体系：TTFT、TPOT/ITL、E2E Latency、吞吐（token/s、rps）、**goodput（SLO 约束下的有效吞吐）**
+- **实战**：profiling 一个 7B 模型的 prefill/decode 分离测量
+
+#### 第 3 章 KV Cache 内存管理：PagedAttention 与 RadixAttention
+- 3.1 PagedAttention：操作系统式分页、block table、消除内部/外部碎片
+- 3.2 Continuous Batching：iteration-level 调度 vs 静态批处理
+- 3.3 Prefix Caching：块哈希 + LRU、vLLM V1 的近乎零开销实现
+- 3.4 RadixAttention（SGLang）：基数树跨请求前缀复用、cache-aware 调度、命中率数据
+- 3.5 KV Cache 分层总览：HBM → Host DRAM → SSD → 网络存储（为第 14 章埋点）
+- 3.6 抢占与恢复：recompute vs swap（V1 为何默认 recompute）
+- **实战**：从零实现 mini PagedAttention 块分配器
+- **源码走读**：vLLM V1 BlockPool / SGLang radix tree
+
+#### 第 4 章 解码、采样与结构化输出
+- 4.1 采样策略：temperature、top-k、top-p、min-p
+- 4.2 投机解码理论框架：draft + verification；EAGLE/EAGLE-3、Medusa、n-gram、MTP head、DraftModel 训练（TorchSpec）
+- 4.3 约束解码：JSON Schema / regex / EBNF、xgrammar、压缩有限状态机
+- 4.4 早停与动态深度
+- **案例**：为什么投机解码能同时改善 TTFT 和 TPOT；什么场景没用
+
+#### 第 5 章 长上下文技术
+- 5.1 长上下文成本模型：KV 显存 O(L)、attention 计算 O(L²)（prefill）
+- 5.2 FlashAttention 家族：I/O 感知分块、v1/v2/v3、对 paged KV 的友好性
+- 5.3 稀疏化路线：SWA、NSA（压缩/选择/滑窗三分支 + 硬件对齐）、MoBA、DSA
+- 5.4 Context Parallelism：长序列切分与环形注意力
+- 5.5 KV 压缩：FP8 KV cache、低秩压缩（MLA 路线）、KV 驱逐（H2O/SnapKV 类）
+- **性能分析**：128k 上下文下 KV 占显存比例的实测方法
+
+#### 第 6 章 量化与压缩
+- 6.1 数值格式谱系：FP16/BF16/FP8/FP4(NVFP4)/INT8/INT4
+- 6.2 量化粒度：per-tensor / per-token / per-group / per-channel
+- 6.3 PTQ vs QAT：GPTQ、AWQ、SmoothQuant、QuaRot
+- 6.4 MoE 量化新趋势：experts INT4/FP4 + attention/dense 层 FP8（expert_dtype 分离）
+- 6.5 KV Cache 量化
+- 6.6 精度保持与评估方法论
+- **误差分析**：量化掉点的可控边界与验收标准
+
+---
+
+### 第二部分：引擎层 —— 从单机内核到多卡协同与异构（第 7–11 章）
+
+**目标读者**：需要把模型在真实硬件上跑快的系统工程师。核心叙事：单机 → 多卡协同 → 跨硬件异构。
+
+#### 第 7 章 加速器架构基础
+- 7.1 NVIDIA：SM/CUDA Core/Tensor Core/HBM 层次、Volta→Hopper→Blackwell、NVLink/NVSwitch、机架级系统（NVL72）
+- 7.2 AMD ROCm 与 MI300X
+- 7.3 昇腾 910B/310 与 CANN 栈（AI Core、HCCL、Ascend C）
+- 7.4 其他加速器：Gaudi、TPU、Groq LPU、国产卡（寒武纪/海光/摩尔线程/沐曦/昆仑芯）
+- 7.5 带宽墙再认识：推理是带宽问题，不是算力问题
+- **benchmark**：不同卡型 memory bandwidth 的实测与厂商标称值差异
+
+#### 第 8 章 推理引擎架构解剖
+- 8.1 引擎总览：API server / scheduler / KV manager / sampler / detokenizer 的职责与数据流
+- 8.2 vLLM V1：EngineCore 独立进程（ZeroMQ）、统一 token 预算调度、chunked prefill 默认开启、prefix caching、多进程 API server
+- 8.3 SGLang：RadixAttention 内核、HiCache 分层缓存、EPD 分离、Rust radix core
+- 8.4 TensorRT-LLM：in-flight batching、编译期图优化、Wide-EP、EPLB
+- 8.5 其他引擎：TGI、MLC-LLM、llama.cpp（端侧对照）、DeepSpeed-Inference
+- 8.6 算子层：FlashAttention、GEMM/CUTLASS、fused RMSNorm+SiLU、MoE GroupGEMM、DeepEP 高吞吐/低延迟 kernel、Triton 定制
+- **源码走读**：vLLM V1 scheduler 一次完整 step 的决策链
+- **关键决策**：调度器设计空间（budget、优先级、抢占、batch 组成）
+- **陷阱**：为什么手写 kernel 有时比 CuBLAS 慢
+
+#### 第 9 章 多卡协同：并行策略与通信
+- 9.1 并行策略全景：TP / PP / DP / DP-Attention / EP / ETP / CP 的定义、切分维度、适用场景
+- 9.2 通信原语与开销模型：NCCL、all-reduce/all-gather/all-to-all、带宽-延迟-消息量分析
+- 9.3 计算-通信重叠：overlap、双 batch overlap、ping-pong pipeline（MegaScale-Infer）
+- 9.4 大规模 MoE 专家并行：Wide-EP（每 GPU 少专家）、EPLB（静态/在线专家重分配）、DeepEP 两种模式的"相变"（batch 大小决定通信是否反超收益）
+- 9.5 多机部署形态：Ray executor、LeaderWorkerSet、StormService
+- 9.6 案例：DeepSeek-R1 671B 生产部署解剖（EP 度、P/D 节点配比、278 节点日成本核算）
+- **性能分析**：EP 度与 batch size 的定量关系；通信开销的临界点
+- **关键决策**：一个 70B Dense 与一个 671B MoE 的并行策略推导
+
+#### 第 10 章 PD 分离与 KVCache 中心化架构
+- 10.1 为什么 PD 必须分离：干扰消除、独立扩缩、异构红利（不同卡型服务不同阶段）
+- 10.2 传输层：Mooncake Transfer Engine（87/190 GB/s、多 NIC 聚合、拓扑感知）、NVIDIA NIXL、RDMA/GPUDirect/NVMe-oF
+- 10.3 架构范式对比：Mooncake（KVCache-centric）、DistServe、SplitWise、Dynamo、llm-d
+- 10.4 收益的正确度量：goodput vs raw throughput（1.3–2.3× 的口径说明）
+- 10.5 KVCache 感知调度与全局缓存池：Conductor 式调度、预测式早拒绝
+- **案例**：Mooncake 服务 Kimi 的落地数据（+75% 请求量、FAST'25 Best Paper）
+- **前沿**：EPD（encode-prefill-decode）三分离、多模态 encoder 全局缓存
+
+#### 第 11 章 异构算力：问题、方案与开放问题
+- 11.1 异构的四个层次：
+  - **阶段异构**：prefill 算力型 vs decode 带宽型，分配不同卡型
+  - **模块异构**：attention 与 FFN 分解部署、独立扩缩（MegaScale-Infer，SIGCOMM 2025）
+  - **实例异构**：同一集群多卡型混布（A100+H100+昇腾+国产卡）
+  - **分层异构**：GPU+CPU DRAM+SSD+对象存储的 KV 分层
+- 11.2 统一抽象路线：vLLM platform plugin、CANN/ROCm、Triton backend、统一 runtime
+- 11.3 池化与切分：HAMi vGPU、昇腾 vNPU、GPUStack、EffectiveGPU 类统一调度方案
+- 11.4 异构调度的工程现实：版本匹配（引擎-驱动-算子）、性能可预期性、通信损耗（跨品牌 +35% 延迟的实测教训）
+- 11.5 **开放问题（left open）**：
+  - 跨厂商互联与统一通信语义（NCCL 之外的开放替代）缺失
+  - 异构集群的 SLO 保证与容量规划模型不成熟
+  - 自动调优（auto-tuning）在异构硬件上的泛化
+  - 生态碎片化的收敛路径与标准化时机
+  - 国产加速卡推理生态成熟度曲线（信通院适配测评视角）
+- **案例**：GPUStack 混合集群（昇腾+AMD+NVIDIA 同集群）、顺丰 EffectiveGPU（28 卡部署 65 服务省 37 卡）、京东云 JoyScale
+
+---
+
+### 第三部分：平台层 —— MaaS 系统工程（第 12–17 章）
+
+**目标读者**：构建推理服务的后端/系统架构师。本部分直接回答"如何建设高可用、高性能、低成本的 MaaS"。
+
+#### 第 12 章 MaaS 平台总体架构
+- 12.1 MaaS 能力矩阵：模型市场、统一 API、计量计费、多租户隔离、SLA、可观测、安全合规
+- 12.2 参考架构：接入层（网关）→ 路由层 → 引擎池（P/D 异构）→ KV 缓存层 → 调度与弹性层
+- 12.3 控制面 vs 数据面设计哲学：AIBrix / llm-d / Dynamo 三种路线对比
+- 12.4 商业 MaaS 参考：OpenAI/Azure OpenAI、AWS Bedrock、火山引擎方舟、阿里百炼、硅基流动
+- 12.5 自建 vs 采购决策框架
+- **对比表**：主流开源 MaaS 组件选型矩阵
+
+#### 第 13 章 API 网关、智能路由与多租户
+- 13.1 协议层：OpenAI-compatible（/chat/completions）、SSE 流式、gRPC、Batch API
+- 13.2 推理网关：K8s Inference Gateway（IGW）与 EPP、AIBrix Gateway、Dynamo Smart Router
+- 13.3 智能路由策略：prefix-cache-aware、PD-aware、load-aware、session affinity（agentic 多轮）、语义路由
+- 13.4 多租户：配额、限流（TPM/RPM）、公平性、oversubscribe、API Key 与计量
+- 13.5 模型与适配器管理：多模型共服、多 LoRA 动态加载、模型声明与预热（ModelClaim/ModelWarmup）
+- **实战**：搭建一个支持缓存感知路由的推理网关
+
+#### 第 14 章 KV Cache 基础设施（前沿重点）
+- 14.1 为什么 KV 是平台层问题：显存是最贵资源，缓存命中 = 直接省钱
+- 14.2 分级缓存体系：L0 VRAM / L1 Host RAM / L2 外部存储 / L3 对象存储，各级成本-带宽-容量
+- 14.3 LMCache：KV connector 抽象（与引擎解耦）、chunk 化存储、零拷贝、layer-wise 流水线加载、controller（pin/迁移/驱逐/压缩 API）
+- 14.4 Redis/Valkey 作为 KV 后端：key 设计（`format@model@world_size@worker@chunk_hash`）、大 payload 优化（0.3 → 10 GB/s 的 30× 客户端优化案例）、TTL 与元数据管理、2 GB/s 检索 SLO 与"缓存何时划得来"的临界模型
+- 14.5 其他方案：Mooncake Store、Dynamo KV Cache Manager、AIBrix KV offloading、FlexKV、InfiniStore
+- 14.6 KV 事件同步与跨引擎复用
+- 14.7 缓存经济学：命中率、驻留成本、失效策略、多租户隔离
+- **实战**：vLLM + LMCache + Redis 三级缓存部署与命中率测量
+- **前沿**：KV 复用从"精确前缀匹配"走向"chunk 级 / 语义级"；跨实例全局 KV 池
+
+#### 第 15 章 调度、弹性与生命周期管理
+- 15.1 K8s 上的推理调度：Volcano、gang scheduling、拓扑感知（NUMA/NVLink）、设备插件
+- 15.2 自动扩缩：HPA 的局限、variant autoscaler、ISL/OSL 感知、SLO 驱动扩缩
+- 15.3 冷启动优化：镜像/权重预热、内存映射加载、快照恢复、ModelWarmup
+- 15.4 过载管理：准入控制、排队、预测式早拒绝（Mooncake）、优雅降级
+- 15.5 高可用：健康检查、故障转移、GPU 硬件故障检测、多 AZ/多 Region
+- **实战**：为 PD 分离集群设计一套扩缩容策略
+
+#### 第 16 章 可观测性、SLO 与容量规划
+- 16.1 推理专用指标体系：TTFT / ITL / goodput / 缓存命中率 / 排队时长 / GPU 利用率 / KV 占用
+- 16.2 监控栈：Prometheus + Grafana、OpenTelemetry、引擎 metrics 导出、日志与 trace
+- 16.3 压测与基准：llm-perf、benchmark harness、真实 trace 回放、负载生成器
+- 16.4 容量规划模型：从流量画像（QPS × ISL × OSL 分布）到 GPU 数量
+- 16.5 SLO 工程：P99 TTFT 目标的分解与保障
+- **方法论**：goodput 优先的 A/B 测试（控制变量、同 SLA 口径对比）
+
+#### 第 17 章 成本优化与推理经济学
+- 17.1 单位经济模型：token 成本 = f(卡型、利用率、命中率、电费、折旧、网络)
+- 17.2 技术 → 成本映射表：每项优化对 $/M token 的影响
+- 17.3 Spot/竞价实例、混部、超售的权衡与风险
+- 17.4 异构降级与优雅退化（SLO 内自动换卡型）
+- 17.5 绿色推理：碳强度感知调度
+- **案例**：PD 分离 goodput 收益数据与成本口径辨析（1.3–2.3× 从哪来）
+
+---
+
+### 第四部分：生态与实践层 —— 业界调研与从零搭建（第 18–23 章）
+
+**目标读者**：准备动手的工程师与架构师。把前三部分知识落到真实开源生态。
+
+#### 第 18 章 开源推理引擎深度调研
+- 18.1 vLLM：V0→V1 演进、生态位、platform plugin、多模态（vLLM-Omni）
+- 18.2 SGLang：RadixAttention/HiCache、RL rollout 生态、结构化输出
+- 18.3 TensorRT-LLM：NVIDIA 全栈、编译期优化、Wide-EP
+- 18.4 其他：TGI、MLC-LLM、llama.cpp、DeepSpeed-Inference
+- 18.5 横向对比表：架构哲学、性能、硬件覆盖、模型覆盖、API、社区活跃度
+- **源码走读**：三引擎 scheduler 设计对比
+
+#### 第 19 章 开源服务框架与平台调研
+- 19.1 llm-d：IGW+EPP、inference scheduler（P/D、KV、SLA、load 感知）、KV cache manager、variant autoscaler
+- 19.2 AIBrix：网关路由、LoRA 高密度、异构 GPU、StormService 多节点、KV offloading
+- 19.3 NVIDIA Dynamo + NIM：Planner / Smart Router / KV Cache Manager / NIXL 四件套
+- 19.4 通用 serving 框架定位：Ray Serve、KServe（CNCF）、Triton、BentoML、Seldon
+- 19.5 基础设施组件：HAMi、Volcano、GPUStack、KubeRay
+- 19.6 选型决策树：什么规模、什么团队、什么场景用什么
+- **对比表**：开源 MaaS 栈能力矩阵（按控制面/数据面/缓存/调度拆分）
+
+#### 第 20 章 KV Cache 与数据传输生态
+- 20.1 开源实现对比：LMCache、Mooncake（Transfer Engine / Store）、NIXL、FlexKV、InfiniStore
+- 20.2 Redis/Valkey 生态与大 value 优化实践
+- 20.3 传输技术：RDMA/RoCE/IB、GPUDirect RDMA、NVMe-oF、多网卡聚合、零拷贝
+- 20.4 与推理引擎的集成路径（connector 接口标准化现状）
+- **实战**：为自建 MaaS 选择并验证 KV 后端
+
+#### 第 21 章 云厂商 MaaS 案例研究
+- 21.1 Azure OpenAI / OpenAI：公开架构分享解读
+- 21.2 AWS Bedrock / Inferentia / Trainium
+- 21.3 火山引擎方舟：PD 分离、KV 缓存、弹性的公开实践
+- 21.4 阿里百炼 / 硅基流动 / DeepSeek 官方 API 的推理优化公开信息
+- 21.5 方法论：如何从公开信息反推云端推理架构
+- **案例**：DeepSeek 公开部署方案的成本核算（$87k/天 278 节点口径还原）
+
+#### 第 22 章 实战：从零搭建一个 MaaS 平台（贯穿式）
+- 22.1 Day 1：单机 vLLM + OpenAI 兼容 API + 基本指标
+- 22.2 Day 2：K8s 化 + 推理网关 + 基础路由
+- 22.3 Day 3：prefix caching + LMCache + Redis 分层缓存
+- 22.4 Day 4：PD 分离 + 缓存感知路由
+- 22.5 Day 5：监控 + 压测 + SLO 达标 + 成本核算报告
+- 22.6 复盘：架构决策记录（ADR）模板与演进路线
+- **交付物**：可复现的部署仓库 + benchmark 报告 + runbook
+
+#### 第 23 章 开放问题与未来趋势
+- 23.1 推理系统开放问题清单（全书汇总，均标注为 open）：
+  - KV 语义标准化与跨引擎复用
+  - 统一内存层次与放置策略（谁来决定 KV 放哪一层）
+  - 异构集群的 SLO 保证与容量规划
+  - 自调优推理系统（auto-tuning 的泛化与稳定性）
+  - 长上下文 + agentic 工作负载的调度建模
+  - 训练-推理一体：RL rollout 协同、权重热更新（53s → 7.2s 案例）
+  - 推理成本模型的可预测性
+- 23.2 趋势：机架级系统（NVL72）、光互联、chiplet、推理专用芯片、端云协同
+- 23.3 十年展望
+
+---
+
+## 三、附录
+
+- **附录 A**：术语表（中英对照）
+- **附录 B**：论文与资料清单（2023–2026，按主题分组：注意力 / 调度 / 量化 / 系统）
+- **附录 C**：开源项目清单（含定位、活跃度、集成关系图；注明维护更新机制）
+- **附录 D**：基准测试数据表（**所有性能数字以自测复现为准**，书中仅记录测量方法与口径）
+- **附录 E**：学习路径（入门 2 周 / 进阶 2 月 / 专家半年+）
+- **附录 F**：每章配套代码与实验映射（docs ↔ code 对照表）
+
+## 四、贯穿全书的标记约定
+
+- 【前沿】：2025–2026 业界最新方案（需定期复核更新）
+- 【开放问题】：尚无定论的问题，明确 left open
+- 【实战】：可复现代码/实验
+- 【源码走读】：基于开源引擎源码的分析
+- 【案例】：生产环境真实数据与复盘
+- 【关键决策】：工程权衡的决策框架
+
+## 五、延伸与深挖篇目（v3 增补）
+
+主干的 23 章给出"从原理到平台"的骨架；**延伸与深挖篇**把三类内容补齐：**工程细节的纵深**（原理→源码→脚本）、**新形态负载**（多适配器、非生成式模型）、**平台必备子系统**（网关治理、评测、发布）。
+
+### 5.1 深挖篇（对应部分内的纵深）
+
+| 篇目 | 所属 | 补齐什么 |
+|---|---|---|
+| 深挖 · 注意力机制与位置编码 | 第一部分 | RoPE 数学推导、attention sink、softmax 数值稳定、GQA 共享、KV 布局 HND/NHD |
+| 深挖 · 推理定量工具箱 | 第一部分 | 显存账本、Roofline 时延下界、并发上限、排队论、goodput 曲线、成本模型（可运行脚本） |
+| 深挖 · PagedAttention 源码走读 | 第一部分 | vLLM V1 BlockPool / SGLang RadixCache、命中率实验方法论、调优对照表 |
+| 深挖 · 投机解码的数学 | 第一部分 | 接受率 α、最优 draft 长度 k\*、与 batch 的交互、实测方法 |
+| 深挖 · 推理调度器设计 | 第二部分 | 调度问题形式化、token 预算 tradeoff、优先级与公平性、抢占、CPU 瓶颈识别 |
+| 深挖 · 推理 Kernel 优化 | 第二部分 | GPU 执行模型、FlashAttention tile/online softmax、CUTLASS、融合算子、GroupGEMM、CUDA graph 坑 |
+| 深挖 · MoE 推理服务工程 | 第二部分 | 显存-负载-通信三难、EP 度与 regime、EPLB 重排、量化策略、失败模式 |
+| **深挖 · 引擎后端与特性兼容矩阵** | 第二部分 | **后端注册表与选择逻辑、特性×特性/×硬件矩阵、编译等级、进程架构与 CPU 预算、NUMA** |
+| **深挖 · GPU 共享原语：MIG、MPS 与 vGPU** | 第二部分 | **五个隔离层次、MIG 硬件分区与 profile、MPS 上下文共享、软切分的代价、选型决策** |
+
+### 5.2 延伸篇（平台必备子系统与新形态负载）
+
+| 篇目 | 所属 | 补齐什么 |
+|---|---|---|
+| 延伸 · 多模态推理服务 | 第三部分 | EPD 三分离、encoder 全局缓存、视觉 token 账本、encoder 并行与多模态缓存 |
+| 延伸 · 容量规划方法论 | 第三部分 | 流量画像 → 副本数四步推导、分层容量、评审模板 |
+| 延伸 · 故障排查案例库 | 第三部分 | 15 个症状 → 定位命令 → 根因 → 修复 → 预防 |
+| 延伸 · 安全与合规治理 | 第三部分 | 威胁模型、KV 卸载的数据残留、提示注入、审计、Guardrails 推理侧 |
+| **延伸 · 多 LoRA 与适配器服务** | 第三部分 | **adapter 显存账本、multi-LoRA kernel 代价、动态加载安全边界、MoE LoRA 布局陷阱、adapter × 缓存键** |
+| **延伸 · Embedding 与 Rerank 推理服务** | 第三部分 | **pooling 推理特性、bi/cross/late-interaction 三范式、端点与归一化语义、混部与容量** |
+| **延伸 · 网关性能、限流与背压** | 第三部分 | **网关 CPU 瓶颈模型、分词后端、SSE 背压、限流算法谱系、网关级压测** |
+| **延伸 · 计量、计费与多租户账本** | 第三部分 | **成本账 vs 计量账、三价口径、共享前缀归属、幂等去重、账单聚合与三层对账、配额与欠费** |
+| **延伸 · 批处理与异步离线推理** | 第三部分 | **Batch API 语义、凑批与吞吐权衡、独立批池、成本优化清单、分片幂等与断点续跑** |
+| **延伸 · 内容安全与 Guardrails 推理侧工程** | 第三部分 | **三类审核点的推理代价、级联审核的成本延迟模型、流式增量审核、误杀与漏放双评测** |
+| 延伸 · Agentic 与 RL Rollout 推理 | 第四部分 | 会话亲和、上下文管理策略、权重热更新与缓存一致性 |
+| 实战 · 端到端性能调优手册 | 第四部分 | 基线建立 → 瓶颈决策树 → P0–P3 优化矩阵 → A/B Guardrail → ADR |
+| **延伸 · 推理评测与质量闭环** | 第四部分 | **三层评测、golden set 过拟合、judge 校准、A/B 样本量与显著性、回归门禁** |
+| **延伸 · 模型发布、灰度与回滚** | 第四部分 | **版本向量、灰度策略谱系、版本 × 缓存键绑定、四组指标与自动回滚、发布清单** |
+
+### 5.3 v3 增补的三条主线
+
+```text
+1) "能跑"是一层独立于"跑得快"的能力：
+   后端选择与特性兼容性是引擎的能力协商层，必须像 API 一样被文档化、被测试。
+
+2) MaaS 的负载不止生成式：
+   多适配器（1 base + N adapter）与非生成式模型（embedding/rerank/分类）
+   有各自的显存账本、调度策略、缓存语义与容量口径。
+
+3) 平台工程不止"把请求转发出去"：
+   入口治理（网关/限流/背压）、质量闭环（评测/门禁/显著性）、
+   变更治理（版本化/灰度/回滚）是 MaaS 的三个必备子系统，
+   且它们与"性能"共享同一套度量口径（goodput）。
+```
+
+### 5.4 v3 增补的第二批（第四轮）：从"能服务"到"能运营"
+
+```text
+这一批补的是 MaaS 真正进入生产后才会暴露的四件事：
+
+1) 隔离是硬件级决策（第 2.10 篇）
+   MIG / MPS / 软切分不是同一件事的三种实现，而是三种不同的隔离强度与变更成本。
+   → 判定顺序：先问"故障域要多大"，再问"利用率要多高"。
+
+2) 计量是平台的商业接口（3.14 篇）
+   计费口径一旦对外承诺就极难更改；共享前缀的归属难，根因是
+   "缓存归属 ≠ 请求归属"；计费对象应是客户实际获得的服务，而非平台消耗的算力。
+
+3) 批处理是成本洼地，但需要独立调度模型（3.15 篇）
+   批与在线的参数方向相反（batch、投机解码、缓存）；
+   隔离方向必须是"批任务借用在线空闲"，否则批任务一跑在线就变慢。
+
+4) 内容安全是推理负载，不是旁路检查（3.16 篇）
+   审核有自己的容量、成本、SLO 与故障模式；
+   误杀与漏放是一对矛盾，必须同时度量、同时进门禁。
+```
+
+---
+
+## 六、写作计划与里程碑
+
+- **阶段一（地基层，第 1–6 章）**：现代架构 + PagedAttention 原理 + 两阶段分析打底
+- **阶段二（引擎层，第 7–11 章）**：多卡协同 + PD 分离 + 异构（重点章节，需实测数据支撑）
+- **阶段三（平台层，第 12–17 章）**：MaaS 核心，与业界平台调研同步推进
+- **阶段四（生态与实践层，第 18–23 章）**：开源调研 + 从零搭建实战 + 开放问题汇总
+
+## 七、关键结论
+
+本书记录的是从"会用 API"到"能造 MaaS 平台"的完整知识谱系：以**推理经济学（goodput 优先）**为价值观，以 **KVCache 一等公民**为技术主线，以**地基层 → 引擎层 → 平台层 → 生态实践层**为认知路径，培养能够打通"模型-引擎-硬件-平台"四层的大模型推理工程师。

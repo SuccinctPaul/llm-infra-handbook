@@ -1,0 +1,400 @@
+---
+title: 延伸 · 多 LoRA 与适配器服务
+description: base + adapter 的显存账本、multi-LoRA kernel 与调度代价、动态加载与安全边界、MoE LoRA 布局陷阱、adapter 与前缀缓存的正确性绑定。
+sidebar_position: 3.11
+---
+
+# 延伸：多 LoRA 与适配器服务
+
+> 本篇补 MaaS 里最常见的一种服务形态：**一个 base 模型 + 几十上百个业务适配器**。
+> 它看起来像"省显存的小模型"，实际上是**引擎调度、缓存键设计、多租户隔离三者的联合难题**。
+
+## 功能概述
+
+- **定位**：多 LoRA 是平台层问题而非模型层问题——它牵涉权重生命周期、批组织、缓存键与租户隔离。
+- **前置知识**：第 3 章（KV Cache 管理）、第 13 章（网关与多租户）。
+- **产出**：能设计一套"1 base + N adapter"的部署形态，避开 adapter 串味与缓存错配两类正确性事故。
+
+## 核心内容
+
+### 1. 服务形态：为什么是"1 base + N adapter"
+
+```text
+朴素做法（不推荐）：每个业务微调出一个完整模型
+  → N 份权重 = N 份显存 = N 倍冷启动 = N 份版本管理负担
+
+LoRA 做法：共享 base 权重，每个业务只存一份低秩增量
+  → 显存从 N×W 降到 W + N×ΔW
+  → 新增一个业务 = 拉一份几十 MB 的 adapter，而不是几百 GB 的权重
+  → 这是 MaaS「模型市场」能成立的前提
+```
+
+平台视角的收益：**新增租户/新业务上线，从"分钟级拉权重 + 扩容"变成"秒级挂载 adapter"**。
+
+### 2. 显存账本：adapter 到底有多贵
+
+单个线性层的 LoRA 参数量：
+
+```text
+ΔW 参数数 = r × (d_in + d_out)      （A 矩阵 r×d_in，B 矩阵 d_out×r）
+```
+
+以 Llama-3-8B（hidden 4096、32 层、FFN 14336、8 个 KV 头）为例，对全部 7 个投影矩阵做 LoRA：
+
+```text
+每层：q(8192r) + k(5120r) + v(5120r) + o(8192r) + gate(18432r) + up(18432r) + down(18432r)
+    = 81920 r
+全模型：32 层 × 81920 r = 2,621,440 r
+
+r = 16 → 约 4.19e7 参数 → FP16 约 84 MB
+r = 64 → 约 1.68e8 参数 → FP16 约 336 MB
+```
+
+**关键结论**：
+
+```text
+- 单个 adapter 的权重非常小（几十 MB 级）
+- 真正的显存开销来自「预留槽位」：引擎按 max_loras × max_lora_rank 一次性分配
+  → 32 个 rank=64 adapter 的预留 ≈ 32 × 336 MB ≈ 10.7 GB
+  → 这笔钱要在启动参数里算清楚，而不是等运行时 OOM
+- 显存不是多 LoRA 的瓶颈，**批组织与 kernel** 才是
+```
+
+```bash
+# 与 KV Cache 池争夺显存的参数（与第 3 章的显存账本一起算）
+# 参数名与默认值以官方文档为准
+vllm serve <base> \
+  --enable-lora \
+  --max-lora-rank 64 \
+  --max-loras 32 \
+  --max-cpu-loras 128
+```
+
+| 参数 | 含义 | 调大的代价 |
+|---|---|---|
+| `--max-lora-rank` | 支持的最大 rank | **显存按 rank 线性放大**；官方明确建议取"计划使用的最大 rank"，不要虚高 |
+| `--max-loras` | 同时常驻 GPU 的 adapter 数 | 显存线性放大 |
+| `--max-cpu-loras` | 可在 CPU 侧缓存的 adapter 数 | 占主机内存；换入有延迟 |
+| `--lora-target-modules` | 只对指定模块施加 LoRA | 减少计算量与显存；如只挂 `q_proj` |
+
+> 经验规则：**`max_lora_rank` 取计划中最大 rank 的精确值**。把 16 写成 256 会按 16 倍预留，是最常见的浪费。
+
+### 3. multi-LoRA kernel：难在哪
+
+朴素实现会让每个 adapter 各跑一个 batch：
+
+```text
+朴素：adapter A 的 8 个请求  → 一次 forward（权重 = A）
+      adapter B 的 8 个请求  → 一次 forward（权重 = B）
+问题：batch 规模被切成小片，GPU 利用率随 adapter 数量线性下降；
+      权重被反复换入换出，decode 的带宽预算被白白吃掉
+```
+
+主流解法是 **token 级分槽（sliced / punica 风格）**：
+
+```text
+一个 batch 内混合多个 adapter 的 token
+  → kernel 内部按 token 携带的 adapter 槽位号，为每个 token 分组选权重
+  → 一次 forward 服务所有 adapter，权重按需从显存槽位切出
+代价：
+  - kernel 需要保持 token 按槽位分组（sort/permutation），引入额外调度开销
+  - 权重槽位要常驻（显存 = max_loras × adapter 权重）
+  - CUDA graph 捕获对"槽位集合变化"更敏感
+```
+
+**平台层必须知道的三个后果**：
+
+```text
+1) 批组织不再是"按请求分批"，而是"按 adapter 分组后合并"——调度器的 batch 组成策略
+   会直接影响多 LoRA 的效率（见第 2 章调度器深挖）
+2) adapter 数量多而每个 adapter 请求少时，合并收益被排序开销吃掉
+   → 经验：单 adapter 在途请求 < 8 时，多 LoRA 相对"每个 adapter 独立实例"未必更快
+3) 投机解码与 LoRA 在主流引擎中**不兼容**（见上一章兼容矩阵）
+   → 多 LoRA 服务通常要放弃投机解码这条延迟优化路径
+```
+
+### 4. 动态加载、卸载与安全边界
+
+静态挂载：
+
+```bash
+vllm serve meta-llama/Llama-3.2-3B-Instruct \
+  --enable-lora \
+  --lora-modules sql-lora=jeeejeee/llama32-3b-text2sql-spider
+```
+
+动态挂载（需显式开启环境变量）：
+
+```bash
+export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
+
+# 加载
+curl -X POST http://localhost:8000/v1/load_lora_adapter \
+  -H "Content-Type: application/json" \
+  -d '{"lora_name": "sql_adapter", "lora_path": "/path/to/sql-lora-adapter"}'
+
+# 卸载
+curl -X POST http://localhost:8000/v1/unload_lora_adapter \
+  -H "Content-Type: application/json" \
+  -d '{"lora_name": "sql_adapter"}'
+```
+
+> **安全边界（务必读）**：官方文档明确标注——该特性**带安全风险，不应在生产使用，除非处于完全隔离、完全可信的环境**。
+> 原因很直接：动态加载 = 允许运行时从指定路径载入权重文件，而权重文件的反序列化本身就是 RCE 面（见[安全与合规治理](/part3/security-governance)）。
+> 生产可行的做法是**自建 resolver 插件**（把"谁能加载哪个 adapter"的鉴权与审计收到平台侧），而不是直接开放通用加载端点。
+
+### 5. LoRAResolver 插件：把加载权收到平台侧
+
+```text
+内置 resolver（示例）：
+  lora_filesystem_resolver  → 从本地目录加载
+                               VLLM_PLUGINS=lora_filesystem_resolver
+                               VLLM_LORA_RESOLVER_CACHE_DIR=/path/to/adapters
+  lora_hf_hub_resolver      → 从 HuggingFace Hub 拉取
+                               VLLM_PLUGINS=lora_hf_hub_resolver
+                               VLLM_LORA_RESOLVER_HF_REPO_LIST=org/repo-a,org/repo-b
+
+行为：请求里的 model 名（= adapter 名）未加载时，
+      resolver 自动解析、下载、加载，第一个成功的生效
+```
+
+自建 resolver 骨架（生产推荐路径：鉴权 + 审计 + 签名校验都在这里收口）：
+
+```python
+import os
+import s3fs
+from vllm.lora.request import LoRARequest
+from vllm.lora.resolver import LoRAResolver
+
+class S3LoRAResolver(LoRAResolver):
+    """平台侧 resolver：把 adapter 拉取、校验、记账都收口在自己手里"""
+
+    def __init__(self):
+        self.s3 = s3fs.S3FileSystem()
+        self.s3_path_format = os.getenv("S3_PATH_TEMPLATE")
+        self.local_path_format = os.getenv("LOCAL_PATH_TEMPLATE")
+
+    async def resolve_lora(self, base_model_name, lora_name):
+        s3_path = self.s3_path_format.format(base_model_name=base_model_name, lora_name=lora_name)
+        local_path = self.local_path_format.format(base_model_name=base_model_name, lora_name=lora_name)
+        await self.s3._get(s3_path, local_path, recursive=True, maxdepth=1)
+        return LoRARequest(
+            lora_name=lora_name,
+            lora_path=local_path,
+            lora_int_id=abs(hash(lora_name)),
+        )
+```
+
+```python
+# 注册
+from vllm.lora.resolver import LoRAResolverRegistry
+LoRAResolverRegistry.register_resolver("s3_resolver", S3LoRAResolver())
+```
+
+> 平台侧该补的东西（内置 resolver 不提供）：**tenant → adapter 的授权校验、adapter 的签名/哈希校验、加载审计事件、每租户 adapter 数量配额**。
+
+### 6. 原地重载：RL 与高频迭代场景
+
+```bash
+# 用同名 adapter 覆盖已加载的权重（不中断在途推理）
+curl -X POST http://localhost:8000/v1/load_lora_adapter \
+  -H "Content-Type: application/json" \
+  -d '{"lora_name": "my-adapter", "lora_path": "/path/to/adapter/v2", "load_inplace": true}'
+```
+
+```text
+适用场景：RL rollout 中 adapter 每次训练步都在变
+关键约束（与第 4 章的权重热更新一致）：
+  - adapter 权重变了 ⇒ 用旧 adapter 算出的 KV Cache 必须失效
+  - 若适配器模型带前缀缓存/分层缓存，必须 flush 或把 adapter 版本写进缓存键
+  - 原地重载本身不保证缓存失效——这一条要由平台显式保证
+```
+
+### 7. MoE LoRA 的 2D / 3D 布局陷阱（最容易踩的坑）
+
+MoE 模型的 LoRA 权重有两种物理布局：
+
+```text
+2D（逐专家，megatron 风格）：
+  ...experts.{idx}.gate_proj.lora_A.weight
+  ...experts.{idx}.up_proj.lora_A.weight
+  ...experts.{idx}.down_proj.lora_A.weight
+  → 每个专家一组
+
+3D（融合，peft 风格）：
+  ...experts.gate_up_proj.lora_A.weight
+  ...experts.down_proj.lora_A.weight
+  → 沿首维堆叠所有专家的单个张量
+```
+
+混部两种格式：
+
+```bash
+vllm serve Qwen/Qwen3.6-35B-A3B \
+  --enable-lora \
+  --enable-mixed-moe-lora-format \
+  --tensor-parallel-size 4 --enable-expert-parallel \
+  --lora-modules \
+    '{"name": "lora-2d", "path": "path/to/2d-adapter", "is_3d_lora_weight": false}' \
+    '{"name": "lora-3d", "path": "path/to/3d-adapter", "is_3d_lora_weight": true}'
+```
+
+> **官方明确警告**：开启 `--enable-mixed-moe-lora-format` 后，引擎**信任调用方声明的 `is_3d_lora_weight`，不会逐一校验布局**。声明错误会导致加载失败或**输出结果错误**（比加载失败更危险）。
+> 未开启该开关时，`is_3d_lora_weight` 被忽略，adapter 布局必须与 base 模型一致。
+
+**工程对策**：
+
+```text
+1) adapter 入库时登记布局（2D/3D），加载时由平台注入该字段，绝不让客户端自由声明
+2) 上线前用金丝雀请求验证输出（错误布局常常不报错，只是变差）
+3) MoE base 模型默认不开混部，除非确有 2D/3D 两种来源
+```
+
+### 8. adapter × 前缀缓存：正确性陷阱【关键决策】
+
+这是本章最重要的一条。
+
+```text
+事实：前缀缓存的命中键 = token 序列的块哈希
+事实：同一个 prompt 在 adapter A 与 adapter B 下产生的 KV **完全不同**
+危险：若缓存键不含 adapter 身份，A 的前缀会命中 B 的 KV → 静默的错误输出
+```
+
+引擎侧对此有处理（多 LoRA 与 prefix caching 在主流引擎中是兼容的），但**平台自建的部分必须自己保证**：
+
+| 场景 | 风险 | 处置 |
+|---|---|---|
+| 引擎内 prefix cache | 低（引擎负责） | 升级到支持该处理的版本；回归验证 |
+| 自建 KV Connector / LMCache 后端 | **高** | 缓存键必须含 adapter 身份：`...@lora:{lora_name}@lora_id` |
+| 跨实例 / 跨引擎的全局 KV 池 | **高** | 同上；并把 adapter 版本纳入键 |
+| RL 场景原地重载 adapter | **高** | 重载后强制 flush 或 bump adapter 版本号 |
+
+> 参见 [KV Connector 接口](/reference/connector-api) 中的键设计一节：键里少一个维度，就是一次跨租户的正确性事故。
+> 这条与第 14 章的"缓存键必须含租户维度"是同一个原理的两次应用：**缓存是按"产生它的全部输入"索引的，漏掉任何一项都会串味。**
+
+### 9. adapter 级路由与租户隔离
+
+把 adapter 注册成独立模型名后，路由层可以把它当普通模型处理：
+
+```json
+{
+  "id": "sql-lora",
+  "object": "model",
+  "root": "jeeejeee/llama32-3b-text2sql-spider",
+  "parent": "meta-llama/Llama-3.2-3B-Instruct",
+  "owned_by": "vllm"
+}
+```
+
+```text
+网关侧得到的好处：
+  - 模型目录（model catalog）天然区分 base 与 adapter，可做租户可见性控制
+  - 路由可按 adapter 亲和：同一 adapter 的请求倾向落同一实例，提升其权重驻留命中率
+  - 配额可挂在 adapter 上（比挂在 base 上更贴近业务）
+
+仍然要自己做的：
+  - 一个租户能访问哪些 adapter（授权矩阵）
+  - adapter 数量与 rank 的配额（防止占满 max_loras 槽位）
+  - 卸载时的引用计数（有在途请求时不能卸载）
+```
+
+### 10. 陷阱清单
+
+| 陷阱 | 表现 | 处置 |
+|---|---|---|
+| `max_lora_rank` 虚高 | 显存按 rank 线性浪费，可能 OOM | 取实际最大 rank |
+| 不同 adapter 共享前缀缓存 | 输出静默错误 | 缓存键含 adapter 身份；重载后 flush |
+| MoE adapter 布局声明错误 | 加载失败，或输出变差不报错 | 平台注入布局字段 + 金丝雀验证 |
+| 开放通用动态加载端点 | 权重反序列化 RCE 面 | 自建 resolver，收口鉴权与审计 |
+| 多 LoRA + 投机解码 | 引擎直接拒绝或行为异常 | 查兼容矩阵；放弃投机或分实例部署 |
+| adapter 数量多、单 adapter 请求稀疏 | 排序/分槽开销吃掉收益 | 评估"每 adapter 独立实例" vs 共享实例 |
+| 原地重载后未清缓存 | RL 训练用旧 KV，梯度失真 | 重载即 bump 版本或 flush |
+| 把 adapter 当普通模型暴露给所有租户 | 越权访问他人业务适配器 | 授权矩阵 + 模型目录可见性 |
+
+## 配置与命令参考
+
+```bash
+# 最小可用：静态挂载两个 adapter
+vllm serve meta-llama/Llama-3.2-3B-Instruct \
+  --enable-lora \
+  --max-lora-rank 16 \
+  --max-loras 8 \
+  --lora-modules \
+    '{"name": "sql-lora", "path": "path/to/sql-lora", "base_model_name": "meta-llama/Llama-3.2-3B-Instruct"}' \
+    '{"name": "tone-lora", "path": "path/to/tone-lora", "base_model_name": "meta-llama/Llama-3.2-3B-Instruct"}'
+
+# 请求侧：model 字段直接写 adapter 名
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "sql-lora", "messages": [{"role": "user", "content": "统计各机型订单量"}]}'
+```
+
+| 能力 | 配置入口 |
+|---|---|
+| 启用 LoRA | `--enable-lora` |
+| 静态挂载 | `--lora-modules`（`name=path` 或 JSON 带 `base_model_name`） |
+| 槽位与 rank | `--max-loras` / `--max-cpu-loras` / `--max-lora-rank` |
+| 作用范围 | `--lora-target-modules`（如 `q_proj o_proj down_proj`） |
+| 动态加载/卸载 | `/v1/load_lora_adapter` / `/v1/unload_lora_adapter`（需 `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`） |
+| 原地重载 | 加载请求体 `load_inplace: true` |
+| MoE 混合布局 | `--enable-mixed-moe-lora-format` + 请求体 `is_3d_lora_weight` |
+| 分类头 adapter | `--max-lora-cls-labels`（不同 `num_labels` 的 adapter 共存） |
+| 多模态默认 adapter | `--default-mm-loras '{"audio": "<adapter>"}'` |
+
+## 使用示例：adapter 容量与槽位规划
+
+```python
+GIB = 1024 ** 3
+
+def lora_budget(lora_rank, n_modules_per_layer, hidden, kv_hidden, ffn, layers,
+                dtype_bytes=2, max_loras=8, max_cpu_loras=64):
+    """估算多 LoRA 的权重显存与 CPU 侧缓存预算"""
+    per_layer = lora_rank * (
+        (hidden + hidden) +          # q_proj
+        (hidden + kv_hidden) +       # k_proj
+        (hidden + kv_hidden) +       # v_proj
+        (hidden + hidden) +          # o_proj
+        (hidden + ffn) +             # gate_proj
+        (hidden + ffn) +             # up_proj
+        (ffn + hidden)               # down_proj
+    )
+    per_adapter = per_layer * layers * dtype_bytes
+    gpu_reserved = per_adapter * max_loras
+    cpu_reserved = per_adapter * max_cpu_loras
+    return dict(
+        per_adapter_mb=round(per_adapter / 1024 ** 2, 1),
+        gpu_reserved_gib=round(gpu_reserved / GIB, 2),
+        cpu_reserved_gib=round(cpu_reserved / GIB, 2),
+    )
+
+# Llama-3-8B，rank=16，8 个 GPU 槽位 / 64 个 CPU 槽位
+print(lora_budget(16, 7, 4096, 1024, 14336, 32))
+# → 单 adapter ≈ 84 MB；GPU 预留 ≈ 0.63 GiB；CPU 预留 ≈ 5.0 GiB
+
+def recommend_max_loras(gpu_budget_gib, per_adapter_mib, reserve_ratio=0.3):
+    """在给定显存预算下推荐 max_loras（要给 KV 池留出余量）"""
+    usable = gpu_budget_gib * (1 - reserve_ratio)
+    return int(usable * 1024 / per_adapter_mib)
+
+print("推荐 max_loras =", recommend_max_loras(80, 84))
+# → 80GB 卡、留 30% 给 KV 池与激活 → 约 666 个槽位（远超实际需求，说明瓶颈不是显存）
+```
+
+## 小结
+
+多 LoRA 把 MaaS 的"模型市场"从资产问题变成了**编排问题**：
+
+```text
+显存账本很简单（几十 MB 一个 adapter），
+难的是三件事：
+  1) 批组织 —— 多 adapter 混批的 kernel 与调度代价
+  2) 缓存键 —— adapter 身份必须进入缓存键，否则静默串味
+  3) 加载权 —— 动态加载是 RCE 面，必须由平台收口鉴权与审计
+```
+
+## 参考资料
+
+- [vLLM LoRA Adapters 文档](https://docs.vllm.ai/en/latest/features/lora/)
+- [vLLM Features 兼容矩阵](https://docs.vllm.ai/en/latest/features/)
+- [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685)
+- [S-LoRA: Serving Thousands of Concurrent LoRA Adapters](https://arxiv.org/abs/2311.03285)

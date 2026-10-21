@@ -1,0 +1,45 @@
+---
+title: 第一部分 · 地基层（导言）
+description: 地基层的定位、读者对象与六章概览：推理为什么慢、为什么贵。
+sidebar_position: 1.0
+---
+
+# 第一部分 · 地基层
+
+**回答的问题：推理为什么慢、为什么贵？**
+
+## 定位
+
+地基层建立所有优化技术的第一性原理直觉：不理解 prefill 与 decode 的本质差异、不理解 KV Cache 的显存账本、不理解现代模型架构的稀疏性，后续所有工程优化都会退化为"调参玄学"。
+
+## 读者对象
+
+具备基本深度学习知识的工程师与研究者。读完后应能：
+
+- 解释每一项优化（分页、批处理、投机解码、量化）的动机与理论边界；
+- 定性甚至定量地估算一个模型在特定硬件上的部署形态；
+- 看懂 vLLM / SGLang 等引擎的核心设计决策。
+
+## 章节导航
+
+| 章节 | 链接 |
+|---|---|
+| 1. 现代大模型架构全景 | [/part1/modern-architectures](/part1/modern-architectures) |
+| 2. 推理的两阶段：Prefill 与 Decode | [/part1/prefill-and-decode](/part1/prefill-and-decode) |
+| 3. KV Cache 内存管理 | [/part1/kv-cache-management](/part1/kv-cache-management) |
+| 4. 解码、采样与结构化输出 | [/part1/decoding-and-sampling](/part1/decoding-and-sampling) |
+| 5. 长上下文技术 | [/part1/long-context](/part1/long-context) |
+| 6. 量化与压缩 | [/part1/quantization](/part1/quantization) |
+
+### 深挖篇
+
+| 篇目 | 链接 |
+|---|---|
+| 深挖 · 注意力机制与位置编码 | [/part1/attention-and-rope-deep-dive](/part1/attention-and-rope-deep-dive) |
+| 深挖 · 推理定量工具箱 | [/part1/inference-math-toolkit](/part1/inference-math-toolkit) |
+| 深挖 · PagedAttention 源码走读 | [/part1/paged-attention-source-tour](/part1/paged-attention-source-tour) |
+| 深挖 · 投机解码的数学 | [/part1/spec-decoding-math](/part1/spec-decoding-math) |
+
+## 一条主线
+
+架构决策（第 1 章）决定推理的成本结构；两阶段分解（第 2 章）揭示优化的方向；KV Cache 管理（第 3 章）是显存效率的核心；解码策略（第 4 章）与长上下文技术（第 5 章）决定延迟与容量；量化（第 6 章）是最后的杠杆。六章共同回答一个问题：**每一个 token 的成本由什么决定**。

@@ -1,0 +1,180 @@
+---
+title: OpenAI 兼容 API
+description: 端点清单、请求/响应字段、SSE 流式事件、结构化输出、工具调用与错误码定义。
+sidebar_position: 6.1
+---
+
+# OpenAI 兼容 API
+
+## 端点清单
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/models` | 模型与能力列表 |
+| POST | `/v1/chat/completions` | 对话补全（主端点，支持流式） |
+| POST | `/v1/completions` | 文本补全（旧式 prompt） |
+| POST | `/v1/embeddings` | 向量化 |
+| POST | `/v1/batches` | 异步批量任务（可选） |
+| GET | `/health` `/ready` | 存活/就绪探针 |
+| GET | `/metrics` | Prometheus 指标 |
+
+## 请求字段（chat/completions）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `model` | string | 模型 ID（平台内部映射真实引擎与权重） |
+| `messages` | array | 角色消息序列（system/user/assistant/tool） |
+| `stream` | bool | 是否 SSE 流式 |
+| `temperature` / `top_p` / `top_k` | number | 采样参数 |
+| `max_tokens` / `max_completion_tokens` | int | 生成上限 |
+| `stop` | string[] | 停止序列 |
+| `n` | int | 采样条数（>1 时缓存与计费需特殊处理） |
+| `seed` | int | 可复现采样（尽力而为） |
+| `response_format` | object | 结构化输出（`json_object` / `json_schema`） |
+| `tools` / `tool_choice` | object | 工具/函数调用 |
+| `logprobs` / `top_logprobs` | int | 返回对数概率（投机解码验证场景有用） |
+| `stream_options` | object | `{ "include_usage": true }` 流式末尾补 usage |
+
+## 响应字段
+
+```json
+{
+  "id": "chatcmpl-xxx",
+  "object": "chat.completion",
+  "created": 1735689600,
+  "model": "qwen2.5-7b",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "..."},
+    "finish_reason": "stop"
+  }],
+  "usage": {
+    "prompt_tokens": 512,
+    "completion_tokens": 128,
+    "total_tokens": 640,
+    "prompt_tokens_details": {"cached_tokens": 384}
+  }
+}
+```
+
+`cached_tokens` 是缓存命中计费的关键字段：命中部分应按折扣计价，同时它也是第 14 章缓存命中率的业务侧观测口径。
+
+## SSE 流式事件
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+
+data: {"id":"chatcmpl-xxx","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"你"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-xxx","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"好"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-xxx","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{...}}
+
+data: [DONE]
+```
+
+工程注意：每个 chunk 是 `data: ` 前缀 + JSON + 空行；客户端需处理心跳（`: ping`）与断线重连（`Last-Event-ID`）。
+
+## 结构化输出
+
+```bash
+curl http://gateway:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen2.5-7b",
+    "messages": [{"role": "user", "content": "提取订单号与金额：订单 A-1024，金额 299.00 元"}],
+    "temperature": 0,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "order",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "order_id": {"type": "string"},
+            "amount": {"type": "number"}
+          },
+          "required": ["order_id", "amount"],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    }
+  }'
+```
+
+## 工具调用（function calling）
+
+```json
+{
+  "model": "qwen2.5-7b",
+  "messages": [
+    {"role": "user", "content": "北京今天天气？"},
+    {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Beijing\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\": 28}"}
+  ],
+  "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+}
+```
+
+## 错误码
+
+| HTTP | `error.code` | 场景 | 建议处置 |
+|---|---|---|---|
+| 400 | `invalid_request_error` | 参数非法、schema 错误 | 修正请求 |
+| 401 | `invalid_api_key` | 鉴权失败 | 轮换密钥 |
+| 403 | `permission_denied` | 租户无权访问该模型 | 申请授权 |
+| 404 | `model_not_found` | 模型未部署 | 检查模型 ID |
+| 413 | `request_too_large` | 超上下文/超 max_tokens | 截断或换长上下文模型 |
+| 422 | `unprocessable_entity` | 结构化输出约束无法满足 | 放宽 schema |
+| 429 | `rate_limit_exceeded` | 配额耗尽 | 指数退避，读 `Retry-After` |
+| 500 | `internal_server_error` | 引擎异常 | 重试并上报 |
+| 503 | `model_overloaded` | 排队超时/过载早拒绝 | 降级或切模型 |
+
+错误体结构（与 OpenAI 一致）：
+
+```json
+{"error": {"message": "...", "type": "invalid_request_error", "code": "rate_limit_exceeded", "param": null}}
+```
+
+## 使用示例：Python 客户端（含重试与退避）
+
+```python
+import time
+from openai import OpenAI, RateLimitError, APIStatusError
+
+client = OpenAI(base_url="http://gateway:8000/v1", api_key="sk-...", max_retries=0)
+
+def chat_with_retry(**kwargs):
+    for attempt in range(5):
+        try:
+            return client.chat.completions.create(**kwargs)
+        except RateLimitError:
+            time.sleep(min(2 ** attempt, 30))
+        except APIStatusError as e:
+            if e.status_code >= 500:
+                time.sleep(min(2 ** attempt, 30))
+            else:
+                raise
+    raise RuntimeError("重试耗尽")
+
+resp = chat_with_retry(
+    model="qwen2.5-7b",
+    messages=[{"role": "user", "content": "简述 PD 分离"}],
+    max_tokens=256,
+    stream=False,
+)
+print(resp.usage.prompt_tokens_details.cached_tokens)  # 缓存命中 token 数（引擎支持时）
+```
+
+## 兼容性自检清单
+
+```text
+□ 空 content / 空 messages 的边界行为
+□ stream=True 时 usage 是否随末包返回（stream_options.include_usage）
+□ 长连接的空闲超时与心跳
+□ 多模态 content 数组格式（见 /part3/multimodal-serving）
+□ finish_reason 覆盖：stop / length / tool_calls / content_filter
+□ 计费口径：cached_tokens 折扣是否生效
+```

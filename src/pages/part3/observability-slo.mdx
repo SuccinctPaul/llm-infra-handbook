@@ -1,0 +1,86 @@
+---
+title: 第 16 章 · 可观测性、SLO 与容量规划
+description: 推理专用指标体系、监控栈、压测方法论、容量规划模型与 SLO 工程。
+sidebar_position: 3.5
+---
+
+# 第 16 章 可观测性、SLO 与容量规划
+
+## 功能概述
+
+- **定位**：没有度量就没有优化。本章建立推理系统的指标体系、压测方法论与容量规划模型。
+- **前置知识**：第 2 章（指标体系）。
+- **产出**：一套可落地的监控看板定义与压测流程，能从流量画像推导 GPU 容量。
+
+## 核心内容
+
+### 16.1 推理专用指标体系
+
+| 指标 | 层级 | 说明 |
+|---|---|---|
+| TTFT（P50/P99） | 请求 | 首 token 延迟 |
+| ITL/TPOT | 请求 | token 间延迟 |
+| E2E 延迟 | 请求 | 端到端 |
+| **goodput** | 系统 | SLO 达标请求的吞吐（核心） |
+| 缓存命中率 | 系统 | prefix/L1/L2 分层命中 |
+| 排队时长 | 系统 | 调度等待 |
+| GPU 利用率 / 显存占用 | 硬件 | 饱和度 |
+| KV 占用 / 抢占次数 | 引擎 | 显存压力 |
+
+### 16.2 监控栈
+
+- Prometheus + Grafana：引擎 metrics 端点 + 自定义 exporter；
+- OpenTelemetry：trace 贯穿网关-路由-引擎（trace_id 全链路透传）；
+- 日志：请求级结构化日志（脱敏），与 trace 关联。
+
+### 16.3 压测与基准
+
+- 工具：`vllm bench serve`、sglang bench、llm-perf；
+- 负载生成：按真实流量画像（QPS × ISL × OSL 分布）合成，而非固定 prompt；
+- trace 回放：用生产 trace 复现峰值形态；
+- 方法论：控制变量、同 SLO 口径、多次重复取分位数。
+
+### 16.4 容量规划模型
+
+```text
+所需 GPU 数 ≈ f(峰值 QPS, ISL/OSL 分布, SLO 目标, 单卡容量曲线, 缓存命中率)
+步骤：
+  1. 压测得到单实例的 goodput-QPS 曲线（按请求形态分层）
+  2. 用 Little's Law 校验排队延迟
+  3. 按目标 SLO 取曲线工作点，乘以冗余系数（N+1 / 峰值缓冲）
+  4. 叠加冷启动与故障域约束（AZ 分布、最小副本数）
+```
+
+### 16.5 SLO 工程
+
+- 目标分解：E2E SLO = 网关耗时 + 排队 + TTFT + 生成时长；
+- 错误预算：SLO 未达标的请求计入预算消耗，驱动可靠性投入优先级；
+- A/B 与灰度：goodput 口径对比（同 SLA、同流量形态）。
+
+## 使用示例：核心看板 PromQL（示例）
+
+```promql
+# P99 TTFT（直方图分位数，指标名以引擎实际导出为准）
+histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))
+
+# 前缀缓存命中率
+sum(rate(vllm:gpu_prefix_cache_hits[5m])) / (sum(rate(vllm:gpu_prefix_cache_hits[5m])) + sum(rate(vllm:gpu_prefix_cache_queries[5m])))
+
+# GPU 利用率（DCGM）
+DCGM_FI_DEV_GPU_UTIL
+```
+
+```bash
+# vllm bench serve 压测（参数以官方文档为准）
+vllm bench serve --model Qwen/Qwen2.5-7B-Instruct \
+  --dataset-name sharegpt --num-prompts 2000 --request-rate 20
+```
+
+## 小结
+
+可观测性不是"加个 dashboard"，而是把 goodput 作为北极星指标贯穿压测、扩容、成本核算全流程。第 17 章把这一切折算成钱。
+
+## 参考资料
+
+- [Google SRE Workbook: SLO 工程](https://sre.google/workbook/implementing-slos/)
+- [vLLM Benchmarking](https://docs.vllm.ai/en/latest/contributing/benchmarks.html)

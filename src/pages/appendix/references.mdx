@@ -1,0 +1,108 @@
+---
+title: 附录 B · 论文与资料清单
+description: 按主题分组的核心论文与资料（2017–2026）。
+sidebar_position: 5.2
+---
+
+# 附录 B · 论文与资料清单
+
+## Transformer 与架构
+
+| 资料 | 主题 |
+|---|---|
+| [Attention Is All You Need](https://arxiv.org/abs/1706.03762)（2017） | Transformer 原始论文 |
+| [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)（2023） | 分组查询注意力 |
+| [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)（2024） | MLA + DeepSeekMoE + FP8 训练 |
+| [Kimi K2 Technical Report](https://arxiv.org/abs/2507.20534)（2025） | 万亿参数 MoE 开源实践 |
+
+## 注意力与长上下文
+
+| 资料 | 主题 |
+|---|---|
+| [FlashAttention](https://arxiv.org/abs/2205.14135)（2022） | I/O 感知注意力 |
+| [FlashAttention-2](https://arxiv.org/abs/2307.08691)（2023） | 并行化与工作分区优化 |
+| [Native Sparse Attention (NSA)](https://arxiv.org/abs/2502.11089)（2025，ACL Best Paper） | 硬件对齐可训练稀疏注意力 |
+| [MoBA: Mixture of Block Attention](https://arxiv.org/abs/2502.13189)（2025） | 块级稀疏注意力 |
+| [YaRN](https://arxiv.org/abs/2309.00071)（2023） | 上下文长度外推 |
+
+## 推理系统与服务
+
+| 资料 | 主题 |
+|---|---|
+| [PagedAttention (SOSP 2023)](https://arxiv.org/abs/2309.06180) | 分页 KV Cache 管理 |
+| [SGLang](https://arxiv.org/abs/2312.07104)（2023） | RadixAttention 与结构化程序执行 |
+| [Mooncake (FAST 2025)](https://arxiv.org/abs/2407.00079) | KVCache 中心化分离架构 |
+| [DistServe (OSDI 2024)](https://arxiv.org/abs/2401.09670) | PD 分离的系统化 |
+| [MegaScale-Infer (SIGCOMM 2025)](https://doi.org/10.1145/3718958.3750506) | 注意力/FFN 分解与乒乓流水 |
+| [vLLM V1 相关博文](https://blog.vllm.ai/) | V1 架构演进 |
+
+## 解码与量化
+
+| 资料 | 主题 |
+|---|---|
+| [Speculative Decoding](https://arxiv.org/abs/2211.17192)（2022） | 投机解码理论 |
+| [EAGLE](https://arxiv.org/abs/2401.15077)（2024） | 特征级投机解码 |
+| [GPTQ](https://arxiv.org/abs/2210.17323)（2022） | 训练后量化 |
+| [AWQ](https://arxiv.org/abs/2306.00978)（2023） | 激活感知权重量化 |
+| [SmoothQuant](https://arxiv.org/abs/2211.10438)（2022） | 激活平滑量化 |
+
+## 多适配器与检索
+
+| 资料 | 主题 |
+|---|---|
+| [LoRA](https://arxiv.org/abs/2106.09685)（2021） | 低秩适配的原始方法 |
+| [S-LoRA](https://arxiv.org/abs/2311.03285)（2023） | 数千并发 LoRA 适配器的服务化 |
+| [ColBERT](https://arxiv.org/abs/2004.12832)（2020） | 晚交互检索范式 |
+| [Sentence Transformers Pooling 文档](https://www.sbert.net/modules/sentence_transformer/usage/pooling.html) | pooling 类型与归一化语义 |
+
+## 评测与发布
+
+| 资料 | 主题 |
+|---|---|
+| [LLM-as-a-Judge (MT-Bench)](https://arxiv.org/abs/2306.05685)（2023） | 模型裁判的用法与偏差 |
+| [EleutherAI lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) | 学术评测框架 |
+| [promptfoo](https://www.promptfoo.dev/) | 声明式评测与 A/B |
+| [Canary Release](https://martinfowler.com/bliki/CanaryRelease.html) | 渐进式发布实践 |
+
+## 流量治理与 SRE
+
+| 资料 | 主题 |
+|---|---|
+| [Google SRE Workbook: Handling Overload](https://sre.google/workbook/handling-overload/) | 限流、负载丢弃与背压 |
+| [Dominant Resource Fairness](https://www.usenix.org/conference/hotstorage12/technical-sessions-presentation/dominant-resource-fairness) | 多资源公平分配 |
+
+## GPU 共享与隔离
+
+| 资料 | 主题 |
+|---|---|
+| [NVIDIA MIG User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/index.html) | 硬件分区的概念与部署 |
+| [NVIDIA MIG: Supported Profiles](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html) | 各卡型的 profile 规格 |
+| [NVIDIA CUDA Multi-Process Service](https://docs.nvidia.com/deploy/mps/index.html) | MPS 客户端-服务端模型与限制 |
+
+## 批处理与计量
+
+| 资料 | 主题 |
+|---|---|
+| [OpenAI Batch API 指南](https://platform.openai.com/docs/guides/batch) | 批处理语义、完成窗口与折扣 |
+| [Stripe Billing](https://docs.stripe.com/billing) | 事件式计费与幂等设计参考 |
+| [NIST AI RMF（生成式 AI 剖面）](https://www.nist.gov/itl/ai-risk-management-framework) | 内容安全与风险治理框架 |
+
+## 工程资料
+
+| 资料 | 用途 |
+|---|---|
+| [vLLM 文档](https://docs.vllm.ai/) | 引擎权威参考 |
+| [SGLang 文档](https://docs.sglang.ai/) | 引擎权威参考 |
+| [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) | NVIDIA 栈 |
+| [NVIDIA Dynamo 博客](https://developer.nvidia.com/blog/introducing-nvidia-dynamo/) | 分离式推理编排 |
+| [llm-d 文档](https://github.com/llm-d/llm-d) | K8s 原生服务栈 |
+| [AIBrix 文档](https://aibrix.readthedocs.io/) | 字节系控制面 |
+| [LMCache 技术报告](https://lmcache.ai/) | KV 缓存层 |
+| [KVCache.AI 博客](https://www.kvcache.ai/blog) | Mooncake 与生态动态 |
+| [Kubernetes Inference Gateway](https://gateway-api-inference-extension.sigs.k8s.io/) | 推理网关标准 |
+| [vLLM Attention Backend Feature Support](https://docs.vllm.ai/en/latest/design/attention_backends/) | 后端优先级与能力矩阵 |
+| [vLLM Features](https://docs.vllm.ai/en/latest/features/) | 特性×特性 / 特性×硬件兼容矩阵 |
+| [vLLM Pooling Models](https://docs.vllm.ai/en/latest/models/pooling_models/) | embedding / 分类 / 打分模型 |
+| [vLLM LoRA Adapters](https://docs.vllm.ai/en/latest/features/lora/) | 多适配器与 resolver 插件 |
+
+> 维护约定：本清单每季度复审一次，新增条目注明日期；失效链接以 Wayback Machine 归档为准。

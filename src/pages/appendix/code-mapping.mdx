@@ -1,0 +1,88 @@
+---
+title: 附录 F · 文档与代码映射
+description: 手册章节与配套代码/实验的对应关系与仓库结构规划。
+sidebar_position: 5.6
+---
+
+# 附录 F · 文档与代码映射
+
+## 功能概述
+
+本附录维护"文档章节 ↔ 配套代码/实验"的对照表，保证每一章的原理都有可运行的最小实现或实验支撑。
+
+## 仓库结构规划
+
+```text
+llm-inference-handbook/
+├── docs-site/                 # 本站（Vocs）
+├── code/
+│   ├── ch01-mini-transformer/ # 微型 GQA + MoE 前向（PyTorch）
+│   ├── ch03-mini-paged-attention/  # 块分配器最小实现
+│   ├── ch05-long-context/     # KV 估算与 FlashAttention 对比实验
+│   ├── ch06-quantization/     # 量化精度验收脚本
+│   ├── ch09-parallelism/      # 并行策略拓扑生成器
+│   ├── ch14-kv-infra/         # LMCache + Redis 部署与命中率测量
+│   ├── ch16-bench/            # 压测负载生成与指标采集
+│   ├── ch17-cost/             # token 成本计算器
+│   ├── ch22-maas-stack/       # 五天实战完整仓库
+│   ├── ch12-lora-serving/     # 多 LoRA 部署 + adapter 缓存键与隔离验证
+│   ├── ch12-embedding-serving/# embedding/rerank 端点与容量测算
+│   ├── ch13-gateway-bench/    # 网关级压测（mock 后端）与限流参数推导
+│   ├── ch23-eval-gate/        # 评测分层门禁 + 样本量/bootstrap 统计
+│   ├── ch23-release-canary/   # 版本化键设计、灰度路由与回滚状态机
+│   ├── ch24-metering-billing/ # 计量事件、三价口径与三层对账
+│   ├── ch24-batch-serving/    # 批通道参数、凑批窗口与成本测算
+│   ├── ch24-guardrails/       # 级联审核成本延迟模型与误杀/漏放评测
+│   └── ch25-gpu-sharing/      # MIG profile 与多租户切分测算
+└── traces/                    # 脱敏生产 trace（流量画像）
+```
+
+## 映射表
+
+| 章节 | 代码目录 | 类型 | 状态 |
+|---|---|---|---|
+| 1 现代大模型架构全景 | `code/ch01-mini-transformer` | 教学实现 | 规划 |
+| 2 推理的两阶段 | `code/ch16-bench`（profiling 部分） | 实验 | 规划 |
+| 3 KV Cache 内存管理 | `code/ch03-mini-paged-attention` | 教学实现 | 规划 |
+| 4 解码、采样与结构化输出 | `code/ch22-maas-stack`（Day 1） | 部署 | 规划 |
+| 5 长上下文技术 | `code/ch05-long-context` | 实验 | 规划 |
+| 6 量化与压缩 | `code/ch06-quantization` | 实验 | 规划 |
+| 7 加速器架构基础 | —（工具命令入正文） | — | 已完成（命令级） |
+| 8 推理引擎架构解剖 | —（源码走读笔记） | 分析 | 进行中 |
+| 9 多卡协同 | `code/ch09-parallelism` | 工具 | 规划 |
+| 10 PD 分离 | `code/ch22-maas-stack`（Day 4） | 部署 | 规划 |
+| 11 异构算力 | —（检查清单入正文） | — | 已完成（清单级） |
+| 12 MaaS 总体架构 | `code/ch22-maas-stack` | 部署 | 规划 |
+| 13 网关与路由 | `code/ch22-maas-stack`（Day 2） | 部署 | 规划 |
+| 14 KV Cache 基础设施 | `code/ch14-kv-infra` | 部署 + 实验 | 规划 |
+| 15 调度与弹性 | `code/ch22-maas-stack`（K8s 清单） | 部署 | 规划 |
+| 16 可观测与 SLO | `code/ch16-bench` | 工具 + 看板 | 规划 |
+| 17 成本优化 | `code/ch17-cost` | 工具 | 规划 |
+| 18–21 生态调研 | —（链接入附录 B/C） | 调研 | 持续维护 |
+| 22 从零搭建 | `code/ch22-maas-stack` | 集成 | 规划 |
+| 23 开放问题 | —（清单入正文） | — | 持续维护 |
+| 延伸 · 多 LoRA 与适配器服务 | `code/ch12-lora-serving` | 部署 + 实验 | 规划 |
+| 延伸 · Embedding 与 Rerank 服务 | `code/ch12-embedding-serving` | 部署 + 工具 | 规划 |
+| 延伸 · 网关性能与限流 | `code/ch13-gateway-bench` | 工具 + 压测 | 规划 |
+| 延伸 · 评测与质量闭环 | `code/ch23-eval-gate` | 实验 + 工具 | 规划 |
+| 延伸 · 模型发布与灰度 | `code/ch23-release-canary` | 工具 | 规划 |
+| 延伸 · 计量与计费 | `code/ch24-metering-billing` | 工具 + 实验 | 规划 |
+| 延伸 · 批处理与异步离线推理 | `code/ch24-batch-serving` | 部署 + 实验 | 规划 |
+| 延伸 · 内容安全与 Guardrails | `code/ch24-guardrails` | 实验 | 规划 |
+| 深挖 · GPU 共享原语 | `code/ch25-gpu-sharing` | 工具 | 规划 |
+| 深挖 · 后端与特性兼容矩阵 | —（矩阵与决策树入正文） | — | 已完成（矩阵级） |
+
+## 维护约定
+
+1. 新增章节页面时，同步在本表登记代码目录；
+2. 代码合并前必须通过对应章节文档中的"验收标准"；
+3. 每季度核对一次映射完整性，清理失效条目；
+4. 所有代码示例必须与文档中的命令保持一致（改一处必改另一处）。
+
+## 环境基线
+
+```text
+Python 3.12+ / PyTorch 2.x / CUDA 12.x
+Node.js 20+（文档站）
+Docker + Kubernetes 1.28+（部署实验）
+```

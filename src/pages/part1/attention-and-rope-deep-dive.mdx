@@ -1,0 +1,128 @@
+---
+title: 深挖 · 注意力机制与位置编码
+description: RoPE 数学推导、attention sink、softmax 数值稳定性、GQA 的 KV 共享与 paged attention 访存模式。
+sidebar_position: 1.7
+---
+
+# 深挖：注意力机制与位置编码
+
+> 本篇是[第 1 章](/part1/modern-architectures)与[第 3 章](/part1/kv-cache-management)的数学深挖。适合需要读懂 kernel 与论文的读者。
+
+## 1. RoPE 的数学推导
+
+### 1.1 旋转的动机
+
+绝对位置编码（sinusoidal）在长上下文外推上表现差；相对位置编码效果好但实现复杂。RoPE 的洞见：**用二维平面上的旋转编码相对位置**——query 与 key 之间的注意力分数天然只依赖它们的相对位移 m−n。
+
+### 1.2 二维情形
+
+对位置 m 的向量，将其按相邻两维配对成二维平面，每个平面旋转一个与频率相关的角度：
+
+```text
+设向量 x_m 的第 i 对分量 (x_{2i}, x_{2i+1})，频率 θ_i = base^(-2i/d)
+旋转矩阵 R(θ_i · m) 作用于该二维对：
+
+  [cos(mθ_i)  -sin(mθ_i)] [x_{2i}  ]
+  [sin(mθ_i)   cos(mθ_i)] [x_{2i+1}]
+
+即：x'_m = R(mθ_i) · x  （逐对施加）
+```
+
+### 1.3 关键性质：内积只依赖相对位移
+
+对 query 位置 m 与 key 位置 n，同一平面上的旋转满足：
+
+```text
+(R(mθ) q)^T (R(nθ) k) = q^T R(nθ)^T R(mθ) k = q^T R((m−n)θ) k
+```
+
+因为旋转矩阵正交且 R(a)R(b) = R(a+b)。于是**注意力分数天然编码相对位置 m−n**——这就是 RoPE 的全部分量。
+
+### 1.4 高频与低频的分工
+
+- 高频分量（θ_i 大）：随位置变化快，编码**局部精细位置**；
+- 低频分量（θ_i 小）：变化慢，编码**全局远程位置**；
+- 长度外推（YaRN）正是按频段分别缩放/插值——高频保局部、低频管远程，一刀切的线性插值会同时破坏两者。
+
+### 1.5 推理视角的三个结论
+
+1. **RoPE 兼容 GQA/MLA**：MLA 的解耦 RoPE 把位置信息单独走一路，避免污染低秩潜空间；
+2. **外推必须显式配置**：模型训练长度之外的推理需要 `--rope-scaling`（YaRN 等），否则质量断崖（参数名与形态以官方文档为准）；
+3. **与 KV Cache 的交互**：旋转作用于 K，缓存的是旋转后的 K——paged attention kernel 无需感知 RoPE，但**前缀缓存要求相同的位置编码**（同一序列前缀）。
+
+## 2. attention sink 与 softmax 数值稳定性
+
+### 2.1 attention sink 现象
+
+训练良好的 Transformer 中，序列**前几个 token** 会吸引异常多的注意力权重（"汇聚点"），即便它们语义无关。工程含义：
+
+- 驱逐 KV 时绝不能驱逐首块（StreamingLLM 的发现：保留前 4 个 token + 滑动窗口即可维持质量）；
+- NSA 等稀疏方案强制把首块纳入选择分支；
+- 评测 KV 驱逐策略（H2O/SnapKV）时，必须报告"是否保留 sink"。
+
+### 2.2 softmax 的数值稳定实现
+
+标准 softmax 直接指数化会溢出（FP16 下 exp(88) 即 inf）。工程上的三步：
+
+```text
+1. 减最大值：softmax(x) = exp(x − max(x)) / Σ exp(x − max(x))
+2. FP32 累加：FP16 累加误差随长度放大，kernel 内部提升到 FP32
+3. log-sum-exp：需要 log-probs 时（采样/验证），用 logsumexp 避免中间值
+```
+
+投机解码的验证阶段尤其敏感：draft 与 target 的 logits 必须在同一数值精度下比较，否则接受率异常。
+
+### 2.3 温度与 logits 的顺序
+
+```text
+正确顺序：logits / temperature → softmax（FP32）→ 采样
+错误顺序：softmax → 再缩放（分布已归一化，缩放无意义）
+```
+
+## 3. GQA 的 KV 共享细节
+
+- 一个 KV 头服务 group 个 Q 头（如 Llama-3：8 KV 头 × group 4 = 32 Q 头）；
+- KV Cache 大小 = 2 × 层数 × KV 头数 × 头维度 × 序列长度（与 Q 头数无关）；
+- kernel 视角：同一 KV 头被组内所有 Q 头复用——**算术强度提升**，这是 GQA 对 decode 带宽瓶颈的直接缓解；
+- 与 TP 的交互：TP 切 Q 头时 KV 头需按组对齐切分，否则跨卡共享断裂。
+
+## 4. paged attention 的 kernel 访存模式
+
+### 4.1 逻辑与物理
+
+```text
+逻辑视图：序列 = 连续 token 0..L-1
+物理视图：token 分散在 block table 指定的 block 中，block 内连续、block 间跳跃
+kernel 任务：按 block table  gather K/V，与 Q 做注意力
+```
+
+### 4.2 访存优化要点
+
+- **block 内连续**：保证每次加载是整块（如 16 token 一行），合并访存；
+- **block table 常驻**：索引表小，可放 L2/共享内存；
+- **与 FlashAttention 结合**：分块计算注意力，K/V 块按需加载，峰值显存从 O(L²) 降到 O(块)；
+- **前缀共享**：多个序列的 block table 指向同一物理块（引用计数），读时无冲突、写时需隔离（copy-on-write 于新写入前）。
+
+### 4.3 为什么 SWAP 在 V1 中被移除
+
+分页让重算的代价变得可接受：重算是 compute-bound 且无需 PCIe 搬运；swap 需要 CPU-GPU 双向拷贝，在长上下文下反而更慢。V1 因此默认 recompute（见[第 3 章](/part1/kv-cache-management)）。
+
+## 5. KV 布局：HND vs NHD 之争
+
+| 布局 | 含义 | 适用 |
+|---|---|---|
+| HND | (heads, tokens, dim) | 按头连续，GQA/MQA kernel 友好 |
+| NHD | (tokens, heads, dim) | 按 token 连续，prefix cache 与跨层流水友好 |
+
+不同引擎/后端选择不同布局——这是**跨引擎 KV 复用**（开放问题，见[第 23 章](/part4/open-problems)）的技术根源之一：布局不一致时，迁移必须重排。
+
+## 小结
+
+注意力的工程之美在于：一个旋转矩阵同时解决了位置编码、相对性与外推；一个 sink 现象决定了驱逐策略的底线；一次分页重排决定了显存利用率的上限。理解这些细节，才能从"会调参数"进阶到"能改 kernel"。
+
+## 参考资料
+
+- [RoFormer: RoPE 原始论文](https://arxiv.org/abs/2104.09864)
+- [YaRN](https://arxiv.org/abs/2309.00071)
+- [Efficient Streaming Language Models with Attention Sinks](https://arxiv.org/abs/2309.17453)
+- [FlashAttention](https://arxiv.org/abs/2205.14135)

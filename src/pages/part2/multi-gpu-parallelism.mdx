@@ -1,0 +1,85 @@
+---
+title: 第 9 章 · 多卡协同：并行策略与通信
+description: TP/PP/DP/DP-Attention/EP/ETP/CP 全景、通信开销模型、Wide-EP 与 EPLB、大规模 MoE 部署解剖。
+sidebar_position: 2.3
+---
+
+# 第 9 章 多卡协同：并行策略与通信
+
+## 功能概述
+
+- **定位**：单机放不下或喂不饱时，多卡协同是必然。本章建立并行策略的完整地图与通信开销的定量模型。
+- **前置知识**：第 8 章。
+- **产出**：能为给定模型与集群推导并行策略，理解大规模 MoE 部署的核心矛盾。
+
+## 核心内容
+
+### 9.1 并行策略全景
+
+| 策略 | 切分维度 | 通信原语 | 适用 |
+|---|---|---|---|
+| TP（张量并行） | 层内权重矩阵 | all-reduce | 单层太大，低延迟 |
+| PP（流水线并行） | 层间 | P2P | 层数多，容忍气泡 |
+| DP（数据并行） | 请求 batch | 无（推理） | 副本扩容 |
+| DP-Attention | attention 按 DP、其余按 TP | all-reduce/all-gather | 大 batch decode |
+| EP（专家并行） | MoE 专家 | all-to-all | MoE 模型 |
+| ETP | 专家内部再 TP | all-reduce | 单专家仍大 |
+| CP（上下文并行） | 序列长度 | all-gather/ring | 长上下文 |
+
+### 9.2 通信原语与开销模型
+
+- NCCL 是默认后端；all-reduce/all-gather/all-to-all 的通信量可解析估算；
+- 经验：跨机通信走 RDMA（IB/RoCE），机内走 NVLink；跨机 TP 通常不划算；
+- 重叠（overlap）技术把通信藏进计算：双 batch overlap、ping-pong pipeline（MegaScale-Infer，SIGCOMM 2025）。
+
+### 9.3 大规模 MoE 专家并行
+
+- **Wide-EP**：专家分布到更多 GPU（如 64 卡），每卡专家更少，权重加载压力下降、GroupGEMM 算术强度上升；
+- **EPLB**：专家负载均衡——静态（按历史频率重排专家到 GPU）与在线（运行时迁移）两种模式；
+- **DeepEP 的"相变"**【关键决策】：高吞吐模式与低延迟模式服务不同 batch 区间；小 batch 下拆批重叠反而降效——**同一优化在不同 regime 下符号相反**，必须实测。
+
+### 9.4 多机部署形态
+
+Ray executor（vLLM 默认多机协调）、LeaderWorkerSet（K8s 多主机组）、AIBrix StormService。
+
+### 9.5 案例：DeepSeek-R1 671B 生产部署解剖
+
+- 公开实践：prefill 阶段 EP32 跨 4 节点、decode 阶段 EP144 跨 18 节点，每卡承载少量路由专家 + 共享专家；
+- 峰值 278 节点、日均约 227 节点；按 $2/GPU·时估算日成本约 $87k（口径还原见第 21 章）；
+- 启示：MoE 部署的核心决策是 **EP 度 × P/D 配比 × 通信带宽**三者的联合优化。
+
+## 配置与命令参考
+
+```bash
+# vLLM：4 卡 TP + 专家并行（MoE）
+vllm serve deepseek-ai/DeepSeek-R1-Distill-Llama-70B \
+  --tensor-parallel-size 4 --enable-expert-parallel
+
+# SGLang：EP + DeepEP 低延迟模式（decode）
+python -m sglang.launch_server --model-path <moe-model> \
+  --tp-size 8 --ep --moe-a2a-backend deepep --deepep-mode low_latency
+```
+
+> 专家并行相关参数迭代较快，且在不同引擎中间接要求不同（如 EP 度与 TP 度的约束），以官方文档为准。
+
+## 使用示例：并行策略决策树
+
+```text
+模型能放进单卡？
+├─ 是 → 单卡 + DP 扩容（按流量水平扩展副本）
+└─ 否 → 是 MoE 吗？
+   ├─ 是 → EP 优先（专家分布多卡），attention 部分 TP/DP-Attention
+   │        └─ 专家仍太大 → ETP / 更大 EP 度（评估通信反超）
+   └─ 否（Dense）→ 层内大矩阵 → TP（机内 NVLink）
+                  └─ 层数多/跨机 → TP（机内）+ PP（跨机）混合
+```
+
+## 小结
+
+多卡协同的本质是**用通信换容量与算力**。通信在哪个区间是隐形成本、在哪个区间是主要成本，取决于并行策略与 batch 的相互作用——这是第 10 章 PD 分离的动机。
+
+## 参考资料
+
+- [MegaScale-Infer (SIGCOMM 2025)](https://dl.acm.org/doi/10.1145/3718958.3750506)
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+- [NVIDIA: Scaling Large MoE Models with Wide Expert Parallelism](https://developer.nvidia.com/)

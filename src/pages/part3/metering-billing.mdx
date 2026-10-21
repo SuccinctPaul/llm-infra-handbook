@@ -1,0 +1,332 @@
+---
+title: 延伸 · 计量、计费与多租户账本
+description: 计量采集点、三价口径、共享前缀的计费归属、幂等与去重、账单聚合与对账、配额与欠费降级。
+sidebar_position: 3.14
+---
+
+# 延伸：计量、计费与多租户账本
+
+> 第 17 章算的是**成本账**（我花多少钱），本章算的是**计量账**（客户用了多少）。
+> 两本账只有一处交汇：**goodput 与缓存命中率**。
+> 但它们的工程难度不在算术，而在**口径、归属、幂等与对账**——这是 MaaS 从"能服务"到"能收钱"的最后一公里。
+
+## 功能概述
+
+- **定位**：计量是平台与商业化的接口层，它的口径一旦对外承诺就极难更改。
+- **前置知识**：第 13 章（网关与多租户）、第 17 章（成本优化与推理经济学）。
+- **产出**：能设计一套可审计、可对账、可回滚的计量管线，并处理共享前缀计费归属这类棘手问题。
+
+## 核心内容
+
+### 1. 两本账与它们的交汇点
+
+```text
+成本账（对内，第 17 章）：
+  $/M token = (卡时成本 × 实例数 + 存储 + 网络) / 有效产出 token
+  关注：分母（有效产出）尽量做大
+
+计量账（对外，本章）：
+  应收 = Σ(请求的各类 token 数 × 对应单价) + 其他计量项
+  关注：口径稳定、归属清晰、可对账
+
+交汇点：
+  缓存命中率 → 既决定成本账的分母（命中省 prefill）
+            → 又决定计量账的折扣项（cached_tokens 单价更低）
+  goodput   → 成本账分母；计量账里"失败/被拒的请求不计费"
+```
+
+```text
+一条必须先明确的边界：
+  计量账不是成本账的翻版。
+  成本账算的是"平台资源消耗"，计量账算的是"客户获得的服务"。
+  两者不会相等——缓存命中让成本下降，但客户侧的折扣通常小于成本降幅，
+  这部分差额就是平台的毛利空间。反过来，量化/长上下文/低峰时段会让成本降幅大于折扣，
+  那时要重新审视定价。
+```
+
+### 2. 计量采集点
+
+```text
+候选位置：
+
+① 网关侧（必需）
+   能拿到：tenant_id / api_key / model / 请求时间 / 状态码 / 路由目标
+   拿不到：精确 token 数（除非网关自己分词——见第 13 章的"计费真相"）
+
+② 引擎侧（必需）
+   能拿到：精确 token 数（usage 字段，tokenizer 的真相）、cached_tokens、耗时
+   拿不到：tenant 维度（除非引擎知道租户）
+
+③ 旁路抓包（不推荐）
+   流式响应难以完整捕获，且成本高
+
+推荐方案：网关记录请求元数据 → 引擎返回 usage → 用 request_id 关联回填
+  → 得到一条完整的计量事件：
+     {request_id, tenant_id, api_key_id, model, region, timestamp,
+      prompt_tokens, completion_tokens, cached_tokens, status, latency_ms,
+      instance_id, trace_id}
+```
+
+**幂等键**：每个请求在入口生成唯一 `request_id`（或采用客户端提供的 `idempotency_key`），计量事件以它为唯一键做 **upsert** 而非 insert——这是重试与迟到事件不重复计费的技术前提。
+
+### 3. 计量口径
+
+```text
+基础三项（OpenAI 兼容的 usage 结构）：
+  prompt_tokens       输入 token 总数
+  completion_tokens   输出 token 总数
+  cached_tokens       其中命中前缀缓存的部分（prompt_tokens_details 下）
+  → 三价：普通输入 / 缓存命中输入 / 输出
+
+扩展计量项（按模型能力）：
+  图片数 / 图像 token 折算
+  音频秒数 / 音频 token
+  embedding 向量数（注意：是"条数"还是"维度乘条数"）
+  rerank 对数（query-doc 对）
+  工具调用次数（若单独计价）
+  批处理请求（按条数 + 折扣）
+```
+
+```text
+三条必须写进合同/文档的口径定义：
+
+1) "token" 的定义：用什么 tokenizer、什么版本、什么消息模板
+   → 换 tokenizer = 换计量口径（见第 13 章）
+
+2) 失败请求是否计费：
+   4xx（参数错误）      → 不计费
+   429（限流/早拒绝）    → 不计费
+   5xx（引擎故障）      → 建议不计费（平台侧故障）
+   流式中途断开         → 争议点，见第 5 节
+
+3) 时间的定义：按"请求接收时间"还是"完成时间"归属账期
+   → 长请求跨月时按接收时间归属更符合直觉
+```
+
+### 4. 共享前缀的计费归属【关键决策】
+
+这是计量里最难、最容易起争议的一题。
+
+```text
+场景：10 个租户共用同一个 5000 token 的 system prompt。
+      第一个请求把它算进 prompt_tokens；后续 9 个请求全部命中前缀缓存。
+
+问题：这 5000 token 算谁的？算在谁头上？
+```
+
+| 口径 | 做法 | 优点 | 缺点 |
+|---|---|---|---|
+| **A. 发起者全量计费** | 谁发请求谁按完整 prompt 计费，命中部分按折扣价 | 简单、可解释、与 API 返回的 usage 完全一致 | 第一个租户"替"所有人付了填充成本；缓存命中率的收益被平台独吞 |
+| **B. 首次填充者计费** | 命中缓存的请求只按输出计费 | 对命中者最友好 | 需要平台侧记账"谁填过"，且早期填充者无法回溯获利 |
+| **C. 成本摊销** | 缓存填充成本按历史使用次数摊到每次命中 | 最接近真实成本 | 口径复杂、账单不可预期、难以对账 |
+
+```text
+实践建议：
+  默认采用 A（发起者全量 + 命中部分按 cached 单价折扣）
+    → 因为它与 API 返回的 usage 字段一一对应，客户可自行复算，争议最少
+  把"前缀缓存命中率"作为租户可见指标公开
+    → 客户能自己解释"为什么这单比上次便宜"
+  B/C 作为企业版的可选口径（如"缓存预付费包"），在合同中单独约定
+
+关键洞察：
+  归属难不是计费系统的问题，而是**缓存归属与请求归属不一致**的必然结果。
+  → 缓解方向不是更复杂的分摊算法，而是把缓存做成
+    "显式的一等计费对象"（缓存预热/缓存包），让归属在填充时就确定下来。
+```
+
+### 5. 幂等、重试与流式中断
+
+```text
+三种"同一份工作被算两次"的情形：
+
+① 客户端超时重试
+   → 第一次其实成功但响应没到；第二次又发一次
+   → 处置：客户端提供 idempotency_key，网关在窗口期内对同键请求
+            直接返回首次结果或拒绝（不重复推理、不重复计费）
+
+② 流式中途客户端断开
+   → 服务端已经生成了一半 token
+   → 两种口径：
+      按实际生成计费（对平台公平，对客户不友好，且客户看不到那些 token）
+      全额计费（对客户友好，会激励恶意断连）
+   → 实践：按实际生成计费，但必须把"已生成 token 数"写进 error 响应体，
+            否则客户无法自行复算 → 争议入口
+
+③ 引擎抢占/重试
+   → 同一请求在引擎内部被重算（preemption → recompute）
+   → 平台内部重算不应向客户计费（客户只应按最终产出的 token 计费）
+```
+
+**一条通用原则**：
+
+```text
+计费对象 = 客户**实际获得**的服务，不是平台**实际消耗**的算力。
+两者之间的差额（重算、抢占、缓存填充、审核调用）是平台的成本项。
+这条原则一旦确立，绝大多数争议口径都自然消解。
+```
+
+### 6. 账单生成与对账
+
+```text
+管线：
+  计量事件（每请求一条）
+    → 事件总线（Kafka/Pulsar 等）
+    → 聚合层：按 (tenant, model, region, 小时) 聚合
+    → 账本库（不可变事件 + 可更新快照）
+    → 账单生成（按定价模型）
+    → 对账与异常检测
+```
+
+**三个必须处理的技术细节**：
+
+```text
+1) 迟到数据（late-arriving）
+   长请求可能几小时后才完成，事件才到达
+   → 按"事件发生时间"分桶，而不是"处理时间"
+   → 账单出具后仍允许回补，回补要走"调整单"而不是改历史账单
+
+2) 聚合的幂等
+   同一个 request_id 只能计入一次
+   → 聚合用 upsert 语义，或在聚合前做去重
+
+3) 对账（reconciliation）
+   至少做三层：
+     a) 引擎侧 token 总量 vs 计量事件 token 总量（抽样或全量）
+     b) 计量事件数 vs 网关 access log 请求数
+     c) 账单 token 数 vs 计量事件聚合数
+   差异的常见来源（按出现频率）：
+     重试未去重 / 流式中断口径 / 早拒绝被计费 / 跨区事件错分桶 /
+     迟到事件未回补 / tokenizer 版本差异
+```
+
+### 7. 配额、欠费与降级
+
+```text
+两套桶，别混淆：
+  限流桶（令牌桶，第 13 章）：防瞬时滥用，是运行时保护
+  配额账本（本章）：合同额度，是月度/周期性的累计约束
+
+额度用尽时的处置阶梯（推荐顺序）：
+  1) 告警 + 预算看板（给租户预警期）
+  2) 软降级：降低 max_tokens、切到更小的模型/变体、关闭非关键特性
+  3) 硬拒绝：返回明确的错误码与恢复时间（429 + Retry-After / 配额耗尽码）
+  4) 欠费停机：仅在预付费欠费场景，且要有明确的对客通知与数据保留策略
+
+注意：不要用"限流"来实现"配额"——
+  限流是瞬时的，配额是累计的；混用会导致预算耗尽时错误地"随机放行"。
+```
+
+### 8. 数据合规
+
+```text
+计量数据本身是敏感数据：
+  它记录了"谁在什么时候用了哪个模型、用了多少"——这是行为数据，
+  在多数法域下受个人信息保护约束。
+
+  □ 计量事件与提示词内容分离：计量表不存 prompt/completion 文本
+  □ 保留期明确（并与账单、审计的保留期分别设定）
+  □ 租户可导出自己的用量明细（导出接口同样要鉴权与限流）
+  □ 跨区传输遵守数据驻留要求（见 /part3/security-governance）
+  □ 审计：谁查看了谁的数据，要留痕
+```
+
+## 配置与命令参考
+
+```text
+计量事件 schema（示例）：
+  {
+    "request_id": "req_xxx",          # 幂等键
+    "tenant_id": "t_001",
+    "api_key_id": "key_abc",
+    "model": "qwen2.5-7b",
+    "region": "cn-hangzhou",
+    "timestamp": 1735689600,          # 请求接收时间
+    "usage": {"prompt_tokens": 512, "completion_tokens": 128,
+              "prompt_tokens_details": {"cached_tokens": 384}},
+    "status": "success",
+    "latency_ms": 1820,
+    "instance_id": "vllm-3",
+    "trace_id": "..."
+  }
+
+计费相关 API（建议提供）：
+  GET  /v1/usage?tenant=&from=&to=&group_by=model     # 用量查询
+  GET  /v1/usage/export                                # 明细导出（异步）
+  GET  /v1/billing/period/{yyyy-mm}                    # 账单快照
+  POST /v1/billing/adjustments                         # 调整单（只增不改历史）
+```
+
+## 使用示例：账单计算与差异归因
+
+```python
+# 定价模型（示例）：三价 + 扩展计量项
+PRICING = {
+    "input": 0.0010,          # $/1K token，普通输入
+    "cached_input": 0.0001,   # $/1K token，缓存命中输入
+    "output": 0.0030,         # $/1K token，输出
+    "image": 0.0020,          # 每张图片
+    "rerank_pair": 0.00005,   # 每个 rerank 对
+}
+
+
+def compute_charge(usage, images=0, rerank_pairs=0):
+    """按事件计算金额（单位：$）"""
+    prompt = usage["prompt_tokens"]
+    cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    billable_prompt = prompt - cached
+    return round(
+        billable_prompt / 1000 * PRICING["input"]
+        + cached / 1000 * PRICING["cached_input"]
+        + usage["completion_tokens"] / 1000 * PRICING["output"]
+        + images * PRICING["image"]
+        + rerank_pairs * PRICING["rerank_pair"],
+        6,
+    )
+
+
+def reconcile(events, engine_token_totals, gateway_request_counts):
+    """三层对账：定位差异来源"""
+    issues = []
+    ev_tokens = sum(e["usage"]["prompt_tokens"] + e["usage"]["completion_tokens"]
+                    for e in events)
+    if ev_tokens != engine_token_totals:
+        issues.append(f"token 总量不一致：计量 {ev_tokens} vs 引擎 {engine_token_totals}"
+                      f"（差 {ev_tokens - engine_token_totals}）")
+    if len(events) != gateway_request_counts:
+        issues.append(f"请求数不一致：计量 {len(events)} vs 网关 {gateway_request_counts}"
+                      f"（差 {len(events) - gateway_request_counts}）")
+    return issues
+
+
+# 例：一次请求（512 输入，其中 384 命中缓存；128 输出）
+charge = compute_charge({"prompt_tokens": 512, "completion_tokens": 128,
+                          "prompt_tokens_details": {"cached_tokens": 384}})
+print(f"${charge:.6f}")
+# → $0.000550
+#   = 128 普通输入 × 0.0010 + 384 缓存输入 × 0.0001 + 128 输出 × 0.0030（$/1K token）
+
+# 例：客户自测与平台账单的差异归因
+print(reconcile(events=[], engine_token_totals=1000, gateway_request_counts=10))
+# → token 总量不一致：计量 0 vs 引擎 1000 → 说明计量事件在网关侧丢失
+```
+
+## 小结
+
+计量系统的三条核心认知：
+
+```text
+1) 计费对象是"客户实际获得的服务"，不是"平台实际消耗的算力"
+   → 重算、抢占、缓存填充、审核调用都是平台成本项，不进客户账单
+
+2) 口径一旦对外承诺就极难更改
+   → tokenizer 版本、失败请求口径、流式中断口径必须写进合同
+
+3) 共享前缀的归属难，根因是"缓存归属与请求归属不一致"
+   → 缓解方向不是更复杂的分摊，而是把缓存变成显式的一等计费对象
+```
+
+## 参考资料
+
+- [OpenAI API Usage 字段（usage / prompt_tokens_details）](https://platform.openai.com/docs/api-reference/chat/object)
+- [Google SRE Workbook: Implementing SLOs（错误预算与配额）](https://sre.google/workbook/implementing-slos/)
+- [Stripe Billing（事件式计费与幂等设计参考）](https://docs.stripe.com/billing)

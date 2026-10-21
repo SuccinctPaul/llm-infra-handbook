@@ -1,0 +1,129 @@
+---
+title: 深挖 · 推理定量工具箱
+description: 显存账本、Roofline 时延下界、并发上限、排队论、goodput 曲线与成本模型，附可运行计算脚本。
+sidebar_position: 1.8
+---
+
+# 深挖：推理定量工具箱
+
+> 本篇把第 2 章的定性结论变成可计算的公式与脚本。工程决策前先算，再调参。
+
+## 1. 显存账本
+
+```text
+总显存 = 权重 + KV Cache + 激活(workspace) + 碎片与预留
+
+权重    = 参数量 × 每参数字节数（FP16=2, FP8=1, INT4=0.5；MoE 按总参数算）
+KV Cache = 2 × 层数 × KV头数 × 头维度 × 序列长度 × 并发数 × 每元素字节数
+激活     = 与 batch × 序列长度相关（prefill 阶段峰值最高，受 chunk 大小控制）
+碎片     = 分页后内部碎片 < 1 个 block/序列；外部碎片趋近 0
+```
+
+MLA 的 KV 项要替换：不用 `KV头数 × 头维度`，而用潜向量维度 `d_c + d_RoPE`（见第 1 章）。
+
+## 2. Roofline：decode 的时延下界
+
+decode 每步必须读一遍权重与 KV，因此存在**带宽下界**：
+
+```text
+T_decode_step ≥ (权重字节 + 该步读取的 KV 字节) / 有效带宽
+TP 切分后：每卡只读 1/TP 的权重 → T ≥ (权重字节/TP + KV字节/TP) / 带宽
+```
+
+含义：
+
+- 单步 ITL 的**物理下限**由带宽决定，任何"优化"都无法突破；
+- 增大 batch 不增加权重读取（权重只读一次），只增加激活与 KV 读取 → 摊薄后单 token 成本下降，这就是 batch 提升吞吐的数学来源；
+- 量化直接缩小分子（权重字节），所以 INT4 对 decode 的收益近似线性。
+
+## 3. 并发上限
+
+```text
+最大并发 ≈ (显存 - 权重 - 预留) / 单请求 KV 大小
+单请求 KV ≈ 2 × 层数 × KV头数 × 头维度 × 平均序列长度 × 每元素字节数
+```
+
+结论：并发上限由**平均序列长度**决定，而非峰值长度。用峰值长度估算会严重低估容量；工程上应按 P90 长度做容量、按峰值做保护（超限拒绝或截断）。
+
+## 4. 排队论直觉（Little's Law）
+
+```text
+L = λ × W   （系统中平均请求数 = 到达率 × 平均停留时间）
+单服务台近似：等待时间 ≈ 服务时间 × ρ/(1−ρ)，ρ = 利用率
+```
+
+- 利用率从 70% 提到 90%，排队延迟约从 2.3× 涨到 9× 服务时间——**高利用率必然伴随长尾**；
+- 因此 SLO 型系统的目标利用率通常在 60–80%，剩余是"延迟预算"；
+- 扩缩容信号应取排队深度而非 CPU/GPU 利用率（第 15 章）。
+
+## 5. 吞吐-延迟曲线与 goodput
+
+```text
+吞吐(batch)  ↑ 随 batch 单调上升（边际递减，最终受带宽饱和限制）
+延迟(batch)  ↑ 随 batch 上升（先缓后陡）
+goodput(B)   = 满足 SLO 的请求比例 × 吞吐(B)   ← 存在最优点 B*
+```
+
+B\* 之后继续加 batch，吞吐涨、达标率跌，goodput 反而下降——这是"压测必须报 goodput"的数学依据（第 16 章）。
+
+## 6. 成本模型
+
+```text
+$/M token = (小时成本) / (每小时有效 token / 1e6)
+小时成本  = GPU 数 × 卡时价 + 存储 + 网络 + 运维摊销
+有效 token = 原始 token × goodput 比例 × (1 + 缓存命中节省比例)
+```
+
+## 7. 综合计算脚本（可运行）
+
+```python
+GIB = 1024 ** 3
+
+def memory_budget(params_b, bytes_per_param, layers, kv_heads, head_dim,
+                  avg_len, concurrency, bytes_per_elem=2, gpu_gib=80, reserve_gib=4):
+    weights = params_b * 1e9 * bytes_per_param / GIB
+    kv = 2 * layers * kv_heads * head_dim * avg_len * concurrency * bytes_per_elem / GIB
+    total = weights + kv + reserve_gib
+    return dict(weights_gib=round(weights, 2), kv_gib=round(kv, 2),
+                total_gib=round(total, 2), fits=total < gpu_gib,
+                max_concurrency=int((gpu_gib - weights - reserve_gib) / max(kv / max(concurrency, 1), 1e-9)))
+
+def decode_latency_floor(params_b, bytes_per_param, tp, bw_bytes_per_s, kv_bytes_per_step=0):
+    """decode 单步带宽下界（秒）"""
+    return (params_b * 1e9 * bytes_per_param / tp + kv_bytes_per_step) / bw_bytes_per_s
+
+def goodput(throughput_tps, slo_itl_s, observed_itl_s):
+    """简化 goodput：达标比例 × 吞吐"""
+    ok_ratio = 1.0 if observed_itl_s <= slo_itl_s else max(0.0, slo_itl_s / observed_itl_s)
+    return throughput_tps * ok_ratio, ok_ratio
+
+# 例 1：Llama-3-8B FP16，单卡 80G，平均 4k 上下文
+print(memory_budget(8, 2, 32, 8, 128, 4096, 32, gpu_gib=80))
+# 例 2：H100 带宽 3.35TB/s，8B FP16 单卡 decode 步下界
+print(f"decode 步下界: {decode_latency_floor(8, 2, 1, 3.35e12) * 1000:.2f} ms")
+# 例 3：goodput（SLO 30ms/token，实测 45ms，原始 4000 token/s）
+g, ratio = goodput(4000, 0.030, 0.045)
+print(f"goodput: {g:.0f} token/s（达标率 {ratio:.0%}）")
+```
+
+## 8. 速查表
+
+| 想知道 | 公式/方法 |
+|---|---|
+| 这模型几张卡 | 权重字节 /（单卡显存 × 目标 KV 占比） |
+| 能跑多少并发 | （显存 − 权重 − 预留）/ 单请求平均 KV |
+| 单步最快多少 | 权重字节 /（TP × 带宽） |
+| 该不该加 batch | 看 goodput 曲线是否仍上升 |
+| 缓存值不值 | 命中 token 的 prefill 成本 vs 存储 + 检索成本 |
+| 扩容多少 | 目标 QPS × P90 服务时间 / 并发上限 / 目标利用率 |
+
+## 小结
+
+把推理问题算成数字，是区分"调参工程师"与"系统工程师"的分水岭。本篇的脚本应当进入你的容量规划流水线（附录 D）。
+
+## 参考资料
+
+- [Roofline Model（性能屋顶线模型）](https://en.wikipedia.org/wiki/Roofline_model)
+- [Little's Law（排队论基本关系）](https://en.wikipedia.org/wiki/Little%27s_law)
+- [NVIDIA Nsight Compute（Roofline 视图与 kernel 分析）](https://developer.nvidia.com/nsight-compute)
+- [vLLM 官方文档（引擎指标与参数）](https://docs.vllm.ai/)

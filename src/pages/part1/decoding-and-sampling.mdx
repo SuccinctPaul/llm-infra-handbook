@@ -1,0 +1,94 @@
+---
+title: 第 4 章 · 解码、采样与结构化输出
+description: 采样策略、投机解码（EAGLE/Medusa/n-gram/MTP）与约束解码的原理与配置。
+sidebar_position: 1.4
+---
+
+# 第 4 章 解码、采样与结构化输出
+
+## 功能概述
+
+- **定位**：解码阶段决定"每个 token 怎么产生"。本章覆盖采样策略、投机解码与约束解码三类技术。
+- **前置知识**：第 2 章。
+- **产出**：能为不同业务场景选择采样参数，理解投机解码的收益边界，会启用结构化输出。
+
+## 核心内容
+
+### 4.1 采样策略
+
+| 参数 | 作用 | 典型值 |
+|---|---|---|
+| `temperature` | 分布平滑度 | 0（确定性）～ 1 |
+| `top_k` | 仅保留前 k 个候选 | 20–100 |
+| `top_p` | 累积概率截断 | 0.9–0.95 |
+| `min_p` | 相对最大概率的动态阈值 | 0.05–0.1 |
+| `max_tokens` | 生成长度上限 | 按业务 |
+
+推理引擎视角：temperature=0 时走贪心路径，可复用前缀缓存；高温+随机性会降低缓存命中。
+
+### 4.2 投机解码
+
+- 框架：小模型（draft）快速生成 k 个候选 token，大模型（target）**一次前向并行验证**，接受匹配的前缀；
+- 变体：独立 draft 模型、**EAGLE / EAGLE-3**（特征级自回归草稿头）、**Medusa**（多头并行解码）、**n-gram / prompt lookup**（无需训练的检索式草稿）、**MTP**（模型自带多 token 头，DeepSeek 路线）；
+- 收益来源：验证是并行计算，把 memory-bound 的串行 decode 部分转成 batch 计算；
+- 边界：接受率低时白验证；与 chunked prefill 的兼容性因引擎和算法而异（生产上前需实测）。
+
+### 4.3 约束解码（结构化输出）
+
+- 按 JSON Schema / regex / EBNF 约束 logits，保证输出可解析；
+- 实现：xgrammar（SGLang/vLLM 常用后端）、outlines、llguidance；
+- 工程细节：schema 首次编译有开销，应复用 schema；强制字段前置于推理字段可能损害质量。
+
+### 4.4 早停与动态深度
+
+按置信度提前退出层数或终止生成，属于质量-延迟的细粒度权衡，生产中使用率低，适合作为优化储备。
+
+## 配置与命令参考
+
+| 引擎 | 能力 | 配置入口 |
+|---|---|---|
+| vLLM | 结构化输出 | 请求级 `response_format`；后端 `--structured-outputs-config` |
+| vLLM | 投机解码 | `--speculative-config`（方法、草稿 token 数等） |
+| SGLang | 结构化输出 | `--grammar-backend xgrammar`，请求级 `json=` / `regex=` |
+| SGLang | 投机解码 | `--speculative-algorithm eagle3` / `ngram` |
+
+> 具体字段随版本演进较快，以官方文档为准。
+
+## 使用示例：结构化输出（OpenAI 兼容接口）
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "messages": [{"role": "user", "content": "把这句话分类：今天物流信息更新了"}],
+    "temperature": 0,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "ticket",
+        "schema": {
+          "type": "object",
+          "properties": {"queue": {"type": "string", "enum": ["billing", "technical", "account"]}},
+          "required": ["queue"]
+        }
+      }
+    }
+  }'
+```
+
+```bash
+# SGLang 启用约束解码后端
+python -m sglang.launch_server --model-path Qwen/Qwen2.5-7B-Instruct \
+  --grammar-backend xgrammar --port 30000
+```
+
+## 小结
+
+采样决定质量分布，投机解码决定延迟下限，约束解码决定可用性上限。三者都不改变模型权重，却直接改变用户体验与系统成本。
+
+## 参考资料
+
+- [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192)
+- [EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty](https://arxiv.org/abs/2401.15077)
+- [XGrammar](https://github.com/mlc-ai/xgrammar)

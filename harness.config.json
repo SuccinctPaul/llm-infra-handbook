@@ -1,0 +1,25 @@
+{
+  "pagesDir": "src/pages",
+  "sidebarConfig": "vocs.config.ts",
+  "knownDirs": ["introduction", "part1", "part2", "part3", "part4", "reference", "appendix"],
+  "thresholds": {
+    "minLines": 40,
+    "maxDescriptionLength": 120,
+    "maxHeadingJump": 1
+  },
+  "fillerWords": ["众所周知", "需要注意的是", "显而易见", "不难看出", "不言而喻"],
+  "caliberMarkers": ["实测", "自测", "测量", "口径", "数据来源", "见附录 D", "以官方文档为准"],
+  "versionMarkers": ["以官方文档为准", "以官方仓库为准", "以官方文档与仓库为准"],
+  "rules": {},
+  "ignore": [],
+  "profiles": [
+    { "id": "site-index", "path": "^index\\.mdx$", "requiredSections": [] },
+    { "id": "part-index", "path": "^part[1-4]/index\\.mdx$", "requiredSections": ["章节导航"] },
+    { "id": "chapter", "nav": "^\\d+\\.", "requiredSections": ["小结", "参考资料"] },
+    { "id": "deep-dive", "nav": "^深挖", "requiredSections": ["小结", "参考资料"] },
+    { "id": "extension", "nav": "^(延伸|实战)", "requiredSections": ["小结", "参考资料"] },
+    { "id": "appendix", "path": "^appendix/", "requiredSections": [] },
+    { "id": "reference", "path": "^reference/", "requiredSections": [] },
+    { "id": "introduction", "path": "^introduction/", "requiredSections": [] }
+  ]
+}

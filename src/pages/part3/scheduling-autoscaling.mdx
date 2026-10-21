@@ -1,0 +1,97 @@
+---
+title: 第 15 章 · 调度、弹性与生命周期管理
+description: K8s 推理调度、自动扩缩、冷启动优化、过载管理与高可用设计。
+sidebar_position: 3.4
+---
+
+# 第 15 章 调度、弹性与生命周期管理
+
+## 功能概述
+
+- **定位**：静态部署浪费钱，纯弹性又伤害 SLO。本章讨论推理负载的调度、扩缩容与生命周期管理。
+- **前置知识**：第 12–14 章。
+- **产出**：能设计 PD 分离集群的扩缩容策略与冷启动方案。
+
+## 核心内容
+
+### 15.1 K8s 上的推理调度
+
+- **Volcano**：批处理与 AI 负载调度器，gang scheduling（多 Pod 同起同停）、拓扑感知（NUMA/NVLink 亲和）；
+- 设备插件：GPU/NPU 资源抽象（与 HAMi 等虚拟化方案配合，见第 11 章）；
+- 推理调度 vs 训练调度：推理是长时服务 + 弹性副本，训练是短时 gang + 高带宽。
+
+### 15.2 自动扩缩
+
+- **HPA 的局限**：QPS 无法反映推理负载的真实资源需求——长 ISL 吃 prefill、长 OSL 吃 decode；
+- **variant autoscaler**（llm-d 方向）：测量各变体（P/D/不同卡型）容量，结合流量形态计算最优组合；
+- SLO 驱动：以 TTFT/ITL 达标为约束求最小资源量，而非以利用率为目标。
+
+### 15.3 冷启动优化
+
+- 镜像预热：节点预拉取推理镜像；
+- 权重加载：内存映射、并行下载、本地 NVMe 缓存；
+- 快照恢复：进程级快照（实验性）；
+- ModelWarmup（AIBrix）：扩容前把模型权重预置到目标节点，把冷启动从分钟级压到秒级。
+
+### 15.4 过载管理
+
+- 准入控制：队列深度超阈值时拒绝新请求；
+- 排队与优先级：交互请求优先于批任务；
+- **预测式早拒绝**（Mooncake）：预估无法满足 SLO 的请求提前拒绝，保全系统；
+- 优雅降级：降低 max_tokens、切换到更小模型、关闭非关键特性。
+
+> 批任务与在线请求需要**不同的调度参数与不同的隔离**（大 batch、关投机解码、可用 Spot 实例）。
+> 隔离的正确方向是"批任务借用在线的空闲"，而不是"批任务挤占在线的容量"。
+> 见[延伸 · 批处理与异步离线推理](/part3/batch-offline-serving)。
+
+### 15.5 高可用
+
+- 健康检查：就绪（模型加载完成）与存活（推理循环正常）分离；
+- 故障转移：实例故障时请求重路由（注意：KV 已丢失，前缀缓存失效的代价）；
+- GPU 硬件故障检测：Xid 错误、ECC、掉卡主动摘除（AIBrix 等已内置）；
+- 多 AZ/多 Region：跨区部署与数据驻留。
+
+## 配置与命令参考：HPA + 自定义指标（示例）
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: vllm-decode-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vllm-decode
+  minReplicas: 2
+  maxReplicas: 32
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: vllm:num_requests_waiting   # 排队深度驱动（示例指标名）
+        target:
+          type: AverageValue
+          averageValue: "4"
+```
+
+## 使用示例：PD 分离集群扩缩容策略
+
+```text
+输入信号：请求到达率 × ISL/OSL 分布、P/D 池各自排队深度、KV 缓存命中率
+策略：
+  1. prefill 池按 TTFT 排队深度扩缩（ISL 上升 → prefill 先扩容）
+  2. decode 池按 ITL 与在途请求扩缩（OSL 上升 → decode 先扩容）
+  3. P:D 配比按流量形态周期性重算（如 2P:1D 作为起点，按实测调整）
+  4. 扩容走预热通道（镜像/权重预取），缩容走排水通道（在途请求跑完再回收）
+  5. 保留 N% 缓冲副本吸收突发流量
+```
+
+## 小结
+
+弹性的艺术在于"该动的时候动、不该动的时候稳"。推理负载的特殊性（两阶段、异构、缓存亲和）决定了通用 autoscaling 必须让位于推理感知的调度与容量管理。
+
+## 参考资料
+
+- [Volcano 项目](https://volcano.sh/)
+- [Kubernetes HPA 自定义指标](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)

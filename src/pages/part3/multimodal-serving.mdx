@@ -1,0 +1,172 @@
+---
+title: 多模态推理服务
+description: VLM 推理管线、EPD 三分离、encoder 缓存、视觉 token 显存账本与工程陷阱。
+sidebar_position: 3.7
+---
+
+# 多模态推理服务
+
+> 本篇是第 10 章与第 12 章的延伸：当输入不只是文本，推理管线从"两阶段"变成"三阶段"。
+
+## 功能概述
+
+- **定位**：视觉/语音/视频输入正在成为 MaaS 标配。多模态改变了 prefill 的成本结构，也改变了缓存的粒度。
+- **前置知识**：第 2、10、13 章。
+- **产出**：能设计多模态推理服务（含 EPD 三分离），估算视觉 token 成本。
+
+## 核心内容
+
+### 1. 推理管线：从 PD 到 EPD
+
+```text
+图像/音频 → Encoder（ViT / Whisper 等，算力密集、可批处理）
+         → Projector（映射到 LLM 隐空间）
+         → Prefill（视觉 token + 文本 token 一起进 LLM）
+         → Decode（文本生成）
+```
+
+关键差异：**encoder 是可以与 LLM 解耦的独立计算阶段**。它不吃 KV Cache、不依赖历史，天然适合独立部署与独立扩缩——这就是 EPD（Encode-Prefill-Decode）三分离的由来。
+
+### 2. EPD 三分离与 Encoder Cache
+
+- **动机**：同一张图在多次请求中重复编码是纯浪费；多轮对话里同一图像会被反复送入；
+- **Encoder Global Cache Manager**（SGLang 路线）：跨实例共享 ViT embedding 缓存，避免重复 GPU 计算；
+- 与 KV Cache 的关系：encoder 输出是 prefill 的输入，可视为"更上游的一级缓存"；
+- 部署形态：E 池可用算力型卡/更廉价的卡，P/D 池各按其特性配置（第 10 章）。
+
+### 3. 视觉 token 的显存账本
+
+```text
+视觉 token 数 ≈ f(分辨率, patch 大小, 是否动态切分)
+例：1024×1024 图 / patch 14 → (1024/14)² ≈ 5357 token（未做合并前）
+```
+
+- 一张高清图可能等价于数千 token 的 prompt——**视觉输入的 TTFT 成本远高于同等长度文本**；
+- KV Cache 随之膨胀：图像 token 同样占用每层 K/V；
+- 控制手段：限制单请求的图像数量与最大分辨率（`--limit-mm-per-prompt`）、动态分辨率、token 合并（pixel shuffle / pooling）。
+
+### 4. 缓存粒度：文本 vs 多模态
+
+| 维度 | 文本前缀缓存 | 多模态缓存 |
+|---|---|---|
+| 匹配键 | token 序列哈希 | 图像哈希 + 处理参数（分辨率/crop） |
+| 失效原因 | 前缀变化 | 图像字节变化、预处理参数变化 |
+| 复用层级 | KV Cache | Encoder 输出 + KV Cache 两级 |
+| 陷阱 | 前缀污染 | **同图不同参数**导致缓存 miss（哈希键必须含预处理配置） |
+
+> 补充：若你还提供**图像 embedding / 图文检索**服务，那属于 pooling 模型（无 decode、无 KV Cache），其部署与容量模型与本章的生成式多模态完全不同，见[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)。
+
+### 5. 编码器的并行策略：不要用 TP 切 encoder
+
+多模态 encoder 的权重远小于语言主干，用 TP 切分它**几乎没有收益，却要付出每层 all-reduce 的通信代价**。更优的做法是**按 batch 切（batch-level DP）**：
+
+```text
+TP 切 encoder：权重被切开 → 每层后要 all-reduce → 通信开销大、收益小
+batch-level DP：每个 TP rank 拿完整的 encoder 权重，各自处理 batch 的一部分
+                → encoder 权重在每个 rank 上复制（显存代价），但无层间通信
+→ 官方实测：TP=8 时吞吐与 TTFT 改善约 10%；
+   对使用 Conv3D 等未做硬件优化的视觉 encoder，batch-level DP 相比常规 TP 另有约 40% 提升
+```
+
+```bash
+# 开启：视觉 encoder 用 DP（= TP 度的批切分），语言主干仍用 TP 切权重
+vllm serve Qwen/Qwen2.5-VL-72B-Instruct \
+  --tensor-parallel-size 4 \
+  --mm_encoder_tp_mode data
+```
+
+> 注意：batch-level DP 与 API 请求级的 DP（`data_parallel_size`）是两回事；前者需要模型侧声明支持（`supports_encoder_tp_data = True`）。
+
+### 6. 多模态输入的缓存：两层缓存
+
+多模态请求会重复处理相同的图像字节与预处理结果，引擎提供两级缓存：
+
+```text
+① 处理器缓存（processor cache）
+   缓存"原始多模态数据 → 预处理张量"的结果，避免重复 resize/crop/归一化
+   → 自动开启
+
+② IPC 缓存（进程间缓存）
+   缓存"已传输到引擎核心的多模态张量"，避免 API 进程与引擎核心之间重复搬运
+   → 需要 API 进程与引擎核心一一对应时才可用
+   → 两种模式：
+       key-replicated（默认）：键在 API 侧，数据在引擎侧
+       shm（共享内存）：键在 API 侧，数据在共享内存（多 worker 时更高效）
+   → 注意：API server 横向扩展（--api-server-count）会禁用 IPC 缓存（但不影响处理器缓存）
+```
+
+| 配置 | 含义 |
+|---|---|
+| `--mm-processor-cache-gb` | 缓存容量上限（默认 4 GiB）；单个条目超限则不缓存并告警，设 0 关闭 |
+| `--mm-processor-cache-type` | `lru`（默认）/ `shm`（共享内存）/ 关闭 |
+
+### 7. 工程陷阱清单
+
+1. **重复编码**：未启用 encoder cache 时，多轮对话中同一图像每轮重算一次 ViT；
+2. **分辨率不一致**：客户端上传原图 → 服务端按模型要求 resize/crop，若参数不固定则缓存键失效；
+3. **视觉 token 挤爆 KV**：未限制 `limit-mm-per-prompt` 时，少量图像请求即可打满显存并引发抢占；
+4. **批处理冲突**：encoder 是算力密集、适合大批；decode 需要小批低延迟——混部会互相伤害（EPD 分离的动机）；
+5. **流式与停止条件**：多模态输出常配合结构化输出，约束解码与视觉 token 的交互需实测。
+
+## 配置与命令参考
+
+```bash
+# vLLM 多模态服务：限制每请求图像数量与分辨率（参数名以官方文档为准）
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --limit-mm-per-prompt '{"image": 4}' \
+  --max-model-len 32768 \
+  --enable-prefix-caching
+
+# SGLang：启用 encoder 全局缓存（多模态 embedding 跨实例复用）
+python -m sglang.launch_server --model-path Qwen/Qwen2.5-VL-7B-Instruct \
+  --enable-hierarchical-cache --port 30000
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--limit-mm-per-prompt` | 限制单请求多模态输入数量（防显存挤兑） |
+| `--mm-processor-kwargs` | 预处理参数（分辨率/crop），须固定以保证缓存键稳定 |
+| `--enable-prefix-caching` | 文本侧前缀复用（图像部分依赖 encoder cache） |
+| `--mm-encoder-tp-mode data` | 视觉 encoder 改用 batch-level DP（避免层间 all-reduce） |
+| `--mm-processor-cache-gb` | 多模态处理器缓存容量（默认 4 GiB，0 为关闭） |
+| `--mm-processor-cache-type shm` | 多 worker 场景用共享内存存放缓存数据 |
+
+## 使用示例：多模态请求与成本核算
+
+```bash
+curl http://gateway:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen2.5-vl-7b",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+        {"type": "text", "text": "描述这张图"}
+      ]
+    }],
+    "max_tokens": 256
+  }'
+```
+
+```python
+def vision_cost(prompt_text_tokens, image_px=(1024, 1024), patch=14, merge=4, prefill_cost_per_mtok=0.4):
+    """粗算一次多模态请求的 prefill 成本（概念模型）"""
+    w, h = image_px
+    vis_tokens = (w // patch) * (h // patch) // merge      # 合并后的视觉 token
+    total = prompt_text_tokens + vis_tokens
+    return vis_tokens, total, total / 1e6 * prefill_cost_per_mtok
+
+vis, total, cost = vision_cost(120)
+print(f"视觉 token: {vis}, 合计: {total}, prefill 成本: ¥{cost:.4f}")
+```
+
+## 小结
+
+多模态把"两阶段"升级为"三阶段"：encoder 可独立、可缓存、可异构部署。它的最大风险不是算力，而是**显存被视觉 token 挤兑**——限制输入规模与启用 encoder 级缓存，是工程上的两个必选项。
+
+## 参考资料
+
+- [SGLang 多模态与 Encoder Cache](https://docs.sglang.ai/)
+- [vLLM 多模态文档](https://docs.vllm.ai/)
+- [Mooncake 更新日志（多模态 encoder 全局缓存）](https://kvcache-ai.github.io/Mooncake/)

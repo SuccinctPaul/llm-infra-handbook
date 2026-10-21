@@ -1,0 +1,85 @@
+---
+title: 第 7 章 · 加速器架构基础
+description: NVIDIA / AMD / 昇腾 / 国产加速卡的推理视角：带宽、互联与"带宽墙"。
+sidebar_position: 2.1
+---
+
+# 第 7 章 加速器架构基础
+
+## 功能概述
+
+- **定位**：用推理的语言重新讲硬件。推理选型的第一指标不是 TFLOPS，而是**显存带宽**。
+- **前置知识**：第 2 章（Roofline）。
+- **产出**：读懂硬件规格表，判断某卡型适配某模型/某阶段（prefill 或 decode）。
+
+## 核心内容
+
+### 7.1 NVIDIA 架构
+
+- 层次：SM（流式多处理器）→ CUDA Core / Tensor Core → Shared Memory / L1 / L2 → HBM；
+- 世代：Volta（T4）→ Ampere（A100）→ Hopper（H100/H200）→ Blackwell（B200/GB200）；
+- 互联：NVLink（GPU 间高带宽）、NVSwitch（全交换）、机架级 NVL72（统一显存域）；
+- 推理关键：Tensor Core 的 FP8/FP4 支持与 HBM 带宽共同决定 decode 上限。
+
+### 7.2 AMD ROCm 与 MI300X
+
+- 192GB HBM3、约 5.3TB/s 带宽，大显存路线；
+- ROCm 生态追赶中，vLLM 等主流引擎已支持，社区基准（如 DeepSeek 部署）已可用。
+
+### 7.3 昇腾与 CANN
+
+- 910B 及达芬奇架构；CANN 栈：Driver → Runtime → 算子库 → 图引擎；
+- HCCL 对应 NCCL 的集合通信；
+- Ascend C 支持自定义算子；国产替代路径上的现实：算子覆盖与版本匹配是主要工程成本。
+
+### 7.4 其他加速器
+
+Intel Gaudi、Google TPU、Groq LPU，以及国产卡（寒武纪、海光、摩尔线程、沐曦、昆仑芯）——共性问题是生态与工具链成熟度（详见第 11 章）。
+
+### 7.5 带宽墙再认识
+
+推理（尤其 decode）是带宽问题。选型公式的直觉：
+
+```text
+decode 吞吐上限 ≈ 显存带宽 / (每 token 需读取的权重 + KV 字节数)
+```
+
+## 配置与命令参考：硬件信息获取
+
+```bash
+# NVIDIA：实时利用率与带宽观测
+nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,power.draw --format=csv
+
+# NVIDIA：显存带宽（理论峰值需查规格表）
+nvidia-smi -q -d MEMORY
+
+# AMD
+rocm-smi --showmeminfo vram --showuse
+
+# 理论带宽参考（以官方规格为准）：
+# A100 80GB ≈ 2.0 TB/s｜H100 SXM 80GB ≈ 3.35 TB/s｜H200 141GB ≈ 4.8 TB/s
+# B200 192GB ≈ 8 TB/s｜MI300X 192GB ≈ 5.3 TB/s
+```
+
+## 使用示例：用带宽模型估算 decode 上限
+
+```python
+# 粗略估算：单卡 decode 吞吐上限（token/s）
+def decode_throughput_limit(bandwidth_tbps, model_gb, kv_bytes_per_token, batch):
+    bytes_per_step = model_gb + kv_bytes_per_token * batch / 1e9   # GB
+    steps_per_sec = bandwidth_tbps * 1000 / bytes_per_step
+    return steps_per_sec * batch
+
+# 例：H100（3.35 TB/s）跑 7B FP16 权重（约 14GB），batch=32，KV 每 token 约 0.1MB
+print(f"{decode_throughput_limit(3.35, 14, 0.1e6, 32):.0f} token/s 量级")
+```
+
+## 小结
+
+硬件是推理系统的物理边界。把每一块卡的"带宽账本"算清楚，后面的并行策略、PD 分离、异构调度才有讨论的基础。
+
+## 参考资料
+
+- [NVIDIA Data Center GPU 规格](https://www.nvidia.com/en-us/data-center/)
+- [AMD Instinct MI300X](https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html)
+- [华为昇腾 CANN 文档](https://www.hiascend.com/)

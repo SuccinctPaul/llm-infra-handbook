@@ -1,0 +1,142 @@
+---
+title: 第 14 章 · KV Cache 基础设施
+description: 分级缓存体系、LMCache、Redis/Valkey 作为 KV 后端、Mooncake Store 与缓存经济学。
+sidebar_position: 3.3
+---
+
+# 第 14 章 KV Cache 基础设施
+
+## 功能概述
+
+- **定位**：显存是云端推理最贵的资源，KV Cache 管理从引擎内部问题上升为平台级基础设施问题。本章是全书的前沿重点。
+- **前置知识**：第 3、10 章。
+- **产出**：能设计分级 KV 缓存体系，部署 LMCache + Redis，并算清缓存的经济账。
+
+## 核心内容
+
+### 14.1 为什么 KV 是平台层问题
+
+- 引擎内 prefix cache 只覆盖单实例、单生命周期；请求路由到其他实例即失效；
+- 长上下文与高并发下，KV 总量远超单卡显存；
+- 缓存命中 = 直接省下 prefill 算力 = 直接省钱，因此它是**成本问题**而非单纯的性能问题。
+
+### 14.2 分级缓存体系
+
+| 层级 | 介质 | 容量 | 带宽 | 每 GB 成本 |
+|---|---|---|---|---|
+| L0 | VRAM | 最小 | 最高 | 最高 |
+| L1 | Host DRAM | 中 | 高 | 中 |
+| L2 | 本地 SSD/NVMe | 大 | 中 | 低 |
+| L3 | 网络存储（Redis/对象存储） | 最大 | 低 | 最低 |
+
+### 14.3 LMCache【前沿】
+
+- 定位：推理引擎与异构存储之间的**标准化 KV 缓存层**（connector 抽象与引擎解耦，适配 vLLM/SGLang 快速演进）；
+- 数据面：worker 负责 KV 抽取/加载/迁移，kernel 优化缓冲区、异步分块 I/O、**layer-wise 流水线**（算当前层时预取下一层 KV）、零拷贝；
+- 控制面：controller 提供 pin、压缩、迁移、驱逐等生命周期原语，维护全局 token 池；
+- 存储后端：CPU 内存、本地磁盘、远程磁盘、**Redis**。
+
+### 14.4 Redis/Valkey 作为 KV 后端
+
+- 键设计（LMCache 实践）：`format@model_name@world_size@worker_id@chunk_hash`，元数据与 KV 字节分两条记录；
+- 工程挑战：KV chunk 是 500KB–40MB 的大 payload，与传统 Redis 小 value 工作负载完全不同，瓶颈在**吞吐（GB/s）与尾延迟**；
+- 优化案例【前沿】：与 Redis 官方合作重写 C++ 客户端，检索吞吐 0.3 → 10 GB/s（约 30×），端到端往返时间降约 40%；
+- 临界模型：检索带宽超过 **2 GB/s** 时，从 Redis 加载开始快于 GPU 重算（具体交叉点取决于 GPU 代际与模型大小）；
+- 运维优势：到处可运行（云/本地）、团队已有运维经验、久经考验。
+
+### 14.5 其他方案
+
+Mooncake Store（分布式 KV 池）、Dynamo KV Cache Manager（分层卸载）、AIBrix KV offloading（跨引擎复用）、FlexKV（腾讯 × NVIDIA 社区项目）、InfiniStore。
+
+### 14.6 KV 事件同步与跨引擎复用
+
+缓存位置变化需通知路由层（KV event sync），否则路由决策基于过期信息；跨引擎复用的前提是 KV 布局标准化——这是开放问题（第 23 章）。
+
+### 14.7 缓存键必须包含"产生它的全部输入"
+
+平台自建 KV 后端最容易出的错，是**缓存键少了一个维度**：
+
+```text
+键 = format@model@weight_version@adapter@quant@world_size@chunk_hash
+    │     │     │             │       │     │          └─ 块哈希（token 序列）
+    │     │     │             │       │     └─ 并行度（TP/EP 度）→ 决定 KV 分片方式
+    │     │     │             │       └─ 量化方案（权重精度 + KV Cache 精度）
+    │     │     │             └─ 适配器身份与版本（多 LoRA 场景）
+    │     │     └─ 权重版本（commit / 发布版本号）
+    │     └─ 模型名
+    └─ 布局/格式版本（引擎升级导致 HND↔NHD 变化时 bump）
+```
+
+漏掉任何一个维度的后果都是**静默的错误输出**，而不是报错：
+
+| 漏掉的维度 | 后果 |
+|---|---|
+| 权重版本 | 用旧权重算的 KV 被新权重读取 → 输出异常（见[故障库案例 11](/part3/troubleshooting#案例-11权重热更新后输出异常)） |
+| 适配器身份 | 不同租户的 LoRA 共享 KV → **跨租户串味**（见[多 LoRA 服务](/part3/lora-adapter-serving)） |
+| 量化方案 | FP16 KV 被当作 FP8 读取 → 数值错误 |
+| 并行度 | TP 度变化后 KV 分片方式不同 → 读取错位 |
+| 布局版本 | 引擎升级换布局后旧 KV 被读成乱码 |
+
+> 原则：**版本信息必须放在键里，而不是放在元数据里**——元数据只能在查询后过滤，而存储层按前缀扫描时无法避免读到错误版本。
+> 这条同时是[模型发布与灰度](/part4/model-release-canary)里"回滚能否快速恢复"的决定因素。
+
+### 14.8 缓存经济学
+
+```text
+缓存收益 = 命中 token 数 × prefill 单位成本
+缓存成本 = 存储成本 + 检索带宽成本 + 管理开销
+策略：TTL 分级（热前缀长驻、冷块短驻）；按租户隔离命名空间
+```
+
+## 配置与命令参考：LMCache + Redis（示例）
+
+```bash
+# vLLM 侧启用 LMCache KV 连接器（字段以官方文档为准）
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_both"}'
+```
+
+```yaml
+# LMCache 侧配置（示例，字段以官方文档为准）
+chunk_size: 256            # 按 token 维分块
+local_cpu: true            # L1 主机内存缓存
+remote_url: "redis://127.0.0.1:6379"   # L3 外部后端
+```
+
+```bash
+# 验证 Redis 中的 KV 块（键格式：format@model@world_size@worker@chunk_hash）
+redis-cli --raw GET "vllm@Qwen/Qwen2.5-7B-Instruct@1@0@<chunk_hash>@kv_bytes" | wc -c
+```
+
+```text
+⚠ 上面的简写键缺少权重版本、适配器、量化方案等维度，
+  生产环境请按 14.7 节的完整键设计；缺维度 = 静默串味。
+```
+
+## 使用示例：命中率测量
+
+```bash
+# 引擎侧指标（vLLM Prometheus）示例查询
+# 前缀缓存命中率
+rate(vllm:gpu_prefix_cache_hits[5m]) / (rate(vllm:gpu_prefix_cache_hits[5m]) + rate(vllm:gpu_prefix_cache_queries[5m]))
+```
+
+```python
+# 缓存经济性速算（概念模型）
+def cache_roi(hit_tokens_per_day, prefill_cost_per_mtok, storage_cost_per_gb_month, kv_gb, retrieve_gb_per_day, retrieve_cost_per_gb):
+    save = hit_tokens_per_day / 1e6 * prefill_cost_per_mtok
+    cost = kv_gb * storage_cost_per_gb_month / 30 + retrieve_gb_per_day * retrieve_cost_per_gb
+    return save - cost
+
+print(f"日净收益: ¥{cache_roi(2e8, 0.5, 2.0, 500, 800, 0.02):.0f}")
+```
+
+## 小结
+
+KV Cache 基础设施把"省显存"变成"省现金"。LMCache + Redis 代表了当前最成熟的公开组合，而跨引擎 KV 语义标准化仍是开放问题。
+
+## 参考资料
+
+- [LMCache 项目](https://github.com/LMCache/LMCache)
+- [KV Cache on Redis: How We Hit 10 GB/s](https://tensormesh.ai/blog/redis-llm-kv-cache-optimization/)
+- [Mooncake Store](https://github.com/kvcache-ai/Mooncake)

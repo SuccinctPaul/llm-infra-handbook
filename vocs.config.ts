@@ -1,0 +1,133 @@
+import { defineConfig } from 'vocs/config'
+
+export default defineConfig({
+  title: '云端大模型推理手册',
+  description: '从模型原理到 MaaS 平台：系统讲解云端大模型推理的地基层、引擎层、平台层与生态实践层。',
+  // 生产部署时取消注释并改为真实域名（sitemap.xml / robots.txt 需要 baseUrl）
+  // baseUrl: 'https://llm-inference-handbook.example.com',
+
+  topNav: [
+    { text: '全书地图', link: '/introduction/structure' },
+    { text: '调优手册', link: '/part4/performance-playbook' },
+    { text: 'API 参考', link: '/reference' },
+    {
+      text: '附录',
+      items: [
+        { text: '术语表', link: '/appendix/glossary' },
+        { text: '常见决策问答', link: '/appendix/faq' },
+        { text: '论文与资料', link: '/appendix/references' },
+        { text: '开源项目清单', link: '/appendix/opensource-list' },
+        { text: '学习路径', link: '/appendix/learning-path' },
+      ],
+    },
+  ],
+
+  sidebar: [
+    { text: '首页', link: '/' },
+    {
+      text: '入门',
+      collapsed: false,
+      items: [
+        { text: '快速开始', link: '/introduction/getting-started' },
+        { text: '全书地图', link: '/introduction/structure' },
+      ],
+    },
+    {
+      text: '第一部分 · 地基层（第 1–6 章）',
+      collapsed: false,
+      items: [
+        { text: '导言：推理为什么慢、为什么贵', link: '/part1' },
+        { text: '1. 现代大模型架构全景', link: '/part1/modern-architectures' },
+        { text: '2. 推理的两阶段：Prefill 与 Decode', link: '/part1/prefill-and-decode' },
+        { text: '3. KV Cache 内存管理：PagedAttention 与 RadixAttention', link: '/part1/kv-cache-management' },
+        { text: '4. 解码、采样与结构化输出', link: '/part1/decoding-and-sampling' },
+        { text: '5. 长上下文技术', link: '/part1/long-context' },
+        { text: '6. 量化与压缩', link: '/part1/quantization' },
+        { text: '深挖 · 注意力机制与位置编码', link: '/part1/attention-and-rope-deep-dive' },
+        { text: '深挖 · 推理定量工具箱', link: '/part1/inference-math-toolkit' },
+        { text: '深挖 · PagedAttention 源码走读', link: '/part1/paged-attention-source-tour' },
+        { text: '深挖 · 投机解码的数学', link: '/part1/spec-decoding-math' },
+      ],
+    },
+    {
+      text: '第二部分 · 引擎层（第 7–11 章）',
+      collapsed: false,
+      items: [
+        { text: '导言：从单机内核到多卡协同与异构', link: '/part2' },
+        { text: '7. 加速器架构基础', link: '/part2/accelerators' },
+        { text: '8. 推理引擎架构解剖', link: '/part2/engine-internals' },
+        { text: '9. 多卡协同：并行策略与通信', link: '/part2/multi-gpu-parallelism' },
+        { text: '10. PD 分离与 KVCache 中心化架构', link: '/part2/pd-disaggregation' },
+        { text: '11. 异构算力：问题、方案与开放问题', link: '/part2/heterogeneous-compute' },
+        { text: '深挖 · 推理调度器设计', link: '/part2/scheduler-deep-dive' },
+        { text: '深挖 · 推理 Kernel 优化', link: '/part2/kernel-deep-dive' },
+        { text: '深挖 · MoE 推理服务工程', link: '/part2/moe-serving-deep-dive' },
+        { text: '深挖 · 引擎后端与特性兼容矩阵', link: '/part2/backend-compatibility' },
+        { text: '深挖 · GPU 共享原语：MIG、MPS 与 vGPU', link: '/part2/gpu-sharing-primitives' },
+      ],
+    },
+    {
+      text: '第三部分 · 平台层（第 12–17 章）',
+      collapsed: false,
+      items: [
+        { text: '导言：MaaS 系统工程', link: '/part3' },
+        { text: '12. MaaS 平台总体架构', link: '/part3/maas-architecture' },
+        { text: '13. API 网关、智能路由与多租户', link: '/part3/gateway-routing-tenancy' },
+        { text: '14. KV Cache 基础设施', link: '/part3/kv-cache-infra' },
+        { text: '15. 调度、弹性与生命周期管理', link: '/part3/scheduling-autoscaling' },
+        { text: '16. 可观测性、SLO 与容量规划', link: '/part3/observability-slo' },
+        { text: '17. 成本优化与推理经济学', link: '/part3/cost-optimization' },
+        { text: '延伸 · 多模态推理服务', link: '/part3/multimodal-serving' },
+        { text: '延伸 · 容量规划方法论', link: '/part3/capacity-planning' },
+        { text: '延伸 · 故障排查案例库', link: '/part3/troubleshooting' },
+        { text: '延伸 · 安全与合规治理', link: '/part3/security-governance' },
+        { text: '延伸 · 多 LoRA 与适配器服务', link: '/part3/lora-adapter-serving' },
+        { text: '延伸 · Embedding 与 Rerank 推理服务', link: '/part3/embedding-rerank-serving' },
+        { text: '延伸 · 网关性能、限流与背压', link: '/part3/gateway-traffic-control' },
+        { text: '延伸 · 计量、计费与多租户账本', link: '/part3/metering-billing' },
+        { text: '延伸 · 批处理与异步离线推理', link: '/part3/batch-offline-serving' },
+        { text: '延伸 · 内容安全与 Guardrails 推理侧工程', link: '/part3/guardrails-serving' },
+      ],
+    },
+    {
+      text: '第四部分 · 生态与实践层（第 18–23 章）',
+      collapsed: false,
+      items: [
+        { text: '导言：业界怎么做，如何动手', link: '/part4' },
+        { text: '18. 开源推理引擎深度调研', link: '/part4/engines-survey' },
+        { text: '19. 开源服务框架与平台调研', link: '/part4/serving-frameworks' },
+        { text: '20. KV Cache 与数据传输生态', link: '/part4/kv-transfer-ecosystem' },
+        { text: '21. 云厂商 MaaS 案例研究', link: '/part4/cloud-maas-cases' },
+        { text: '22. 实战：从零搭建一个 MaaS 平台', link: '/part4/build-from-scratch' },
+        { text: '23. 开放问题与未来趋势', link: '/part4/open-problems' },
+        { text: '延伸 · Agentic 与 RL Rollout 推理', link: '/part4/agentic-rl-inference' },
+        { text: '实战 · 端到端性能调优手册', link: '/part4/performance-playbook' },
+        { text: '延伸 · 推理评测与质量闭环', link: '/part4/eval-quality-loop' },
+        { text: '延伸 · 模型发布、灰度与回滚', link: '/part4/model-release-canary' },
+      ],
+    },
+    {
+      text: 'API 参考',
+      collapsed: false,
+      items: [
+        { text: '总览', link: '/reference' },
+        { text: 'OpenAI 兼容 API', link: '/reference/openai-api' },
+        { text: '指标与监控 API', link: '/reference/metrics-api' },
+        { text: 'KV Connector 接口', link: '/reference/connector-api' },
+      ],
+    },
+    {
+      text: '附录',
+      collapsed: false,
+      items: [
+        { text: 'A. 术语表', link: '/appendix/glossary' },
+        { text: 'B. 论文与资料清单', link: '/appendix/references' },
+        { text: 'C. 开源项目清单', link: '/appendix/opensource-list' },
+        { text: 'D. 基准测试数据表', link: '/appendix/benchmarks' },
+        { text: 'E. 学习路径', link: '/appendix/learning-path' },
+        { text: 'F. 文档与代码映射', link: '/appendix/code-mapping' },
+        { text: 'G. 常见决策问答（FAQ）', link: '/appendix/faq' },
+      ],
+    },
+  ],
+})

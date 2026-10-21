@@ -1,0 +1,223 @@
+---
+title: 附录 A · 术语表
+description: 全书核心术语的中英对照与简明定义（推理、内存、架构、并行、kernel、平台、安全）。
+sidebar_position: 5.1
+---
+
+# 附录 A · 术语表
+
+## 推理基础
+
+| 术语 | 定义 |
+|---|---|
+| Prefill | 推理第一阶段，处理整个输入 prompt，compute-bound |
+| Decode | 推理第二阶段，逐 token 生成，memory-bandwidth-bound |
+| TTFT（Time To First Token） | 首 token 延迟 |
+| TPOT / ITL | 每 token 输出延迟 / token 间延迟 |
+| E2E Latency | 端到端延迟 |
+| Goodput | SLO 约束下的有效吞吐（本书核心度量） |
+| Roofline / Arithmetic Intensity | 屋顶线模型 / 算术强度（FLOPs/Byte） |
+| Memory Wall / Memory-bound | 带宽墙 / 带宽受限 |
+| Little's Law | L = λW，系统中平均请求数 = 到达率 × 停留时间 |
+| Utilization ρ | 利用率；排队延迟 ≈ 服务时间 × ρ/(1−ρ) |
+| Regime | 负载所处的"区间"（如小 batch 延迟主导 / 大 batch 吞吐主导），决定优化是否成立 |
+| Online Softmax | FlashAttention 中流式更新 max/sum 的单遍 softmax |
+| Attention Sink | 序列前几个 token 吸引异常多注意力的现象；KV 驱逐必须保留 |
+
+## 模型品类与服务形态
+
+| 术语 | 定义 |
+|---|---|
+| Pooling 模型 | 无 decode 阶段、输出为向量/概率的模型（embedding、分类、奖励） |
+| Embedding / Bi-encoder | 双塔编码器：query 与 doc 分别编码，相似度由向量计算，doc 侧可预计算 |
+| Cross-encoder / Rerank | 交互式重排模型：query 与 doc 成对输入，在线逐对前向，精度高但成本随候选数 K 线性增长 |
+| Late-interaction | 保留 token 级向量的检索范式（ColBERT 类），用 MaxSim 交互，介于双塔与交互式之间 |
+| CLS / LAST / MEAN / ALL / STEP Pooling | 取第一个 / 最后一个 / 平均 / 全部 / 指定位置的 hidden state 作为向量 |
+| `use_activation` | 是否对 pooling 输出施加归一化（embed）或分类激活（classify） |
+| Guardrail 模型 | 内容安全审核模型，本身是一类独立推理负载 |
+| Shadow 流量 | 真实流量的副本，推理结果丢弃不返回，用于新版本上线前的差异对比 |
+| Canary / 金丝雀 | 少量真实流量进新版本，观察指标后再扩大 |
+
+## 引擎后端与特性
+
+| 术语 | 定义 |
+|---|---|
+| Attention Backend | 引擎的注意力实现注册表（FlashAttention / FlashInfer / FlashMLA / Triton / FlexAttention…） |
+| MLA Prefill / Decode Backend | MLA 的两套后端：prefill 用 GEMM 形态，decode 用 GEMV 形态，需分别选择 |
+| 后端优先级表 | 引擎自动选择时的遍历顺序；随硬件代次变化（如 Blackwell 首选 FlashInfer） |
+| 特性兼容矩阵 | 引擎特性之间的互斥关系表（如 LoRA × 投机解码 = 不可同时开启） |
+| `2 + N` CPU 预算 | N 卡部署至少需要 2 个 API/引擎核心进程 + N 个 worker 进程，对应 ≥2+N 物理核 |
+| 编译优化等级 | 引擎的编译期优化档位（`-O0`~`-O3`），影响冷启动与稳态性能 |
+| Compile Cache | torch.compile 等编译产物缓存目录；模型/配置/环境变量变化即失效 |
+| NUMA 绑定 | 多路服务器上将进程与内存绑定到 GPU 所在 NUMA 节点，消除跨节点访存 |
+| API Server 横向扩展 | 多个 API 进程共享引擎核心，把输入处理从关键路径摘出 |
+
+## 多适配器与发布
+
+| 术语 | 定义 |
+|---|---|
+| LoRA / Adapter | 低秩增量权重；多 LoRA 服务下 adapter 身份必须进入缓存键 |
+| `max_loras` / `max_cpu_loras` | GPU 常驻 / CPU 缓存的 adapter 槽位数量 |
+| `max_lora_rank` | 支持的最大 LoRA rank，显存按 rank 线性预留 |
+| LoRAResolver | 引擎的 adapter 解析插件；平台可自建以收口鉴权、校验与审计 |
+| 2D / 3D MoE LoRA | MoE 适配器权重的两种布局（逐专家 vs 融合堆叠），声明错误会导致输出错误 |
+| 版本向量 | (权重版本, adapter 版本, 量化方案, tokenizer 版本, 并行度) 的组合 |
+| 影子发布 / 蓝绿切换 | 不影响用户的新旧版本对比 / 瞬间全量切换 |
+| 最小样本量 | 检测给定质量差异所需的样本量（如检测 2pp ≈ 每组 6000 条） |
+
+## 内存与缓存
+
+| 术语 | 定义 |
+|---|---|
+| KV Cache | 注意力键值缓存，推理的核心数据结构 |
+| PagedAttention | 分页式 KV Cache 管理（虚拟内存思想） |
+| Block / Block Table | KV 物理块 / 逻辑到物理的映射表 |
+| Continuous Batching | iteration 级动态批处理 |
+| Chunked Prefill | 长 prompt 切片与 decode 混批（SARATHI） |
+| Prefix Caching | 前缀 KV 复用（块哈希 + LRU） |
+| RadixAttention | SGLang 的基数树前缀复用机制 |
+| HiCache | SGLang 的分层缓存（HBM → DRAM） |
+| KV Offloading | KV 卸载到更低成本存储层（DRAM/SSD/Redis） |
+| KV Tiering（L0–L3） | VRAM / Host DRAM / SSD / 网络存储的四级分层 |
+| Preemption（Recompute / Swap） | 抢占：重算 / 换出到 CPU |
+| MLA（Multi-head Latent Attention） | 低秩潜空间注意力，大幅压缩 KV Cache |
+| Copy-on-write（KV 共享） | 前缀共享块只读，新 token 写入新块的隔离策略 |
+| HND / NHD Layout | KV 张量布局（按头连续 / 按 token 连续）；跨引擎复用的障碍之一 |
+
+## 模型架构
+
+| 术语 | 定义 |
+|---|---|
+| Dense / MoE | 稠密模型 / 混合专家模型 |
+| GQA / MQA | 分组查询注意力 / 多查询注意力 |
+| Shared Expert | 始终激活的共享专家 |
+| Top-k Routing | 每 token 激活 k 个专家的路由 |
+| Auxiliary-loss-free Balancing | 无辅助损失的负载均衡（bias 动态调整） |
+| EPLB | 专家并行负载均衡（静态 / 在线） |
+| NSA / MoBA / DSA | 原生稀疏注意力 / 块路由稀疏注意力 / DeepSeek 稀疏注意力 |
+| MTP（Multi-Token Prediction） | 多 token 预测训练目标（可作投机解码草稿头） |
+| SWA（Sliding Window Attention） | 滑动窗口注意力 |
+| RoPE / YaRN | 旋转位置编码 / 长度外推方法 |
+| RMSNorm / SwiGLU | 均方根归一化 / 门控激活 |
+| Speculative Decoding α | draft token 被接受的比率，决定投机收益 |
+
+## 并行与分布式
+
+| 术语 | 定义 |
+|---|---|
+| TP / PP / DP | 张量 / 流水线 / 数据并行 |
+| EP / ETP | 专家并行 / 专家内张量并行 |
+| DP-Attention | attention 按 DP、其余按 TP 的混合并行（MoE 常用） |
+| Wide-EP | 大规模专家并行（每卡承载更少专家） |
+| CP（Context Parallelism） | 上下文并行，按序列切分 |
+| PD Disaggregation | 预填充-解码分离部署 |
+| EPD | encode-prefill-decode 三分离（多模态） |
+| NCCL / HCCL | NVIDIA / 华为集合通信库 |
+| NIXL | NVIDIA 推理传输库（统一内存/存储传输 API） |
+| RDMA / RoCE / IB / eRDMA | 远程直接内存访问及其承载网络 |
+| GPUDirect RDMA / NVMe-oF | GPU 显存直连网卡 / 远程块存储协议 |
+| All-to-all（dispatch/combine） | MoE 的 token 分发与回收通信 |
+| Ping-pong Pipeline | 微批在模块间往返以隐藏通信（MegaScale-Infer） |
+
+## Kernel 与算子
+
+| 术语 | 定义 |
+|---|---|
+| FlashAttention | I/O 感知的分块精确注意力 |
+| GroupGEMM | 按专家分组的批量矩阵乘（MoE 核心算子） |
+| Fused Kernel | 融合算子（如 MatMul+RMSNorm+SiLU） |
+| Occupancy / Warp / Bank Conflict | GPU 占用率 / 32 线程组 / 共享内存冲突 |
+| CUDA Graph | 捕获并回放 GPU 算子序列，降低 launch 开销 |
+| CUTLASS / Triton | NVIDIA 矩阵乘模板库 / Python 算子 DSL |
+| TMA / Tensor Core | Hopper 异步拷贝 / 矩阵乘专用单元 |
+
+## 量化
+
+| 术语 | 定义 |
+|---|---|
+| PTQ / QAT | 训练后量化 / 量化感知训练 |
+| GPTQ / AWQ / SmoothQuant / QuaRot | 主流 PTQ 方法 |
+| FP8（E4M3/E5M2）/ NVFP4 | 8 位 / 4 位浮点格式 |
+| Per-tensor / Per-token / Per-group / Per-channel | 量化粒度 |
+| expert_dtype | MoE 中专家单独的精度字段（组件级量化趋势） |
+
+## 平台与运维
+
+| 术语 | 定义 |
+|---|---|
+| MaaS | Model as a Service，模型即服务 |
+| IGW / EPP | K8s Inference Gateway / Endpoint Picker Protocol |
+| HPA / Variant Autoscaler | 水平扩缩 / 推理变体感知扩缩 |
+| ModelClaim / ModelWarmup | 模型声明 / 模型预热（AIBrix） |
+| StormService / LeaderWorkerSet | 多节点推理编排（AIBrix / K8s） |
+| Gang Scheduling | 同起同停的组调度（Volcano） |
+| vGPU / vNPU | GPU / NPU 虚拟化切分（HAMi） |
+| Overcommit / Oversubscribe | 超售 |
+| SLO / Error Budget | 服务等级目标 / 错误预算 |
+| Session Affinity | 会话亲和路由（agentic 必需） |
+| Early Rejection | 预测式早拒绝（Mooncake） |
+| ADR | 架构决策记录 |
+| Xid Error / ECC | GPU 硬件错误 / 显存纠错；掉卡检测依据 |
+| P/D Ratio（P:D） | prefill 池与 decode 池的配比 |
+
+## 安全与合规
+
+| 术语 | 定义 |
+|---|---|
+| Prompt Injection | 通过输入/检索内容注入指令操控模型 |
+| Tool Misuse / Least Privilege | 工具越权 / 最小权限原则 |
+| Data Residency | 数据驻留（不得跨区存储/处理） |
+| Tenant Namespace（KV） | KV 缓存按租户隔离的键空间 |
+| SBOM | 软件物料清单（依赖与漏洞治理） |
+| Token Bucket | 令牌桶限流：按速率补充、允许有限突发 |
+| DRF | 主导资源公平（多资源下按份额分配） |
+| 自适应并发限制 | 反馈式调节并发上限（类似 TCP 拥塞控制），提升利用率 |
+| 背压 | 下游消费慢时向上游传导压力，缓冲有界 |
+| 静默劣化 | 不报错、不崩溃、性能可能还变好，但输出质量悄悄下降 |
+
+## GPU 共享与隔离
+
+| 术语 | 定义 |
+|---|---|
+| MIG（Multi-Instance GPU） | 硬件级 GPU 分区：独立显存 + 独立 SM 切片 + 独立 CUDA 上下文 |
+| MIG Profile | 分区规格（如 `1g.10gb`、`3g.40gb`、`7g.80gb`）；g = GPC 数，后缀为显存 |
+| `+me` / `-me` / `+gfx` | 是否包含媒体引擎（NVDEC/NVENC 等）/ 是否支持图形 API |
+| MPS | 多进程共享同一个 GPU 上下文；显存不隔离，上下文切换开销低 |
+| `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` | 限制 MPS client 的算力份额（%） |
+| 故障域 | 一个租户的故障能影响到哪些其他租户；决定隔离强度的下限 |
+| 超售（Oversubscribe） | 按统计口径出售超过物理容量的服务（软隔离下风险更高） |
+
+## 计量与计费
+
+| 术语 | 定义 |
+|---|---|
+| 成本账 / 计量账 | 前者是平台资源开支，后者是客户应收；交汇点是缓存命中率与 goodput |
+| 三价 | 普通输入 / 缓存命中输入 / 输出，三种 token 分别计价 |
+| 幂等键 | 用于去重的请求唯一标识；计量事件以它 upsert 而非 insert |
+| Fail-open / Fail-closed | 审核服务不可用时放行 / 拒绝 |
+| 级联审核 | 便宜模型先审、置信度不足再升级到强模型的审核策略 |
+| 升级率 | 级联中被送到第二级复核的请求比例，决定级联的经济性 |
+| 误杀率 / 漏放率 | 正常内容被拦 / 违规内容未被拦；必须同时度量与进门禁 |
+| 调整单 | 账单出具后对历史账单的补差记录（只增不改） |
+
+## 批处理
+
+| 术语 | 定义 |
+|---|---|
+| Batch API | 异步批量提交（JSONL 输入 → 完成窗口 → 结果文件），公开实践通常有折扣 |
+| 凑批窗口 | 批任务允许等待成批的最长时间；决定吞吐与延迟的交换点 |
+| 分片幂等 | 批任务切分后的分片可安全重跑而不产生重复结果 |
+| 断点续跑 | 实例被回收后由其他实例接管未完成分片（分片状态需外置） |
+| 完成窗口 | 批任务承诺的完成时间上限（不是 SLA 上限，而是承诺） |
+
+## 开源项目速查
+
+| 项目 | 一句话 |
+|---|---|
+| vLLM / SGLang / TensorRT-LLM | 三大开源推理引擎 |
+| TGI / MLC-LLM / llama.cpp | 其他引擎（HF 栈 / 编译式 / 端侧） |
+| Mooncake / LMCache / NIXL / FlexKV / InfiniStore | KV 缓存与传输生态 |
+| llm-d / AIBrix / Dynamo / KServe / Ray Serve / BentoML / Triton | 服务框架与平台 |
+| HAMi / Volcano / GPUStack / KubeRay | 异构调度与算力管理 |
+| FlashAttention / DeepEP / xgrammar / CUTLASS | 算子与约束解码组件 |
+| Redis / Valkey | 常用 KV 外部存储后端 |

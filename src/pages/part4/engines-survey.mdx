@@ -1,0 +1,69 @@
+---
+title: 第 18 章 · 开源推理引擎深度调研
+description: vLLM / SGLang / TensorRT-LLM / TGI / MLC-LLM / llama.cpp 的架构对比与选型。
+sidebar_position: 4.1
+---
+
+# 第 18 章 开源推理引擎深度调研
+
+## 功能概述
+
+- **定位**：三大主力引擎的设计哲学、边界与适用场景，以及二线引擎的生态位。
+- **前置知识**：第 8 章。
+- **产出**：能按工作负载特征选择引擎，并读懂其调度设计差异。
+
+## 核心内容
+
+### 18.1 vLLM
+
+- V0 → V1 演进：V1 重写调度核心（EngineCore 独立进程、统一 token 预算），chunked prefill/prefix caching 默认开启；
+- 生态位：**最广的模型与硬件覆盖**、platform plugin 机制（TPU/Gaudi/Ascend 等）、多 LoRA、OpenAI + Anthropic API 兼容；
+- 多模态方向：vLLM-Omni；
+- 适合：大多数生产场景的默认选择。
+
+### 18.2 SGLang
+
+- 内核：RadixAttention（前缀复用）+ cache-aware 调度（lpm）+ HiCache 分层缓存；
+- 强项：**前缀重叠重的工作负载**（agent 循环、多轮对话、few-shot、RL rollout）；
+- 结构化输出：xgrammar 压缩 FSM，微秒级 logit mask 更新；
+- 适合：prefix 命中率高的多租户服务、RL 训练框架的 rollout 后端。
+
+### 18.3 TensorRT-LLM
+
+- NVIDIA 官方栈：in-flight batching + 编译期图优化 + 深度定制 kernel；
+- MoE 利器：Wide-EP、EPLB（静态/在线）；
+- 适合：NVIDIA 硬件上追极致性能、可接受学习曲线与较慢的模型覆盖节奏。
+
+### 18.4 其他引擎
+
+| 引擎 | 生态位 |
+|---|---|
+| TGI | Hugging Face 生态、Inference Endpoints 后端 |
+| MLC-LLM | 编译式部署、多平台（含消费级 GPU） |
+| llama.cpp | CPU/端侧、GGUF 量化生态 |
+| DeepSpeed-Inference | 研究向、与 DeepSpeed 训练协同 |
+
+### 18.5 横向对比
+
+| 维度 | vLLM | SGLang | TensorRT-LLM |
+|---|---|---|---|
+| 设计中心 | 广度 + 默认稳妥 | 前缀复用 + 结构化 | 编译期优化 + NVIDIA 全栈 |
+| KV 核心思想 | PagedAttention + prefix cache | RadixAttention | 自管理 + 定制 kernel |
+| 硬件覆盖 | 最广（插件机制） | 广 | NVIDIA 为主 |
+| 模型覆盖速度 | 天级 | 周级 | 月级 |
+| MoE 大规模 EP | 支持（持续演进） | 支持（DeepEP 等） | Wide-EP 领先 |
+| API | OpenAI + Anthropic + gRPC | OpenAI + 原生 DSL | OpenAI 兼容 |
+
+> 版本与能力随时间快速变化，选型前以官方 Release Notes 与自有压测为准。
+
+## 源码走读建议
+
+对比三者的 scheduler 主循环：vLLM V1 的"统一 token 预算"、SGLang 的"最长前缀优先"、TensorRT-LLM 的"in-flight batching + 编译期批大小推断"——同一个 continuous batching 思想的三种工程表达。
+
+## 小结
+
+引擎选型是"工作负载 × 硬件 × 团队能力"的交集，不存在 universally best 的引擎。用第 16 章的压测方法论在自己的流量上做最终裁决。
+
+## 参考资料
+
+- [vLLM](https://github.com/vllm-project/vllm)｜[SGLang](https://github.com/sgl-project/sglang)｜[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)｜[TGI](https://github.com/huggingface/text-generation-inference)｜[MLC-LLM](https://github.com/mlc-ai/mlc-llm)｜[llama.cpp](https://github.com/ggml-org/llama.cpp)

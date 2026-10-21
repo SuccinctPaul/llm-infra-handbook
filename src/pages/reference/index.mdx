@@ -1,0 +1,67 @@
+---
+title: API 参考
+description: MaaS 平台的三类 API：面向客户端的 OpenAI 兼容 API、面向运维的指标 API、面向引擎集成的 KV Connector API。
+sidebar_position: 6.0
+---
+
+# API 参考
+
+## 三类 API 的分层
+
+| 层级 | API | 使用者 | 稳定性要求 |
+|---|---|---|---|
+| 客户端 API | OpenAI 兼容 HTTP API | 应用开发者 | 极高（对外承诺，版本化） |
+| 运维 API | Prometheus 指标 / 健康检查 / 管理端点 | SRE、平台工程师 | 高（内部契约） |
+| 集成 API | KV Connector、路由插件接口 | 平台研发 | 中（跟随引擎演进） |
+
+## 版本与兼容策略
+
+- **对外 API 只增不改**：新能力以新字段/新端点提供，旧字段永不改变语义；破坏性变更走 `/v2` 路径；
+- **透传原则**：网关不应重写请求体语义，只做鉴权、限流、路由与计量；
+- **能力声明**：`/v1/models` 返回每个模型支持的特性（`supports_streaming`、`supports_structured_output`、`context_length`），客户端据此降级；
+- **错误语义统一**：错误码、错误结构与 OpenAI 保持一致，避免客户端为每家平台写适配分支。
+
+## 鉴权与限流约定
+
+```text
+鉴权：Authorization: Bearer <API_KEY>；网关映射为 tenant_id → 配额桶
+限流响应头（建议）：
+  X-RateLimit-Limit-Requests / X-RateLimit-Remaining-Requests
+  X-RateLimit-Limit-Tokens   / X-RateLimit-Remaining-Tokens
+  Retry-After（429 时返回）
+计量：响应体 usage 字段（prompt_tokens / completion_tokens / cached_tokens）为计费依据
+```
+
+## 子页索引
+
+| 页面 | 内容 |
+|---|---|
+| [OpenAI 兼容 API](/reference/openai-api) | 端点、请求/响应字段、SSE 事件、结构化输出、错误码 |
+| [指标与监控 API](/reference/metrics-api) | Prometheus 指标命名、PromQL 查询、看板定义 |
+| [KV Connector 接口](/reference/connector-api) | 引擎与 KV 缓存层之间的集成接口与自实现骨架 |
+
+## 使用示例：能力探测
+
+```bash
+curl http://gateway:8000/v1/models -H "Authorization: Bearer $API_KEY"
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen2.5-7b",
+      "object": "model",
+      "created": 1735689600,
+      "owned_by": "maas",
+      "capabilities": {
+        "context_length": 131072,
+        "supports_streaming": true,
+        "supports_structured_output": true,
+        "supports_prefix_caching": true
+      }
+    }
+  ]
+}
+```

@@ -1,0 +1,122 @@
+---
+title: Agentic 与 RL Rollout 推理
+description: 智能体工作负载的调度特征、上下文管理，以及面向 RL 训练的推理（rollout）系统设计。
+sidebar_position: 4.7
+---
+
+# Agentic 与 RL Rollout 推理
+
+> 本篇补全书主线未覆盖的两类新兴负载：agentic（多轮工具调用）与 RL rollout（为训练服务的推理）。它们把推理系统从"单次请求最优"推向"长会话最优"与"集群吞吐最优"。
+
+## 功能概述
+
+- **定位**：2025 年后，token 消耗的主力从单轮问答转向 agent 循环与 RL rollout，两者的优化目标与在线服务显著不同。
+- **前置知识**：第 3、10、13、18 章。
+- **产出**：能针对 agentic 流量设计路由与缓存策略，能为 RL 训练配套 rollout 推理集群。
+
+## 一、Agentic 工作负载
+
+### 1.1 流量特征
+
+| 特征 | 对系统的挑战 |
+|---|---|
+| 超长共享前缀（系统提示 + 工具定义） | 缓存命中决定成本，路由决定命中 |
+| 严格的多轮顺序性 | 同一会话必须落到同一实例（session affinity） |
+| 工具调用带来外部等待 | 连接长时间挂起，连接数与并发模型需重新设计 |
+| 输出结构化（JSON/函数调用） | 约束解码开销与 schema 复用 |
+| 上下文持续增长 | KV 线性增长，最终触发压缩或截断 |
+
+### 1.2 会话亲和是硬约束
+
+- 轮询路由会把 agent 的每一轮打到不同实例 → 前缀命中率归零 → 成本数倍上升；
+- 做法：按 `session_id` / 租户 + 会话键做一致性哈希路由（第 13 章）；
+- 兜底：亲和实例故障时，允许重路由但需接受一次全量 prefill（并计入成本）。
+
+### 1.3 上下文管理
+
+```text
+策略一：全量保留 → KV 线性增长，长会话打爆显存
+策略二：滑动窗口 + sink 保留 → 便宜但可能丢失早期指令
+策略三：摘要压缩（把历史折叠成摘要）→ 省 KV、改语义，需质量评估
+策略四：外部记忆（工具/检索结果按需重放）→ 把上下文搬到 KV 之外的存储
+```
+
+工程建议：把"上下文预算"作为平台的一等配置（按租户设定最大上下文与压缩策略），而不是让应用层随意增长。
+
+### 1.4 结构化输出与工具调用
+
+- schema 复用：首次编译有开销，按 `schema_hash` 缓存编译结果；
+- 字段顺序：把自由文本推理字段放在决策字段之前，避免约束损伤推理质量；
+- 失败重试：约束解码失败（422）时降级为宽松 schema 或普通生成 + 解析校验。
+
+## 二、RL Rollout 推理
+
+### 2.1 与在线服务的目标差异
+
+| 维度 | 在线服务 | RL rollout |
+|---|---|---|
+| 目标 | 低延迟、SLO 达标 | **集群总吞吐**（单位时间产出 token） |
+| 批形态 | 动态、小批 | 大批、可排队、可等待凑批 |
+| 延迟敏感度 | 高 | 低（只关心整体步长时间） |
+| 模型新鲜度 | 稳定版本 | **每次训练步后都要更新权重** |
+| 精度 | 标准 | 需与训练对齐（数值一致性影响收敛） |
+
+### 2.2 权重热更新：rollout 的核心瓶颈
+
+- 每步训练后需把新权重推送到所有推理实例；传统做法（停机重载/文件分发）慢到无法接受；
+- 公开实践：基于 RDMA 的 P2P 权重传输把 1T 参数模型的权重更新从 53s 压到 7.2s（约 7×），零拷贝、跨数千 GPU；
+- 工程要点：权重更新必须**不破坏 CUDA graph 执行**、非阻塞、安排在前向之间；
+- 缓存一致性：权重更新后**必须 flush 前缀缓存**（旧权重算出的 KV 对新权重是错误的），RL 场景中这一条最容易踩。
+
+### 2.3 部署形态
+
+```text
+1) Colocate（训练与推理同集群分时复用）：资源利用率高，但互相干扰、故障域耦合
+2) Separate（独立 rollout 集群）：干净、易调优，代价是权重同步带宽与 GPU 空转
+3) Elastic（弹性专家并行，Mooncake 路线）：把专家与固定 worker 解耦，支持部分失败与流量变化下的弹性
+```
+
+### 2.4 与投机解码/MTP 的协同
+
+rollout 场景常用投机解码提吞吐；MTP 头作为自带 draft 是 DeepSeek 路线的优势。注意：投机解码改变 token 分布的数值细节，训练-推理一致性需评估。
+
+## 生态与集成
+
+| 项目 | 角色 |
+|---|---|
+| SGLang | RL rollout 生态最完善（Miles / slime / AReaL / verl / Tunix 集成） |
+| vLLM | 提供 RLHF 权重同步示例与 connector |
+| Mooncake | 解耦推理与训练：高效 hidden states 管理、快速权重更新、容错分布式原语 |
+| TorchSpec | 大规模投机解码训练（用 Mooncake 解耦推理与训练） |
+
+## 使用示例：rollout 集群配置要点
+
+```yaml
+# 概念配置（以各项目文档为准）
+rollout_cluster:
+  engine: sglang
+  objective: throughput            # 非延迟优先
+  batching:
+    max_batch_size: 512            # 大批量
+    wait_for_batch_ms: 200         # 允许凑批等待
+  weight_sync:
+    transport: rdma                # P2P RDMA 零拷贝
+    on_update: [flush_prefix_cache, rebuild_cuda_graph_if_needed]
+  determinism:
+    note: "训练-推理数值一致性需评估；投机解码/不同 kernel 可能引入差异"
+```
+
+```bash
+# SGLang：权重更新后必须清空前缀缓存，否则 rollout 用旧权重 KV
+curl -X POST http://localhost:30000/flush_cache
+```
+
+## 小结
+
+Agentic 与 RL rollout 分别把推理系统推向两个极端：前者要求**会话级缓存亲和**，后者要求**集群级吞吐与秒级权重同步**。它们共同说明一件事——推理系统正在从"服务单次请求"演化为"服务长生命周期任务"。
+
+## 参考资料
+
+- [Mooncake 项目与更新日志](https://kvcache-ai.github.io/Mooncake/)
+- [TorchSpec: Speculative Decoding Training at Scale](https://pytorch.org/blog/torchspec-speculative-decoding-training-at-scale)
+- [SGLang RL 相关文档](https://docs.sglang.ai/)

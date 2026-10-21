@@ -1,0 +1,151 @@
+---
+title: 深挖 · MoE 推理服务工程
+description: MoE 的显存-负载-通信三难、EP 度选择、EPLB 专家重排、冗余专家、量化与部署形态决策。
+sidebar_position: 2.8
+---
+
+# 深挖：MoE 推理服务工程
+
+> MoE 的模型结构决定了它的部署难题与 Dense 完全不同。本篇系统处理"怎么把一个 MoE 模型跑好"。
+
+## 1. MoE 的三难
+
+| 维度 | 问题 | 根源 |
+|---|---|---|
+| **显存** | 总参数巨大（如 671B），每卡装不下 | 稀疏激活省算力不省显存 |
+| **负载** | 专家热度不均，GPU 利用率分化 | 路由结果随 token 分布变化 |
+| **通信** | dispatch/combine 的 all-to-all 频繁 | 专家分布在不同卡上 |
+
+三者相互耦合：加大 EP 度缓解显存，却加重通信；重排专家缓解负载，却引入权重迁移开销。
+
+## 2. EP 度怎么选
+
+决策变量与 regime：
+
+```text
+小 batch（延迟敏感）：通信延迟主导 → 低 EP 度 + 低延迟通信模式（纯 RDMA）
+大 batch（吞吐优先）：权重加载主导 → 高 EP 度（Wide-EP）+ 高吞吐通信模式
+```
+
+判据（用第 1.8 篇工具箱估算）：
+
+```text
+每卡专家权重字节 = 总专家参数字节 / EP 度
+每步权重读取时间 ≈ 每卡专家权重字节 / 带宽
+通信时间 ≈ f(激活 token 数, 每 token top-k, 网卡带宽, 消息数)
+
+高 EP 划算 ⟺ 权重读取时间的下降 > 通信时间的上升
+```
+
+经验：小规模模型或专家数少时，加大 EP 反而不划算（NVIDIA 官方文档也如此提示）。**EP 度是 regime 的函数，不是越大越好。**
+
+## 3. 负载均衡：EPLB
+
+问题形式化：把 E 个专家分到 G 个 GPU，使每卡**激活频率之和**尽量均衡（平衡数划分问题，NP-hard，用贪心/启发式）。
+
+```python
+def balance_experts(activation_freq, num_gpus):
+    """贪心重排：按激活频率降序，依次放入当前负载最小的组"""
+    order = sorted(range(len(activation_freq)), key=lambda i: -activation_freq[i])
+    groups = [[] for _ in range(num_gpus)]
+    loads = [0] * num_gpus
+    for e in order:
+        g = min(range(num_gpus), key=lambda i: loads[i])
+        groups[g].append(e)
+        loads[g] += activation_freq[e]
+    return groups, loads
+
+# 例：256 专家分到 8 卡（激活频率由采样统计得到）
+import random
+freq = [random.lognormvariate(0, 0.6) for _ in range(256)]
+groups, loads = balance_experts(freq, 8)
+print(f"负载最大/最小比: {max(loads) / min(loads):.2f}")   # 未均衡时常见接近 2x
+```
+
+三种模式：
+
+| 模式 | 时机 | 特点 |
+|---|---|---|
+| 静态 EPLB | 部署前（按历史激活频率） | 简单、无运行时开销 |
+| 在线 EPLB | 运行时（按实时流量） | 收益更大，但要处理权重迁移与 CUDA graph 兼容 |
+| 冗余专家 | 部署时复制热门专家 | 用显存换均衡，避免频繁迁移 |
+
+工程要点（NVIDIA Wide-EP 的做法）：权重更新安排在前向之间、非阻塞执行，且不破坏 CUDA graph。
+
+## 4. 部署形态：DP-Attention + EP
+
+MoE 的注意力部分与专家部分特性不同，因此采用**混合并行**：
+
+```text
+注意力/MLA + 共享专家：始终执行 → 用 DP（每卡处理不同 batch，无冗余计算）
+路由专家：稀疏执行 → 用 EP（专家分布到各卡）
+
+DeepSeek 公开实践：prefill EP32（跨 4 节点）+ decode EP144（跨 18 节点），
+每卡承载少量路由专家 + 1 个共享专家，注意力部分按 DP 并行
+```
+
+直觉：**稠密部分用 DP 摊，稀疏部分用 EP 摊**——这是 MoE 部署的标准答案。
+
+## 5. 量化策略
+
+专家占 MoE 权重的 95%+，因此：
+
+```text
+专家权重：INT4 / FP4（NVFP4 等）—— 显存与带宽收益最大
+注意力、共享专家、输出头：保持 FP8 / BF16 —— 精度敏感
+KV Cache：FP8（架构允许时）
+```
+
+量化已从"模型级决策"变成"组件级决策"（第 6 章）。验收时必须按组件分别评估掉点。
+
+## 6. 负载不均怎么度量
+
+```promql
+# GPU 利用率的最大/最小比（按卡）
+max(DCGM_FI_DEV_GPU_UTIL) / clamp_min(min(DCGM_FI_DEV_GPU_UTIL), 1)
+
+# MoE 层耗时占比与方差（引擎侧指标，若导出）
+histogram_quantile(0.99, sum(rate(moe_layer_seconds_bucket[5m])) by (le))
+```
+
+```bash
+# 统计专家激活频率（为静态 EPLB 做准备）：在离线样本上跑一遍并记录路由
+python - <<'PY'
+# 伪代码：hook router 输出，统计每个专家被选中次数
+# counts[e] += (topk_indices == e).sum()
+# 保存为 JSON，作为 EPLB 的输入
+PY
+```
+
+健康指标：负载最大/最小比应 < 1.3；超过 1.5 说明重排策略失效或流量分布漂移。
+
+## 7. 决策流程
+
+```text
+1) 算显存：总专家参数 / 目标每卡显存 → 得到最小 EP 度
+2) 判 regime：目标并发与 batch → 决定用高吞吐还是低延迟通信模式
+3) 选形态：注意力 DP + 专家 EP；共享专家随 EP 复制
+4) 做重排：采样统计激活频率 → 静态 EPLB；漂移大则上在线 EPLB 或冗余专家
+5) 选精度：专家 INT4/FP4，其余 FP8
+6) 回归：负载比、goodput、单步耗时三项同时达标
+```
+
+## 8. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 加大 EP 反而变慢 | 小 batch + 通信主导 | 降到合适 EP 度、换低延迟通信模式 |
+| 某几卡满载、其余空闲 | 热门专家集中 | 静态/在线 EPLB、冗余专家 |
+| 权重热更新失败/掉速 | CUDA graph 被破坏 | 非阻塞更新、前向之间执行（Wide-EP 做法） |
+| 拆批重叠后反而变慢 | batch < 64–128 时无可重叠 | 见第 9 章"相变"，按 regime 开关 |
+| 量化后质量掉得多 | 注意力层也被量化 | 只量化专家，其余保持高精度 |
+
+## 小结
+
+MoE 服务工程的核心是把三个耦合变量（EP 度、负载分布、通信模式）放在同一个 regime 视角下联合决策。任何单独优化其中一个的做法，都会被另外两个拖回去。
+
+## 参考资料
+
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)（含 EPLB 与部署配置）
+- [NVIDIA Wide-EP on NVL72](https://developer.nvidia.com/blog/)
+- [MegaScale-Infer (SIGCOMM 2025)](https://dl.acm.org/doi/10.1145/3718958.3750506)

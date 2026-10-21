@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vocs/
+*.log
+.DS_Store
+
+# 其他 agent 的本地记忆目录，不进版本库
+.workbuddy/
+

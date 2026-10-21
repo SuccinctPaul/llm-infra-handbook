@@ -1,0 +1,125 @@
+---
+title: 第 8 章 · 推理引擎架构解剖
+description: 推理引擎核心组件、vLLM V1 / SGLang / TensorRT-LLM 架构对比与算子层基础。
+sidebar_position: 2.2
+---
+
+# 第 8 章 推理引擎架构解剖
+
+## 功能概述
+
+- **定位**：引擎是"把硬件能力组织成服务"的软件内核。本章解剖三大开源引擎的架构决策。
+- **前置知识**：第 3、7 章。
+- **产出**：能读懂引擎源码的主干，按业务特征选择引擎并调参。
+
+## 核心内容
+
+### 8.1 引擎总览
+
+```text
+API Server → Scheduler → KV Cache Manager → Model Runner（Attention/FFN kernels）→ Sampler → Detokenizer → 流式响应
+```
+
+- **Scheduler**：决定每一步哪些请求参与、处理多少 token；
+- **KV Cache Manager**：块分配、前缀匹配、淘汰、抢占；
+- **Sampler**：采样与概率处理；
+- **Detokenizer**：增量解码与停止条件。
+
+### 8.2 vLLM V1（2025 年重写）
+
+- **EngineCore 独立进程**：调度循环与 API server 通过 ZeroMQ 通信，CPU 工作与 GPU 计算重叠；
+- **统一 token 预算**：调度决策 = 每个请求本步处理多少 token，不再区分 prefill/decode——chunked prefill、prefix caching、投机解码因此自然组合；
+- chunked prefill 默认开启；抢占默认 recompute；V0 代码已在新版本中移除。
+
+### 8.3 SGLang
+
+- **RadixAttention 为内核**：前缀复用是一等公民，配 cache-aware 调度（lpm 策略）；
+- **HiCache**：淘汰 KV 溢写主机内存的分层缓存；
+- 结构化输出（xgrammar 压缩 FSM）、RL rollout 生态（Miles/slime/verl 等）；
+- EPD（encode-prefill-decode）三分离，适配多模态。
+
+### 8.4 TensorRT-LLM
+
+- NVIDIA 官方栈，in-flight batching（即 continuous batching）；
+- 编译期图优化与深度定制 kernel，Hopper/Blackwell 上性能领先；
+- Wide-EP（大规模专家并行）与 EPLB（专家负载均衡）是 MoE 部署利器；
+- 代价：学习曲线更陡，模型覆盖节奏慢于社区引擎。
+
+### 8.5 其他引擎
+
+TGI（Hugging Face）、MLC-LLM（编译式、多平台）、llama.cpp（端侧/CPU 对照）、DeepSpeed-Inference。选型逻辑见第 18 章。
+
+### 8.6 算子层
+
+FlashAttention（paged KV 支持）、GEMM/CUTLASS、fused RMSNorm+SiLU、MoE GroupGEMM（按专家分组的批量矩阵乘）、DeepEP 高吞吐/低延迟通信 kernel、Triton 定制。经验法则：**先 profile 再写 kernel**——手写 kernel 常败于库实现的调度与访存优化。
+
+### 8.7 后端注册表：引擎的能力协商层
+
+现代引擎把"用哪个 kernel 实现"从硬编码变成**可查询、可覆盖的注册表**：attention（FlashAttention / FlashInfer / FlashMLA / Triton / FlexAttention…）、GEMM、MoE、量化各有多个互斥的特化实现，各自有前提条件（头维度、KV dtype、block size、计算能力、是否支持 sink / 非因果 / 稀疏）。
+
+```text
+引擎的自动选择逻辑：按优先级顺序遍历 → 逐个校验配置 → 取第一个兼容者
+手动指定时：校验失败即报错，不会静默回退
+  ValueError: Selected backend FLASHMLA is not valid for this configuration.
+  Reason: ['compute capability not supported']
+```
+
+它是"能力协商"而非"性能优化"——决定的是**哪些性能选项可用**。特性之间还存在**互斥关系**（如多 LoRA 与投机解码不兼容、池化模型与投机解码不兼容），构成一张工程上必须掌握的兼容矩阵。详见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)。
+
+### 8.8 进程架构与 CPU 核数预算
+
+V1 是多进程架构，**每个进程都要抢 CPU**：
+
+```text
+N 卡部署：1 个 API Server（HTTP/分词/模板渲染/输入处理）
+        + 1 个 EngineCore（调度忙循环，对 CPU 饥饿极其敏感）
+        + N 个 GPU Worker（每卡一个）
+        = 2 + N 个进程
+  → 最低物理核数 = 2 + N；启用 DP / 多 API server 时 = A + DP + N + (1 if DP>1 else 0)
+  → 开了超线程则最低 vCPU = 2 × (2 + N)
+```
+
+**这是"GPU 利用率低但延迟高"最常被忽略的原因**：分词、chat template 渲染、多模态解码都在 CPU 侧串行段上。多路服务器还需 `--numa-bind` 做 NUMA 亲和绑定，否则跨 NUMA 访存会放大延迟抖动。详见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)第 6–7 节。
+
+## 配置与命令参考
+
+> 命令与参数名随引擎版本变化，**以官方文档为准**。
+
+| 场景 | vLLM | SGLang |
+|---|---|---|
+| 启动 | `vllm serve <model>` | `python -m sglang.launch_server --model-path <model>` |
+| TP | `--tensor-parallel-size 4` | `--tp-size 4` |
+| 显存预算 | `--gpu-memory-utilization 0.9` | `--mem-fraction-static 0.85` |
+| 批预算 | `--max-num-batched-tokens 8192` | `--chunked-prefill-size 8192` |
+| 指标 | Prometheus 端点 | `--enable-metrics` |
+| NUMA 绑定 | `--numa-bind` | 多路服务器必做 |
+| 编译等级 | `-O2`（默认）/ `-O1` / `-O3` | 生产用默认 `-O2`；`-O0` 启动最快但性能最低 |
+| 跳过编译 | `--enforce-eager` | 开发循环用；稳态 decode 明显变慢 |
+
+## 使用示例：SGLang 生产化启动（来自官方指南）
+
+```bash
+python -m sglang.launch_server \
+  --model-path meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 --port 30000 \
+  --tp-size 1 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 8192 \
+  --schedule-policy lpm \
+  --enable-metrics
+```
+
+```bash
+# vLLM：调大批预算改善 TTFT（代价是 ITL 略升）
+vllm serve Qwen/Qwen2.5-7B-Instruct --max-num-batched-tokens 8192
+```
+
+## 小结
+
+引擎之争本质是调度哲学之争：vLLM 赌"统一预算 + 广度覆盖"，SGLang 赌"前缀复用 + 结构化工作负载"，TensorRT-LLM 赌"编译期优化 + NVIDIA 全栈"。没有银弹，用第 16 章的压测方法论在自己的流量上裁决。
+
+## 参考资料
+
+- [vLLM Documentation](https://docs.vllm.ai/)
+- [SGLang Documentation](https://docs.sglang.ai/)
+- [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)

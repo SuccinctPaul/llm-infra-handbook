@@ -1,0 +1,96 @@
+---
+title: 快速开始
+description: 本地运行 Vocs 文档站、目录结构说明、新增章节页面与侧边栏同步的完整流程。
+sidebar_position: 0.1
+---
+
+# 快速开始
+
+本页面面向**文档贡献者**：如何在本地运行本站、如何新增章节页面并保持导航同步。
+
+## 环境要求
+
+- Node.js 20 及以上（推荐 LTS）
+- npm / pnpm / yarn / bun 任一包管理器
+
+## 安装与运行
+
+```bash
+# 安装依赖
+npm install
+
+# 启动开发服务器（默认 http://localhost:5173）
+npm run dev
+
+# 生产构建
+npm run build
+
+# 本地预览构建产物
+npm run preview
+```
+
+## 目录结构
+
+```text
+llm-infra-handbook/
+├── src/
+│   └── pages/                  # 文档内容根目录（Vocs 路由来源）
+│       ├── index.mdx           # 首页 → /
+│       ├── introduction/       # 入门 → /introduction/*
+│       ├── part1/              # 地基层 → /part1/*
+│       ├── part2/              # 引擎层 → /part2/*
+│       ├── part3/              # 平台层 → /part3/*
+│       ├── part4/              # 生态实践层 → /part4/*
+│       └── appendix/           # 附录 → /appendix/*
+├── public/                     # 静态资源（favicon、logo 等）
+├── package.json
+├── tsconfig.json
+└── vocs.config.ts              # 站点元信息 + 侧边栏 + 顶部导航
+```
+
+路由规则：`src/pages/part1/modern-architectures.mdx` 对应 `/part1/modern-architectures`。
+
+## Frontmatter 规范
+
+每个页面必须包含 frontmatter。Vocs 标准字段与自定义字段说明如下：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `title` | string | 页面标题（必填） |
+| `description` | string | 页面描述，用于 SEO 与分享（必填） |
+| `sidebar_position` | number | **自定义字段**，仅作人工排序参考；权威顺序由 `vocs.config.ts` 的 `sidebar` 决定 |
+| `layout` | `full` / `minimal` / `blank` | 页面外壳，默认 `full` |
+| `outline` | `false` / number | 右侧目录；设为数字可限制标题层级 |
+| `searchPriority` | number | 搜索权重；`0` 表示不进入索引 |
+
+示例：
+
+```mdx
+---
+title: 第 1 章 · 现代大模型架构全景
+description: Dense / MoE / MLA / 稀疏注意力的原理与推理成本分析。
+sidebar_position: 1.1
+---
+
+# 现代大模型架构全景
+
+正文内容……
+```
+
+## 新增一个章节页面
+
+1. 在对应部分目录创建文件，例如 `src/pages/part2/multi-gpu-parallelism.mdx`；
+2. 按上表填写 frontmatter；
+3. 在 `vocs.config.ts` 的 `sidebar` 数组对应分组中追加一项：
+
+```ts
+{ text: '9. 多卡协同：并行策略与通信', link: '/part2/multi-gpu-parallelism' }
+```
+
+4. 本地 `npm run dev` 验证导航与锚点。
+
+## 约定
+
+- 正文使用简体中文，技术术语保留英文原文（如 PagedAttention、goodput）。
+- 代码示例必须可运行；涉及版本相关参数时，注明"以官方文档为准"。
+- 页面内的相对链接使用不带扩展名的路由，如 `[第 3 章](/part1/kv-cache-management)`。

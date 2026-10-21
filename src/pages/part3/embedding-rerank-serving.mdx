@@ -1,0 +1,308 @@
+---
+title: 延伸 · Embedding 与 Rerank 推理服务
+description: pooling 模型的推理特性、bi-encoder/cross-encoder/late-interaction 计算特征、端点与语义、混部与独立池、容量与向量库联合规划。
+sidebar_position: 3.12
+---
+
+# 延伸：Embedding 与 Rerank 推理服务
+
+> 本篇补 MaaS 模型市场里**非生成式**的那一半。
+> 生成式模型只占 MaaS 请求量的一部分；检索（embedding）、重排（rerank）、分类、奖励模型是另一类负载，它们的推理特性与生成式模型**几乎没有共同点**。
+
+## 功能概述
+
+- **定位**：embedding / rerank 服务的调度、容量、缓存与计费逻辑，与第 2、3 章描述的生成式推理是两套模型。
+- **前置知识**：第 2 章（两阶段）、第 3 章（KV Cache）、第 16 章（容量规划）。
+- **产出**：能为检索类负载单独做容量与部署规划，避开"归一化语义错""把 embedding 当生成模型压测"这类典型错误。
+
+## 核心内容
+
+### 1. 先看清：pooling 模型的推理特性与生成式模型的差别
+
+```text
+生成式（chat）模型：              Pooling（embedding/rerank/classify）模型：
+  prefill（算力密集）               一次性前向（算力密集，与 prefill 同构）
+  decode（带宽密集，逐 token）      ❌ 没有 decode 阶段
+  KV Cache 随序列线性增长           ❌ 没有 KV Cache
+  显存账本 = 权重 + KV 池           显存账本 = 权重（几乎不需要 KV 池）
+  输出 = token 序列                 输出 = 固定维度向量 / 概率分布
+  延迟指标 = TTFT + ITL             延迟指标 = 端到端 P99（没有 ITL）
+  吞吐口径 = output token/s         吞吐口径 = queries/s 或 输入 token/s
+```
+
+**第一条结论**：pooling 模型**没有 decode 阶段**，因此：
+
+```text
+- 不需要 KV 池 → 显存预算可以给权重留更多，或用更小的卡
+- 不能用投机解码（没有逐 token 生成可言）→ 兼容矩阵里 pooling × Spec Decode = ❌
+- chunked prefill 与 prefix caching 只是"条件性支持"
+  （仅对 last-token 池化或 causal attention 下的全池化适用）
+- 它的负载形态更像"批处理 prefill"，不像"在线服务"
+```
+
+**第二条结论（重要且反直觉）**：主流推理引擎对 pooling 模型的支持，官方定位是**便利性优先**：
+
+> 引擎文档明确写道：pooling 模型的支持"主要为便利性提供，不保证相比直接使用 HF Transformers 或 Sentence Transformers 有性能提升"。
+
+含义：**不要因为"用了推理引擎"就假定 embedding 服务更快**。真实收益来自：
+
+```text
+✓ 批处理调度（自动合批、连续批处理）      → 提升吞吐
+✓ 与网关/模型目录/计费体系集成            → 降低接入成本
+✓ GPU 池化与弹性                         → 提升资源利用率
+✗ 单条 embedding 的推理速度               → 不一定更快
+```
+
+### 2. 三种检索打分范式的计算特征
+
+| | **Bi-encoder**（双塔） | **Cross-encoder**（交互式重排） | **Late-interaction**（ColBERT 类） |
+|---|---|---|---|
+| 编码方式 | query 与 doc **分别**编码 | query 与 doc **拼成对**一起编码 | 分别编码，但保留 **token 级**向量 |
+| 相似度 | 向量余弦/内积（ANN 索引） | 模型直接输出一个标量分数 | token 级 MaxSim 交互 |
+| 文档侧可否预计算 | ✅ 可，语料入库时算好 | ❌ 不可，必须在线逐对算 | ✅ 可（存 token 级向量） |
+| 在线推理量 | 只算 query（O(1)） | **O(候选数)**，每对一次前向 | 算 query（O(1)）+ 检索侧交互 |
+| 精度 | 相对低 | 相对高 | 接近 cross-encoder |
+| 在线成本 | 最低 | **最高**（成本随召回条数线性增长） | 中 |
+| 存储成本 | 1 个向量/doc | 无 | 每 doc 数百个 token 级向量 |
+
+```text
+典型 RAG 链路：
+  召回（bi-encoder，ANN 检索）  →  取 Top-K（如 50–200）
+  重排（cross-encoder，在线逐对） →  取 Top-N（如 3–10）
+  生成（chat 模型）
+
+成本结构：
+  召回阶段：embedding 一次 + 向量库检索（可摊薄到入库侧）
+  重排阶段：K 次 cross-encoder 前向 → 这是**在线推理成本的主导项**
+  → 重排的 K 值每调大 1 倍，在线 GPU 成本近似线性增长
+```
+
+**平台层的设计含义**：重排的 **K 值是一个成本旋钮**，必须写进租户配额与容量规划，而不是交给业务方随手调。
+
+### 3. 端点与任务矩阵
+
+| 能力 | 端点 | 说明 |
+|---|---|---|
+| 向量化 | `/v1/embeddings` | OpenAI 兼容 |
+| 向量化 | `/v2/embed` | Cohere 风格 |
+| 通用池化 | `/pooling` | 输出可为任意嵌套列表（不限于 1-D float） |
+| 分类 | `/classify` | 类别概率向量 |
+| 打分 | `/score`、`/v1/score` | 相似度分数 |
+| 重排 | `/rerank`、`/v1/rerank`、`/v2/rerank` | Cohere rerank 风格 |
+
+离线 API 与在线端点一一对应：`embed` / `classify` / `score` / `encode`（通用）。
+
+任务与打分范式的对应关系：
+
+| 任务 | 粒度 | 输出 | 打分范式 | 打分函数 |
+|---|---|---|---|---|
+| `embed` | 序列级 | 向量表示 | bi-encoder | 余弦相似度 |
+| `classify` | 序列级 | 类别概率 | cross-encoder | 线性分类器 |
+| `token_embed` | token 级 | 每 token 向量 | late-interaction | MaxSim |
+| `token_classify` | token 级 | 每 token 类别概率 | — | — |
+
+> 命名坑：历史上"打分"是一个独立任务，新版本已并入 `classify`（只有输出单标签的分类模型才能作为打分模型）。**跨版本迁移时注意端点与任务名的对应关系会变**。
+
+### 4. Pooling 语义：归一化与取法
+
+不同 embedding 模型的向量语义不同，**取错会让检索质量静默下降**：
+
+| Pooling 类型 | 含义 | 典型模型 |
+|---|---|---|
+| `CLS` | 取第一个 token 的 hidden state | BERT 类双向模型 |
+| `LAST` | 取最后一个 token 的 hidden state | GPT 类因果模型 |
+| `MEAN` | 所有 token hidden state 平均 | 大量研究证明在部分任务更优 |
+| `ALL` | 返回每个 token 的 hidden state | token 级任务 |
+| `STEP` | 只返回指定 token 位置 | 抽取类任务 |
+
+**归一化语义**（`use_activation`）同样关键：
+
+```text
+embed / token_embed → 构造 L2 归一化的 head
+classify / token_classify → 构造选定的分类激活（sigmoid / softmax，由标签数与元数据决定）
+
+后果：
+  - 余弦相似度要求向量已归一化；若引擎未归一化而你的检索用内积 → 排序结果错乱
+  - 分类场景返回 logits 还是概率，影响下游阈值设置
+```
+
+**解析优先级链**（配置与模型自带元数据冲突时）：
+
+```text
+--pooler-config  >  Sentence Transformers 的 modules.json  >  架构/任务默认值
+（且是"按字段独立解析"：没显式设的字段继续沿链往下走）
+```
+
+**平台侧该做的一件事**：把「pooling 类型 + 归一化语义 + 向量维度」记进模型目录，客户端与向量库初始化时据此校验——**维度或归一化不一致是最难排查的检索质量问题**。
+
+### 5. 部署形态：混部还是独立池
+
+```text
+支持混部的理由：
+  - embedding 模型通常很小（文本 <1B，多模态 encoder <10B）
+  - 生成式推理的 GPU 利用率波动大，空闲算力可以吃下 embedding 负载
+  - 运维简单（一个池一套配置）
+
+支持独立池的理由：
+  - 批形态完全不同：embedding 是"大批、无生成、可排队"；chat 是"小批、低延迟"
+  - 抢占与准入策略冲突：chat 的早拒绝机制会误伤 embedding 请求
+  - 显存预算冲突：生成式要留大 KV 池，pooling 要留权重大
+  - 投机解码、结构化输出等 chat 专属特性在 pooling 上不适用
+
+判断依据：
+  流量小（<几百 QPS）且 embedding 模型 <1B → 先混部，省钱
+  流量大或需要独立 SLA/独立扩缩 → 独立池
+  多模态 embedding（图像向量）→ 建议独立池（encoder 计算密集，会挤占 chat 的 prefill）
+```
+
+### 6. CPU 部署：一个被忽略的省钱点
+
+```text
+pooling 模型的典型规模：文本 embedding 模型 <1B 参数
+  → 算力需求极低
+  → CPU 推理往往完全够用，且不占用昂贵的 GPU
+
+代价与收益：
+  收益：GPU 全部留给生成式负载；embedding 服务的单位成本可能低于 GPU 的 1/10
+  代价：延迟更高（CPU 上 batch 吞吐仍可观）、需要单独扩缩容
+
+判断方法：用第 1.8 篇的 Roofline 工具箱算一下
+  embedding 前向是算力密集（与 prefill 同构），
+  但模型小 → 单次 FLOPs 小 → 大 batch 下 CPU 的 SIMD/GEMM 也能跑出可观吞吐
+  → 优先实测 CPU 吞吐，再决定要不要占 GPU
+```
+
+### 7. 批处理吞吐与向量库写入链路
+
+embedding 服务的典型流水线：
+
+```text
+文档入库侧（离线/近线）：
+  读文件 → 分块 → 批量 embedding（大批，一次几千条）
+         → 写向量库（批量 upsert）
+  关键：
+    - 批量越大吞吐越高（GPU 上尤其明显）
+    - 失败重试必须幂等（embedding 是纯函数，天然适合按内容哈希去重）
+    - 增量索引：文档版本与向量版本要绑定，否则新旧向量混在一张索引里
+
+查询侧（在线）：
+  query → embedding（单条或小批）→ ANN 检索 → （可选）cross-encoder 重排 → 生成
+```
+
+```text
+容量规划的两个独立维度（常常被合并而算错）：
+  1) 在线 embedding 服务的 QPS 容量（GPU/CPU 侧）
+  2) 向量库容量与带宽
+     存储量 ≈ 文档数 × 维度 × 每元素字节 + 索引开销
+     例：1 亿条 × 1024 维 × FP32 = 4.1×10¹¹ 字节（约 381 GiB，索引另计，通常再加 1–3 倍）
+     → 向量库往往先于 GPU 成为瓶颈
+```
+
+### 8. 缓存语义：结果缓存 ≠ 前缀缓存
+
+| 缓存类型 | 键 | 值 | 命中收益 | 风险 |
+|---|---|---|---|---|
+| 前缀缓存（生成式） | token 序列块哈希 | KV Cache | 省 prefill | 需绑定模型/并行度/adapter（第 3、14 章） |
+| **结果缓存**（embedding） | query 原文（或其哈希） | 向量 | **整条推理被跳过** | 缓存无限增长；需 TTL/LRU |
+| ANN 索引 | — | 预计算向量 | 检索侧加速 | 索引需重建/增量更新 |
+| 语义缓存（相似查询复用） | 向量相似度 | 旧向量 | 命中率更高 | ⚠️ **正确性风险**：语义相近不等于答案等价 |
+
+```text
+语义缓存要不要做？
+  做：query 高度重复（客服模板、FAQ、多轮改写）时收益极大
+  不做：query 多样性高时命中率低，还引入"看起来一样其实不同"的错误
+  建议：先上精确结果缓存（零风险），把语义缓存作为可开关实验，
+       且必须用第 4 章的 A/B 方法论验证命中率与错误率
+```
+
+### 9. 陷阱清单
+
+| 陷阱 | 表现 | 处置 |
+|---|---|---|
+| 用生成式的压测口径评 embedding | 拿 output token/s 比，结论无意义 | 用 queries/s + 输入 token/s + P99 端到端 |
+| 归一化语义不一致 | 余弦相似度算错，检索质量静默下降 | 模型目录记录归一化语义；客户端侧校验 |
+| 向量维度与索引不匹配 | 写入失败或结果错乱 | 入库前校验维度与 dtype |
+| 忽略向量库容量 | GPU 空闲但服务不可用 | 容量评审同时覆盖 GPU 与向量库（第 14 章的分层容量思路） |
+| 重排 K 值失控 | 在线成本随 K 线性增长 | 把 K 纳入租户配额与成本核算 |
+| 拿"用了引擎"当性能保证 | embedding 吞吐低于预期 | 官方明确不保证优于 HF/SentenceTransformer，须实测 |
+| 语义缓存上线即用 | 命中但答案错 | 先精确缓存，语义缓存做 A/B |
+| 用 chat 的准入/早拒绝策略管 embedding | embedding 请求被误拒 | 混部时按任务类型分流策略 |
+
+## 配置与命令参考
+
+> 命令与参数名随引擎版本变化，**以官方文档为准**。
+
+```bash
+# 启动一个 embedding 服务（池化 runner，引擎自动识别）
+vllm serve intfloat/e5-small --port 8000
+
+# 显式指定 runner 与池化语义
+vllm serve intfloat/e5-small \
+  --runner pooling \
+  --pooler-config '{"pooling_type": "MEAN", "use_activation": true}'
+
+# 转换未实现池化接口的模型
+vllm serve <model> --runner pooling --convert embed
+```
+
+| 能力 | 配置入口 |
+|---|---|
+| 池化 runner | `--runner pooling`（多数情况下 `--runner auto` 即可） |
+| 池化类型 | `--pooler-config.pooling_type`（CLS/LAST/MEAN/ALL/STEP） |
+| 归一化/激活 | `--pooler-config.use_activation` |
+| 任务类型 | `--pooler-config.task`（`embed` / `classify` / `token_embed` / `token_classify`） |
+| 模型转换 | `--convert embed` / `--convert classify` |
+| 分类头 adapter | `--max-lora-cls-labels` |
+
+## 使用示例：容量估算与联合容量检查
+
+```python
+GIB = 1024 ** 3
+
+def embedding_qps_capacity(params_b, avg_tokens, gpu_effective_tflops=200.0):
+    """embedding 前向与 prefill 同构（算力密集）：FLOPs ≈ 2·P·T"""
+    flops_per_query = 2 * params_b * 1e9 * avg_tokens
+    return gpu_effective_tflops * 1e12 / flops_per_query
+
+def vector_store_footprint(n_docs, dim, bytes_per_elem=4, index_factor=2.0):
+    """向量库存储 + 索引开销（GB）"""
+    raw = n_docs * dim * bytes_per_elem / GIB
+    return dict(raw_gb=round(raw, 1), with_index_gb=round(raw * index_factor, 1))
+
+# 例：bge-m3（568M），平均 256 token，单卡有效 200 TFLOPS
+print(f"单卡容量 ≈ {embedding_qps_capacity(0.568, 256):.0f} queries/s")
+# → 约 690 queries/s（单卡、有效算力 200 TFLOPS 的假设下）
+
+# 例：1 亿条 1024 维向量
+print(vector_store_footprint(1e8, 1024))
+# → 原始 ≈ 381.5 GiB，含索引 ≈ 762.9 GiB → 向量库往往先于 GPU 成为瓶颈
+
+def plan_embedding(gpu_qps, target_qps, vector_store_free_gb,
+                   dim=1024, index_factor=2.0, safety=1.3):
+    """把两侧容量放在一起做检查"""
+    gpus = -(-target_qps * safety // gpu_qps)          # 向上取整
+    max_docs = vector_store_free_gb * GIB / (dim * 4 * index_factor)
+    return dict(gpus_needed=int(gpus),
+                max_docs_in_store=int(max_docs),
+                bottleneck="gpu" if gpus > 1 else "vector_store_or_idle")
+```
+
+## 小结
+
+Embedding / Rerank 服务不是"生成式推理的简化版"，而是**另一类负载**：
+
+```text
+没有 decode → 没有 KV 池、没有 ITL、没有投机解码
+只有一次前向 → 与 prefill 同构，批越大吞吐越高
+多出一个外部依赖（向量库）→ 容量评审必须两条线一起做
+多出一层语义（归一化/池化方式）→ 配错不报错，只会静默变差
+```
+
+把它当成"另一种模型"来规划，而不是"另一种请求格式"，是这个主题的核心。
+
+## 参考资料
+
+- [vLLM Pooling Models](https://docs.vllm.ai/en/latest/models/pooling_models/)
+- [vLLM Features 兼容矩阵（pooling 相关）](https://docs.vllm.ai/en/latest/features/)
+- [Sentence Transformers Pooling 文档](https://www.sbert.net/modules/sentence_transformer/usage/pooling.html)
+- [ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction](https://arxiv.org/abs/2004.12832)

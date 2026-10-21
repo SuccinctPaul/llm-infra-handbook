@@ -1,0 +1,381 @@
+---
+title: 深挖 · 引擎后端与特性兼容矩阵
+description: attention / MLA 后端的三层选择逻辑、特性×特性与特性×硬件兼容矩阵、编译优化等级、进程架构与 CPU 核数预算。
+sidebar_position: 2.9
+---
+
+# 深挖：引擎后端与特性兼容矩阵
+
+> 本篇回答两个在生产环境最常被问到的问题：
+> **①「这个特性组合为什么报不支持？」②「我的配置为什么比官方默认慢？」**
+>
+> 答案不在参数调优里，而在**后端选择逻辑**与**兼容矩阵**里。本篇以 vLLM 官方文档（2026-10 快照）为参照，给出可迁移的通用判断框架。
+> 具体 backend 名称与字段随版本演进，以官方文档为准。
+
+## 1. 为什么需要"后端"这层抽象
+
+一个 decode step 要在显存里读 KV、做 attention、跑 FFN、采样。每类计算都有多个高度特化的实现：
+
+```text
+attention：FlashAttention(FA2/FA3/FA4) / FlashInfer / FlashMLA / Triton / FlexAttention / TRT-LLM Ragged / ROCm AITER / CPU_ATTN …
+GEMM：      cuBLAS / CUTLASS / CuTeDSL / TRTLLM-GEN …
+MoE：       GroupGEMM / DeepEP dispatch+combine / Triton 定制 …
+量化：      FP8 / NVFP4 / MXFP4 / INT4(GPTQ/AWQ) / compressed-tensors / ModelOpt / TorchAO …
+```
+
+它们不是"谁更好"的关系，而是**互斥的特化实现**，各有前提条件（头维度、KV dtype、block size、计算能力、是否支持 sink / 非因果 / 稀疏…）。
+
+于是引擎必须解决一个工程问题：
+
+```text
+把「用户配置」映射到「具体 kernel 实现」
+  输入：模型架构 + head_dim + KV dtype + block_size + 硬件 + 特性开关
+  输出：一个可运行的实现（或一条明确的失败原因）
+```
+
+**这就是后端注册表（backend registry）的职责。** 它是引擎里最被低估的一块——它不产生性能，而是决定「哪些性能选项可用」，并在选错时给出可诊断的错误。
+
+> 认知：后端选择不是「优化」，是**能力协商**。优化是在能力确定之后的事。
+
+## 2. 三层后端选择逻辑
+
+### 2.1 标准注意力（MHA / MQA / GQA）
+
+自动选择按**优先级顺序遍历 → 逐个校验 → 取第一个兼容者**：
+
+| 优先级 | Blackwell (SM 10.x) | Ampere / Hopper (SM 8.x–9.x) |
+|---|---|---|
+| 1 | `FLASHINFER` | `FLASH_ATTN` |
+| 2 | `FLASH_ATTN` | `FLASHINFER` |
+| 3 | `TRITON_ATTN` | `TRITON_ATTN` |
+| 4 | `FLEX_ATTENTION` | `FLEX_ATTENTION` |
+| 5 | `TURBOQUANT` | `TURBOQUANT` |
+
+注意这张表**随硬件代次翻转**——Hopper 上首选 FlashAttention，Blackwell 上首选 FlashInfer。含义：**升级硬件不会带来"同一份代码同速提升"**，默认路径可能整个换掉（对比表见第 3 章的"引擎横向对比"）。
+
+各后端的**能力维度**（决定能否被选中）：
+
+```text
+dtype 支持：      fp16 / bf16 / fp32
+KV dtype 支持：   auto / fp16 / bf16 / fp8(E4M3/E5M2) / nvfp4 / int4_per_token_head …
+block size 支持： 16 / 32 / 64 / 128 / 256（部分后端要求 %N 对齐）
+head size 支持：  64 / 128 / 256 / 512
+sink 支持：       attention sink（StreamingLLM）
+非因果支持：       多模态图像前缀的双向 attention
+DCP 支持：        decode context parallelism
+计算能力下限：    8.x / 9.x / 10.x
+```
+
+**关键洞察**：一个后端"性能更好"但"不支持 sink / 非因果 / DCP"时，引擎会**主动放弃**它——这就是为什么你的 `head_size=256` 模型在某些配置下会回退到更慢的 FA2：某些高级特性（logit soft capping、sink、mm-prefix 掩码、DCP、窗口化 encoder attention）与该特化 kernel 不兼容。
+
+### 2.2 MLA：prefill 与 decode 分开选
+
+MLA 的 decode 形态是 **GEMV**（单 token 查询长上下文），与 prefill 的 GEMM 形态对 kernel 的要求完全不同，因此 MLA 有**两套后端**：
+
+```text
+prefill 后端：  -ac.mla_prefill_backend=<BACKEND>    （默认运行时按硬件与配置自动选）
+                候选：FLASH_ATTN / TRTLLM_RAGGED / FLASHINFER / TOKENSPEED_MLA
+decode  后端：  -ac.backend=<BACKEND>                  （与标准注意力共用同一入口）
+```
+
+MLA decode 自动选择优先级：
+
+| 优先级 | Backend | 备注 |
+|---|---|---|
+| 1 | `FLASHINFER_MLA` | MLA decode 的主力后端 |
+| 2 | `TOKENSPEED_MLA` | FP8 KV 场景 |
+| 3 | `CUTLASS_MLA` | |
+| 4 | `FLASH_ATTN_MLA` | |
+| 5 | `FLASHMLA` | Hopper 时代的 MLA 主力 |
+| 6 | `TRITON_MLA` | 兜底，兼容性最好 |
+| 7 | `FLASHINFER_MLA_SPARSE` | 稀疏 MLA（FP8 KV 优先） |
+| 8 | `FLASHMLA_SPARSE` | 稀疏 MLA（BF16 KV，query 头数少时优先） |
+
+稀疏 MLA（NSA / DSA 类架构）的选择还额外依赖 **KV dtype 与 query 头数**：
+
+```text
+FP8 KV            → FLASHINFER_MLA_SPARSE 优先
+BF16 KV, Q头数 ≤16 → FLASH_ATTN_MLA_SPARSE_FA4 → FLASHINFER_MLA_SPARSE
+BF16 KV, 其余      → FLASHMLA_SPARSE
+```
+
+**工程含义**：换 KV Cache 精度（FP16 → FP8）会**改变 decode 后端**，性能画像不能直接外推。这正是第 6 章「量化后必须重新压测」的技术根因之一。
+
+### 2.3 手动指定与报错解读
+
+```bash
+# 两种等价写法（二者互斥，不要同时用）
+vllm serve <model> --attention-backend FLASH_ATTN
+vllm serve <model> --attention-config.backend FLASH_ATTN
+vllm serve <model> -ac.backend FLASH_ATTN
+vllm serve <model> -ac '{"backend": "FLASH_ATTN"}'
+
+# FlashAttention 版本显式选择
+vllm serve <model> -ac.flash_attn_version=3     # 2 / 3 / 4
+```
+
+显式指定时的行为：**校验失败即报错**，不会静默回退：
+
+```text
+ValueError: Selected backend FLASHMLA is not valid for this configuration.
+Reason: ['compute capability not supported']
+```
+
+未指定时的行为：遍历优先级表，取第一个兼容者；**若一个都不兼容，报错并列出所有后端及其不兼容原因**。
+
+> 排查技巧：手动指定 + 读 `Reason` 列表，是判断「这是引擎 bug 还是我配错了」的最快路径。
+> 报错里给出的是**引擎校验出的具体原因**（计算能力、KV dtype、block size、head size…），不是泛泛的"不支持"。
+
+**一个典型的隐性陷阱**：
+
+```text
+Blackwell 上 head_size=256 的 FA 走专用 FA4 kernel，
+  → 要求 KV block size = 128
+  → 不支持 logit soft capping / attention sink / mm-prefix 掩码 / DCP / 窗口化 encoder attention
+  → 这些配置会「透明回退」到 FA2
+
+若用户把 --block-size 钉成非 128 的倍数
+  → FlashAttention 直接失去资格
+  → 若又显式指定了 --attention-backend FLASH_ATTN → 直接报错
+```
+
+**结论**：手动 pin 任何与默认值不同的参数（block_size / kv dtype / head dim 相关的模型）之前，先确认后端资格。
+
+## 3. 特性 × 特性兼容矩阵
+
+引擎的"特性开关"之间**互相排斥**。这是特性组合报错的唯一来源。
+
+| | 特性 A | 特性 B | 兼容 | 说明 |
+|---|---|---|---|---|
+| 1 | Chunked Prefill | Prefix Caching | ✅ | 二者天然互补 |
+| 2 | Chunked Prefill | LoRA | ✅ | |
+| 3 | Chunked Prefill | Spec Decode | ✅ | 但部分投机算法与分块实现兼容性受限（见第 4 章） |
+| 4 | **LoRA** | **Spec Decode** | ❌ | **多适配器与投机解码不可同时开** |
+| 5 | Prefix Caching | Enc-Dec | ❌ | 编码器-解码器结构不支持前缀缓存 |
+| 6 | Spec Decode | Enc-Dec | ❌ | |
+| 7 | LoRA | Enc-Dec | ❌ | |
+| 8 | Spec Decode | Async Output | ❌ | |
+| 9 | Spec Decode | Multi-step | ❌ | |
+| 10 | Multi-step | Prefix Caching | ✅ | |
+| 11 | **Pooling** | **Spec Decode** | ❌ | **池化模型无 decode 阶段，无投机可言** |
+| 12 | Pooling | Chunked Prefill | 🟠* | 仅对 last-token 或 causal attention 下的全池化适用 |
+| 13 | Pooling | Prefix Caching | 🟠* | 同上 |
+| 14 | Pooling | LoRA | ✅ | 分类/嵌入模型可挂 LoRA |
+| 15 | Pooling | CUDA Graph | ✅ | |
+| 16 | Pooling | Multi-step | ❌ | |
+| 17 | Multi-modal | LoRA | 🟠 | LoRA 仅作用于多模态模型的**语言主干**，不作用于塔与连接器 |
+| 18 | Multi-modal | Spec Decode | ❔ | 视模型与算法而定 |
+
+> `🟠*`：条件性支持，随模型 attention 类型变化。
+
+**这张表怎么用**：
+
+```text
+拿到「A 与 B 不兼容」的报错时 →
+  1) 查表确认是"设计上互斥"还是"版本缺陷"
+  2) 设计上互斥 → 业务上二选一（把其中一个下放到另一层，例如：
+     多 LoRA 场景关掉投机解码，改用 n-gram 之外的手段换延迟；
+     或把投机解码放到独立的、不挂 LoRA 的实例上）
+  3) 记住"关掉"是有代价的，要重跑 goodput 对比（见第 16 章）
+```
+
+**最容易被忽视的一条是 #4（LoRA × Spec Decode）**：多租户适配器服务与投机解码是 MaaS 最想同时要的两件事，而它们在主流引擎中互斥。**这不是巧合**——多 LoRA kernel 需要按 adapter 分槽合并 batch，投机解码则要求 target 与 draft 在同一 batch 内共享权重与 KV 布局，两者对 batch 组织的要求相反。
+
+## 4. 特性 × 硬件兼容矩阵
+
+| 特性 | Volta | Turing | Ampere | Ada | Hopper | CPU | AMD | Intel GPU |
+|---|---|---|---|---|---|---|---|---|
+| Chunked Prefill | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Prefix Caching | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LoRA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Spec Decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CUDA Graph | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
+| Pooling | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Enc-Dec | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| Multi-modal | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Prompt-Embeds | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❔ | ✅ |
+
+```text
+两个必须记住的结论：
+
+1) Prefix Caching 在 Volta 上不可用
+   → 老卡集群上"命中率"这一指标根本不存在，路由策略要相应简化
+
+2) CUDA Graph 在 CPU 与 Intel GPU 上不可用
+   → 意味着这两类后端没有 launch 开销优化，
+     但也意味着不能拿它们的 step 耗时与 GPU 后端直接对比
+```
+
+## 5. 编译优化等级与冷启动
+
+后端选完之后，还有一层**编译期优化等级**，直接决定冷启动耗时与稳态性能：
+
+| 等级 | 含义 | 启动耗时 | 稳态性能 |
+|---|---|---|---|
+| `-O0` | 不做任何优化 | 最快 | 最低 |
+| `-O1` | 简单编译 + 快速融合 + PIECEWISE cudagraph | 快 | 中 |
+| `-O2` | **默认**：更大编译范围 + 更多融合 + FULL_AND_PIECEWISE cudagraph | 中 | 高 |
+| `-O3` | 激进优化（当前等同 `-O2`，未来可能扩展） | 慢 | 略高 |
+
+三条冷启动加速手段（都来自 vLLM 的官方实践）：
+
+```text
+1) 复用编译缓存
+   torch.compile 产物持久化在 VLLM_CACHE_ROOT（默认 ~/.cache/vllm）
+   → 该目录可烘焙进镜像或跨机拷贝
+   → 任何改动（模型/配置/VLLM_* 环境变量/torch 构建/GPU 型号）都会使缓存失效
+   → 设 VLLM_FORCE_AOT_LOAD=1 可让"缓存未命中"直接失败而不是静默重编译（强烈建议 CI 里打开）
+
+2) 跳过显存 profiling
+   启动日志会打印能复现当前分配的确切 --kv-cache-memory 值
+   → 下次启动直接传回该值，跳过 profiling 与 CUDA-graph 显存估算
+   → 注意语义变化：KV Cache 被"定尺"而非"测量"——保守值限制并发（压吞吐），乐观值直接 OOM
+   → 该值仅在同一 GPU、同一初始空闲显存下有效；换卡/换邻居后必须去掉重新 profile
+
+3) --enforce-eager
+   跳过编译与 CUDA-graph 捕获，启动最快，代价是稳态 decode 明显变慢
+   → 适用：开发循环、测"启动本身耗时"、A/B 编译优化的对照实验
+```
+
+> 这三条与第 15 章的冷启动优化是同一件事的两面：**镜像预热解决"权重到得慢"，编译缓存解决"算子编译得慢"**。两者可叠加。
+
+## 6. 进程架构与 CPU 核数预算
+
+这是本篇最容易被忽略、却最常导致"GPU 利用率莫名上不去"的一节。
+
+V1 采用多进程架构，**每个进程都要抢 CPU**：
+
+```text
+N 卡部署的最小进程数：
+  1 个 API Server 进程   → HTTP、分词、chat template 渲染、输入处理
+  1 个 EngineCore 进程   → 调度循环（忙循环！对 CPU 饥饿极其敏感）
+  N 个 GPU Worker 进程   → 每卡一个，执行前向
+  ─────────────────────────
+  合计 2 + N 个进程
+```
+
+因此：
+
+```text
+最低物理核数 = 2 + N
+
+启用 DP / 多 API Server 时：
+  最低物理核数 = A + DP + N + (1 if DP > 1 else 0)
+  其中 A = API server 数量（默认 = DP）
+  例：DP=4, TP=2, 共 8 卡 → 4 API + 4 EngineCore + 8 Worker + 1 DP Coordinator = 17 进程
+```
+
+```text
+超线程陷阱：
+  1 vCPU = 1 hyperthread = 1/2 物理核
+  → 最低 vCPU 数 = 2 × (2 + N)
+```
+
+**为什么必须认真对待**：
+
+| CPU 不足的表现 | 机理 |
+|---|---|
+| GPU 利用率低但吞吐上不去 | 输入处理（分词、模板、多模态加载）跑在 CPU，成为串行段 |
+| 调度延迟上升 | EngineCore 忙循环被饿死，新 token 分发变慢 |
+| 流式输出卡顿 | 反分词与网络写出都吃 CPU 周期 |
+
+> 判定口诀：**GPU 利用率低，先数进程、再数核**。
+> 虚拟化环境（共享宿主机 CPU）下这个坑尤其常见——容器 limits 里写的 vCPU 数要按物理核折算。
+
+## 7. NUMA 绑定与 API server 横向扩展
+
+```bash
+# 自动探测 GPU↔NUMA 映射并绑定（多路服务器必做）
+vllm serve <model> --tensor-parallel-size 4 --numa-bind
+
+# 显式指定（自动探测不可靠时）
+vllm serve <model> --tensor-parallel-size 4 \
+  --numa-bind --numa-bind-nodes 0 0 1 1 \
+  --numa-bind-cpus 0-3 4-7 48-51 52-55
+
+# 容器内需额外权限
+docker run --cap-add SYS_NICE ...
+```
+
+约束与注意：
+
+```text
+- 仅作用于 GPU 执行进程（EngineCore + worker），不作用于 API server 进程与 DP coordinator
+- CLI 使用会强制 multiprocessing 使用 spawn 方法；
+  若用 Python API 启用 NUMA 绑定，还需设 VLLM_WORKER_MULTIPROC_METHOD=spawn
+- --numa-bind-cpus 必须是合法 numactl CPU list 语法（0-3 / 0,2,4-7 / 16-31,48-63）
+- CPU 后端走另一套机制：VLLM_CPU_OMP_THREADS_BIND / VLLM_CPU_NUM_OF_RESERVED_CPU /
+  CPU_VISIBLE_MEMORY_NODES，--numa-bind* 对 CPU worker 无效
+```
+
+**API server 横向扩展**（把输入处理从关键路径上摘出去）：
+
+```bash
+# 4 个 API 进程 + 1 个引擎核心进程
+vllm serve <model> --api-server-count 4
+
+# 4 个 API 进程 + 2 个引擎核心进程（DP=2）
+vllm serve <model> --api-server-count 4 -dp 2
+```
+
+```text
+适用条件：输入处理（分词、模板渲染、多模态解码）成为瓶颈，且有富余 CPU
+代价：
+  - 每个 API server 默认用 8 个 CPU 线程加载多模态数据 → 需调 VLLM_MEDIA_LOADING_THREAD_COUNT
+  - API server 横向扩展会禁用「多模态 IPC 缓存」（它要求 API 与引擎核心一一对应）
+    但不影响「多模态处理器缓存」
+  - 仅在线推理可用
+```
+
+## 8. 排错决策树
+
+```text
+启动即报错「backend not valid」
+├─ 读 Reason 列表 → 是配置错还是能力缺失？
+│  ├─ 计算能力不支持 → 换卡型或换后端（别硬指定）
+│  ├─ KV dtype 不支持 → 换后端或降精度组合（注意：降精度会改变后端 → 重测）
+│  ├─ block size 不对齐 → 去掉被 pin 的 --block-size，让引擎自适应
+│  └─ head size 不支持 → 该 head_dim 的特化 kernel 不适用，走通用后端
+├─ 报错说 A 与 B 不兼容 → 查第 3 节矩阵，设计上互斥就二选一
+└─ 都不兼容 → 回退默认（不指定 backend），由引擎自动选
+
+能跑，但比官方默认慢
+├─ 是否被"透明回退"到更保守的后端？（head_size/block_size/sink/mm-prefix 任一触发）
+├─ 是否被降级到 Triton/CPU 路径？（手动指定了冷门后端）
+├─ 是否开了 --enforce-eager？（关掉编译与 CUDA graph）
+├─ 是否被 pin 了 block_size？（导致特化 kernel 失去资格）
+├─ 编译等级是否 -O0/-O1？（生产应为 -O2）
+├─ CPU 核数是否够 2+N？（数进程、看 py-spy 热点）
+└─ 是否多路 NUMA 未绑定？（看跨 NUMA 访存比例）
+```
+
+## 9. 陷阱清单
+
+| 陷阱 | 表现 | 处置 |
+|---|---|---|
+| 同时给 `--attention-backend` 与 `--attention-config.backend` | 互斥报错 | 二选一 |
+| pin 了 `--block-size` | 特化 kernel 失去资格，性能塌陷或直接报错 | 让引擎自适应；确需固定时先确认后端资格 |
+| 换 KV dtype 后沿用旧压测数据 | 后端已换，性能画像失真 | 量化/换 dtype 后重跑 goodput 基线 |
+| 升级 GPU 代次后沿用旧结论 | 默认后端已翻转 | 重跑基线（第 16 章） |
+| 容器 vCPU 数按物理核直接填 | CPU 争抢，GPU 空闲 | 按 2×(2+N) 折算，或显式绑核 |
+| 多路服务器不绑 NUMA | 跨 NUMA 访存，延迟抖动 | `--numa-bind` |
+| 依赖"自动选中最优" | 静默回退到保守后端 | 显式指定 + 读校验日志 |
+| 在 CI 里让编译缓存静默失效 | 每次 CI 都重编译，耗时暴涨 | `VLLM_FORCE_AOT_LOAD=1` |
+
+## 小结
+
+后端层是引擎的**能力协商层**：它决定「哪些性能选项可用」，而不是「性能有多好」。生产上有三条纪律：
+
+```text
+1) 别把自动选择当作最优——它只保证"能跑"，不保证"跑得最合适"
+2) 任何 pin 住默认值的参数（block_size / kv dtype / backend）都是一次能力协商，
+   协商结果必须用 goodput 口径回归，而不是"感觉没变慢"
+3) GPU 闲着的时候，先数进程再数核——2+N 是地板，不是建议
+```
+
+## 参考资料
+
+- [vLLM Attention Backend Feature Support](https://docs.vllm.ai/en/latest/design/attention_backends/)
+- [vLLM Optimization and Tuning](https://docs.vllm.ai/en/latest/configuration/optimization/)
+- [vLLM Features（特性兼容矩阵）](https://docs.vllm.ai/en/latest/features/)
+- [vLLM Optimization Levels](https://docs.vllm.ai/en/latest/design/optimization_levels/)

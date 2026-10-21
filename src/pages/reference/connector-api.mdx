@@ -1,0 +1,141 @@
+---
+title: KV Connector 接口
+description: 推理引擎与 KV 缓存/传输层之间的集成接口抽象、生命周期时序与自定义实现骨架。
+sidebar_position: 6.3
+---
+
+# KV Connector 接口
+
+## 为什么需要这层抽象
+
+PD 分离与分级缓存要求引擎能把 KV Cache **导出**与**导入**，但引擎内部 KV 布局（HND/NHD、页大小、量化格式）迭代极快。Connector 的价值是把"数据搬运"与"引擎演进"解耦：引擎只暴露稳定的读写语义，存储侧（LMCache / Mooncake / Redis / NIXL）自由演进。
+
+## 接口语义（以 vLLM KVConnector 抽象为参照）
+
+| 方法 | 时机 | 语义 |
+|---|---|---|
+| `get_finished(finished_req_ids)` | 每步结束 | 通知已完成请求，触发异步保存 |
+| `start_load_kv(metadata)` | 请求调度前 | 发起后台加载（异步、layer-wise） |
+| `wait_for_layer_load()` | 每层前向之前 | 阻塞直到该层 KV 就位（实现流水线的关键钩子） |
+| `save_kv_layer(layer, kv_layer)` | prefill 每层计算后 | 逐层保存（与计算重叠） |
+| `wait_for_save()` | 请求结束前 | 等待保存完成 |
+
+角色（`kv_role`）：
+
+- `kv_producer`：只产出（prefill 实例）；
+- `kv_consumer`：只消费（decode 实例）；
+- `kv_both`：同时读写（聚合部署 + 本地卸载）。
+
+## 生命周期时序
+
+```text
+[P 实例]                          [存储/传输层]                    [D 实例]
+请求到达 → prefill 前向
+  └─ save_kv_layer(每层) ──────→  写入 L0/L1/L2/L3
+  └─ wait_for_save()   ──────→    确认落盘
+                                  KV 事件同步（ZMQ/etcd）──→ 路由层更新索引
+                                  检索请求 ←────────────────── 路由器选择 D
+                                  start_load_kv() ←──────────── decode 调度前
+                                  wait_for_layer_load() ←────── 逐层前向阻塞点
+                                                                decode 生成
+```
+
+关键工程点：**`wait_for_layer_load()` 必须按层阻塞**，这样才能实现"算第 i 层时预取第 i+1 层"的流水线，把传输时间藏进计算。
+
+## 配置字段（示例）
+
+```bash
+# vLLM 侧：启用 connector（字段以官方文档为准）
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --kv-transfer-config '{
+    "kv_connector": "LMCacheConnector",
+    "kv_role": "kv_both",
+    "kv_buffer_size": "1GB"
+  }'
+```
+
+```yaml
+# 存储侧：LMCache 配置（示例）
+chunk_size: 256
+local_cpu: true
+max_local_cpu_size: 20        # GiB
+remote_url: "redis://10.0.0.5:6379"
+remote_serde: "naive"         # 序列化方式
+pipelined_backend: true       # layer-wise 流水线
+save_unfull_chunk: false      # 定长 chunk，省掉元数据往返
+```
+
+```yaml
+# 传输侧：Mooncake / NIXL 集成点
+transfer_engine:
+  protocol: rdma              # tcp | rdma | nvmeof
+  devices: ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"]   # 多 NIC 聚合
+  topology_aware: true        # NUMA 亲和选路
+```
+
+## 自定义 Connector 实现骨架
+
+```python
+class MyKVConnector:
+    """自定义 KV connector：把 KV 存到你自己的存储系统"""
+
+    def __init__(self, rank, world_size, config):
+        self.rank, self.world_size = rank, world_size
+        self.client = MyStorageClient(config["remote_url"])
+        self.pending = {}          # req_id -> 异步任务
+
+    def start_load_kv(self, metadata):
+        req_id = metadata.request_id
+        tokens = metadata.token_ids
+        # 1) 查索引：哪些前缀块已在远端（避免无效拉取）
+        hit_chunks = self.client.lookup(tokens, metadata.model_name)
+        # 2) 发起异步加载（layer-wise，内部按层提交）
+        self.pending[req_id] = self.client.async_load(
+            chunks=hit_chunks, callback=self._on_layer_ready
+        )
+
+    def wait_for_layer_load(self, layer_id):
+        """前向用到第 layer_id 层前调用：阻塞直到该层 KV 就位"""
+        self.pending.layer_barrier(layer_id)
+
+    def save_kv_layer(self, layer_id, kv_tensor, metadata):
+        """prefill 每层计算后调用：非阻塞提交，与下一层计算重叠"""
+        self.client.async_write(
+            key=self._key(metadata, layer_id),
+            tensor=kv_tensor,
+            chunk_size=self.chunk_size,
+        )
+
+    def wait_for_save(self):
+        self.client.flush()
+
+    def get_finished(self, finished_req_ids):
+        for rid in finished_req_ids:
+            self.pending.pop(rid, None)
+
+    @staticmethod
+    def _key(metadata, layer_id):
+        # 键设计要点：格式@模型@并行度@worker@块哈希@层
+        return f"{metadata.fmt}@{metadata.model}@{metadata.world_size}@{metadata.worker_id}@{metadata.chunk_hash}@l{layer_id}"
+```
+
+## 事件同步与路由查询
+
+- **KV 事件**：实例写入/淘汰 KV 时发布事件（vLLM KV event / ZMQ），路由层维护全局 token 池；
+- **路由查询接口**：`lookup(tokens) -> {instance: hit_tokens}`，供缓存感知路由打分（第 13 章）；
+- **一致性**：事件是"尽力而为"的最终一致，路由层需容忍过期信息（命中失败时退化为重算，而非报错）。
+
+## 自测清单
+
+```text
+□ 定长 chunk 是否开启（省掉元数据往返，是 Redis 提速的关键）
+□ 层间流水线是否生效（profile 看传输是否与计算重叠）
+□ 角色配置是否与部署形态匹配（P=producer / D=consumer）
+□ 键是否含模型与并行度（换 TP 度后旧 KV 必须失效）
+□ 淘汰/TTL 是否通知路由层（否则路由命中率失真）
+□ 故障路径：存储不可用时是否优雅降级为重算
+```
+
+## 参考资料
+
+- [LMCache](https://github.com/LMCache/LMCache)｜[Mooncake](https://github.com/kvcache-ai/Mooncake)｜[NIXL](https://github.com/ai-dynamo/nixl)

@@ -1,0 +1,136 @@
+---
+title: 容量规划方法论
+description: 从流量画像到 GPU 数量的完整推导：分层估算、排队论修正、故障域与冗余、缓存与 PD 配比，附计算脚本。
+sidebar_position: 3.8
+---
+
+# 容量规划方法论
+
+## 1. 输入：流量画像
+
+容量规划的输入不是"峰值 QPS"，而是一组分布：
+
+| 输入 | 说明 | 获取方式 |
+|---|---|---|
+| QPS 曲线 | 日/周/大促的到达率形态 | 网关日志聚合 |
+| ISL 分布 | 输入长度的 P50/P90/P99 | 采样统计 |
+| OSL 分布 | 输出长度分布 | 采样统计 |
+| 前缀重叠度 | 平均可复用前缀占比 | `cached_tokens / prompt_tokens` |
+| SLO | TTFT/ITL 目标与达标率 | 产品定义 |
+| 单机容量曲线 | 不同并发下的 goodput | 压测（第 16 章） |
+
+## 2. 四步推导
+
+```text
+步骤 1：单实例容量
+  goodput(B*) = 压测得到的 SLO 约束下最优吞吐（token/s 或 req/s）
+步骤 2：理论副本数
+  N_theory = 峰值 QPS × 平均服务时间 / 单实例并发上限
+步骤 3：排队论修正
+  目标利用率 ρ（60–80%）→ N_queue = N_theory / ρ
+步骤 4：工程冗余
+  × 故障域（AZ 分布、N+1）× 冷启动缓冲 × 大促系数
+```
+
+## 3. 排队论的作用
+
+```text
+等待时间 ≈ 服务时间 × ρ/(1−ρ)
+ρ=0.7 → 2.3× 服务时间的排队
+ρ=0.9 → 9× 服务时间的排队
+```
+
+因此**目标利用率由 SLO 反推**：若允许排队占 E2E 的 20%，则 ρ ≈ 0.83（粗略）。容量规划不是"把 GPU 跑满"，而是"在延迟预算内跑满"。
+
+## 4. 计算脚本（可运行）
+
+```python
+import math
+
+def plan(peak_qps, avg_isl, avg_osl, tps_per_instance, target_util=0.75,
+         az=2, n_plus_1=True, burst_factor=1.2):
+    """从流量画像推导实例数（token/s 口径）"""
+    # 单请求平均 token 量（prefill + decode）
+    tokens_per_req = avg_isl + avg_osl
+    # 所需有效吞吐（token/s）
+    required_tps = peak_qps * tokens_per_req * burst_factor
+    # 理论实例数（按目标利用率摊薄）
+    n_theory = required_tps / tps_per_instance
+    n_util = n_theory / target_util
+    # 工程冗余：N+1 与 AZ 对齐
+    n = math.ceil(n_util)
+    if n_plus_1:
+        n += 1
+    n = math.ceil(n / az) * az          # 按 AZ 均匀
+    return dict(required_tps=round(required_tps), n_theory=round(n_theory, 1),
+                instances=n, per_az=n // az)
+
+# 例：峰值 120 QPS，平均 ISL 1500 / OSL 400，单实例 goodput 2200 token/s
+print(plan(120, 1500, 400, 2200))
+# → required_tps ≈ 273600；instances 数按公式给出
+
+def queue_wait(service_time_s, rho):
+    return service_time_s * rho / (1 - rho) if rho < 1 else float("inf")
+
+for rho in (0.6, 0.7, 0.8, 0.9):
+    print(f"ρ={rho}: 排队 ≈ {queue_wait(2.0, rho):.1f}s（服务时间 2s）")
+```
+
+## 5. 缓存与 PD 配比的容量影响
+
+- **缓存命中**：命中的 token 不需要 prefill → 直接降低所需 prefill 容量：
+
+```text
+有效 prefill 量 = 总 prompt token × (1 − 命中率)
+```
+
+- **PD 配比**：P 池按"prefill token/s"容量规划，D 池按"decode token/s × 并发"规划，两者比例由 ISL/OSL 决定：
+
+```text
+P:D ≈ (ISL 总量 / 单卡 prefill 吞吐) : (OSL 总量 / 单卡 decode 吞吐)
+```
+
+示例：ISL 占比高（长文档问答）→ P 池大；OSL 占比高（长生成/推理模型）→ D 池大。公开实践从 2P:1D 起，按实测调整。
+
+## 6. 分层容量（别只算 GPU）
+
+```text
+GPU/引擎层：按 goodput 推导（本篇）
+网关层：连接数、QPS、TLS 握手能力（长连接流式会长期占用）
+缓存层：Redis 带宽（目标 GB/s）+ 容量（GB）+ 命中率（第 14 章 2 GB/s 临界）
+存储/镜像层：权重分发带宽（扩容时是瓶颈：100GB 权重 × N 副本）
+网络层：RDMA 带宽（PD 分离的 KV 传输量 = 命中/传输 token × 每 token KV 字节）
+```
+
+经验：扩容失败最常见的原因不是 GPU 不够，而是**权重分发与镜像拉取跟不上**。
+
+## 7. 校验与回归
+
+```text
+1) 压测复现峰值形态（用生产 trace 回放，而非固定 prompt）
+2) 对比规划值与实际值的偏差（记录偏差率，作为下轮规划的修正系数）
+3) 每月重算一次：流量形态（ISL/OSL、命中率）会漂移
+4) 大促/新模型上线前必做专项容量评审
+```
+
+## 8. 容量规划输出模板
+
+```markdown
+## 容量评审：<模型> / <日期>
+- 流量画像：峰值 QPS __，ISL P50/P90 __，OSL P50/P90 __，前缀命中率 __
+- SLO：TTFT P99 ≤ __s，ITL P90 ≤ __ms，达标率 ≥ __%
+- 单实例 goodput：__ token/s（并发 __，参数 __）
+- 推导：理论 __ 实例 → 利用率修正 __ → 冗余后 __（每 AZ __）
+- 依赖：Redis 带宽 __ GB/s，权重分发 __ GB，RDMA __ Gbps
+- 风险与对策：____（如长尾请求、大促系数、故障域）
+- 复审日期：____
+```
+
+## 小结
+
+容量规划的本质是**把 SLO 翻译成资源数量**。关键不在公式精度，而在三件事：用 goodput 而非原始吞吐、用 P90 长度而非峰值长度、把排队延迟显式计入预算。
+
+## 参考资料
+
+- [Google SRE: Capacity Planning](https://sre.google/sre-book/capacity-planning/)
+- [Little's Law 与排队论基础](https://en.wikipedia.org/wiki/Little%27s_law)

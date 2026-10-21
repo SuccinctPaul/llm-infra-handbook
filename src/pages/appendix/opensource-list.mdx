@@ -1,0 +1,70 @@
+---
+title: 附录 C · 开源项目清单
+description: 推理全栈开源项目：定位、成熟度与集成关系。
+sidebar_position: 5.3
+---
+
+# 附录 C · 开源项目清单
+
+## 推理引擎
+
+| 项目 | 定位 | 许可 | 备注 |
+|---|---|---|---|
+| [vLLM](https://github.com/vllm-project/vllm) | 社区主力引擎 | Apache-2.0 | V1 为当前架构；AIBrix 隶属其组织 |
+| [SGLang](https://github.com/sgl-project/sglang) | 前缀复用 + 结构化输出 | Apache-2.0 | RadixAttention；RL rollout 生态 |
+| [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) | NVIDIA 官方栈 | Apache-2.0 | Wide-EP / EPLB |
+| [TGI](https://github.com/huggingface/text-generation-inference) | HF 生态引擎 | Apache-2.0 | Inference Endpoints 后端 |
+| [MLC-LLM](https://github.com/mlc-ai/mlc-llm) | 编译式部署 | Apache-2.0 | 多平台含消费级 GPU |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | CPU/端侧 | MIT | GGUF 生态 |
+
+## 服务框架与平台
+
+| 项目 | 定位 | 发起方 |
+|---|---|---|
+| [llm-d](https://github.com/llm-d/llm-d) | K8s 原生推理服务栈 | CoreWeave/Google/IBM/NVIDIA/Red Hat |
+| [AIBrix](https://github.com/vllm-project/aibrix) | 推理控制面全集 | 字节跳动 |
+| [Dynamo](https://github.com/ai-dynamo/dynamo) | 分离式推理编排 | NVIDIA |
+| [KServe](https://github.com/kserve/kserve) | K8s 声明式服务 | CNCF |
+| [Ray Serve](https://github.com/ray-project/ray) | Python 原生分布式服务 | Anyscale |
+| [BentoML](https://github.com/bentoml/BentoML) | 模型服务化框架 | BentoML |
+| [GPUStack](https://github.com/gpustack/gpustack) | 异构算力统一管理 | GPUStack |
+
+## KV Cache 与传输
+
+| 项目 | 定位 |
+|---|---|
+| [LMCache](https://github.com/LMCache/LMCache) | 标准化 KV 缓存层 |
+| [Mooncake](https://github.com/kvcache-ai/Mooncake) | KVCache 中心化架构（Transfer Engine + Store） |
+| [NIXL](https://github.com/ai-dynamo/nixl) | 推理数据传输库 |
+| [FlexKV](https://github.com/taco-project/FlexKV) | 分布式 KV 存储（腾讯 × NVIDIA） |
+
+## 算子与组件
+
+| 项目 | 定位 |
+|---|---|
+| [FlashAttention](https://github.com/Dao-AILab/flash-attention) | 高效注意力 kernel |
+| [DeepEP](https://github.com/deepseek-ai/DeepEP) | 专家并行通信库 |
+| [xgrammar](https://github.com/mlc-ai/xgrammar) | 约束解码 |
+| [CUTLASS](https://github.com/NVIDIA/cutlass) | GEMM 模板库 |
+
+## 基础设施
+
+| 项目 | 定位 |
+|---|---|
+| [HAMi](https://github.com/Project-HAMi/HAMi) | GPU/NPU 虚拟化与异构调度 |
+| [Volcano](https://github.com/volcano-sh/volcano) | AI 批调度器 |
+| [KubeRay](https://github.com/ray-project/kuberay) | Ray on K8s |
+| [K8s Inference Gateway](https://gateway-api-inference-extension.sigs.k8s.io/) | 推理网关 API 标准 |
+
+## 集成关系（文字版）
+
+```text
+客户端
+  └─ 推理网关（IGW / AIBrix / Dynamo Smart Router）
+       ├─ vLLM / SGLang / TensorRT-LLM（引擎，可 PD 分离）
+       │    ├─ KV 层次：LMCache / Mooncake Store → Redis / 对象存储
+       │    └─ 传输：NIXL / Mooncake Transfer Engine（RDMA）
+       └─ 调度：K8s + Volcano/HAMi（放置、切分、弹性）
+```
+
+> 维护约定：每季度核对 star 数、最近 release 与 breaking changes；下架或归档项目移入"历史项目"小节并注明原因。

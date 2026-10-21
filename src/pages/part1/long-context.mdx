@@ -1,0 +1,83 @@
+---
+title: 第 5 章 · 长上下文技术
+description: 长上下文的成本模型、FlashAttention 家族、稀疏化路线、Context Parallelism 与 KV 压缩。
+sidebar_position: 1.5
+---
+
+# 第 5 章 长上下文技术
+
+## 功能概述
+
+- **定位**：上下文长度是推理成本增长最快的维度。本章给出成本模型，并梳理从 kernel 优化到架构稀疏化的完整路线。
+- **前置知识**：第 2、3 章。
+- **产出**：能估算任意上下文长度下的显存与计算增量，会选择稀疏注意力与并行策略。
+
+## 核心内容
+
+### 5.1 长上下文成本模型
+
+- prefill 计算：O(L²)（全注意力）；
+- KV 显存：O(L)——128k 上下文的 KV Cache 可达数十 GiB，是长上下文的第一约束；
+- decode 每 token 读全部 KV：上下文越长，decode 越慢（带宽线性增长）。
+
+### 5.2 FlashAttention 家族
+
+- I/O 感知的分块计算：把 Q/K/V 分块放入 SRAM，避免物化完整的注意力矩阵；
+- 版本演进：v1/v2/v3，对分页 KV（paged KV）友好，是所有现代引擎的默认后端；
+- 推理视角：FlashAttention 降低的是显存与访存，不改变 O(L²) 的计算量级。
+
+### 5.3 稀疏化路线
+
+| 方案 | 思想 | 状态 |
+|---|---|---|
+| SWA | 只关注邻近窗口 | 生产成熟（Gemma 等） |
+| NSA | 压缩 + 选择 + 滑窗，原生可训练 | ACL 2025 Best Paper；DeepSeek 路线 |
+| MoBA | 块级亲和路由 | Moonshot 路线 |
+| DSA | NSA 的生产化演进 | DeepSeek-V3.2-Exp 起 |
+
+关键认知：**可训练稀疏**（训练时就稀疏）优于**事后稀疏**（推理时裁剪已训练好的全注意力模型），后者有训练-推理失配。
+
+### 5.4 Context Parallelism（CP）
+
+- 将长序列切分到多卡，各算一段注意力后规约；
+- 环形注意力（ring attention）按块流转 KV，通信与计算重叠；
+- 与 TP 正交：TP 切"模型宽度"，CP 切"序列长度"。
+
+### 5.5 KV 压缩
+
+- **FP8 KV Cache**：直接减半 KV 显存，精度损失可控，引擎一行参数启用；
+- **低秩压缩**：MLA 路线，架构级解决；
+- **KV 驱逐**：H2O / SnapKV 类，按重要性保留部分 token——事后方案，需评估质量。
+
+## 配置与命令参考
+
+> 表中参数名与默认值随引擎版本变化，**以官方文档为准**。
+
+| 参数 | 说明 |
+|---|---|
+| `--max-model-len` | 最大上下文（超出拒绝请求） |
+| `--kv-cache-dtype fp8` | FP8 KV Cache（vLLM） |
+| `--rope-scaling` | YaRN 等长度外推配置 |
+| `--context-parallel-size` | CP 度数（vLLM） |
+
+## 使用示例：长上下文启动与外推
+
+```bash
+# 128k 上下文 + FP8 KV Cache + YaRN 外推
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --max-model-len 131072 \
+  --kv-cache-dtype fp8 \
+  --rope-scaling '{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}' \
+  --gpu-memory-utilization 0.92
+```
+
+## 小结
+
+长上下文的优化是分层武器库：FlashAttention 降访存、CP 摊计算、稀疏化降复杂度、压缩降显存。选择哪一层，取决于上下文长度分布、硬件与质量要求的交集。
+
+## 参考资料
+
+- [FlashAttention: Fast and Memory-Efficient Exact Attention](https://arxiv.org/abs/2205.14135)
+- [Native Sparse Attention (ACL 2025 Best Paper)](https://arxiv.org/abs/2502.11089)
+- [MoBA: Mixture of Block Attention](https://arxiv.org/abs/2502.13189)
+- [YaRN: Efficient Context Window Extension](https://arxiv.org/abs/2309.00071)

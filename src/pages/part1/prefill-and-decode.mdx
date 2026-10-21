@@ -1,0 +1,89 @@
+---
+title: 第 2 章 · 推理的两阶段：Prefill 与 Decode
+description: prefill 与 decode 的计算特性、Roofline 分析、KV Cache 显存账本与推理指标体系。
+sidebar_position: 1.2
+---
+
+# 第 2 章 推理的两阶段：Prefill 与 Decode
+
+## 功能概述
+
+- **定位**：把一次推理请求拆成两个计算特性完全相反的阶段，这是理解一切调度与优化（chunked prefill、PD 分离、continuous batching）的起点。
+- **前置知识**：第 1 章；矩阵乘法与访存的基本概念。
+- **产出**：能读懂 profiling 数据，判断系统瓶颈在计算还是带宽，建立 TTFT/TPOT/goodput 的指标体系。
+
+## 核心内容
+
+### 2.1 前向传播拆解
+
+- **Prefill**：处理整个输入 prompt，大矩阵乘（GEMM），**compute-bound**；
+- **Decode**：逐 token 生成，每步读取全部权重与全部 KV Cache，小矩阵向量乘（GEMV），**memory-bandwidth-bound**；
+- 两者对硬件的诉求相反：prefill 要算力与大批次预算，decode 要带宽与小而稳的调度。
+
+### 2.2 Roofline 定量分析
+
+- 算术强度（FLOPs/Byte）决定处于屋顶的哪一侧；
+- decode 的算术强度极低（每读 1 字节权重只做少量计算），因此 GPU 算力利用率天然偏低——**decode 慢不是 GPU 不够快，而是带宽不够宽**；
+- 这解释了为什么 HBM 带宽（而非 TFLOPS）是推理选型的第一指标。
+
+### 2.3 KV Cache：显存账本
+
+KV Cache 是推理的核心数据结构，其大小决定并发上限：
+
+```text
+KV Cache 大小 = 2(K/V) × 层数 × KV头数 × 头维度 × 序列长度 ×  batch × 每元素字节数
+```
+
+每 token 每层的 KV 字节数由架构决定：MHA 最大，GQA/MQA 递减，MLA 通过低秩压缩再降一个量级（见第 1、5 章）。
+
+### 2.4 吞吐-延迟权衡
+
+- batch 越大吞吐越高，但每 token 的排队延迟上升；
+- Little's Law：系统内平均请求数 = 到达率 × 平均停留时间——容量规划的基本工具；
+- 结论：**没有免费的吞吐**，所有吞吐提升都以某种延迟为代价，工程上是选择"谁的延迟"（TTFT 还是 TPOT）。
+
+### 2.5 指标体系
+
+| 指标 | 定义 | 关注者 |
+|---|---|---|
+| TTFT | 首 token 延迟（prefill + 排队） | 交互式应用 |
+| TPOT / ITL | token 间延迟 | 流式体验 |
+| E2E Latency | 端到端延迟 | 应用层 |
+| 吞吐 | token/s、rps | 平台方 |
+| **goodput** | SLO 约束下的有效吞吐 | 生产系统（本书核心度量） |
+
+## 配置与命令参考：profiling 工具
+
+| 工具 | 用途 |
+|---|---|
+| `nsys` (Nsight Systems) | 时间线级 profiling，看 kernel 与 gap |
+| `ncu` (Nsight Compute) | 单 kernel 级分析 |
+| `torch.profiler` | PyTorch 算子级 |
+| `vllm bench serve` / `sglang.bench_serving` | 端到端服务压测 |
+
+## 使用示例：KV Cache 估算与两阶段测量
+
+```python
+def kv_cache_gib(layers, kv_heads, head_dim, max_len, batch, bytes_per_elem=2):
+    """估算 KV Cache 占用（GiB）。FP16 时 bytes_per_elem=2，FP8 时为 1。"""
+    total_bytes = 2 * layers * kv_heads * head_dim * max_len * batch * bytes_per_elem
+    return total_bytes / 1024**3
+
+# 例：Llama-3-8B（32 层，8 个 KV 头，头维度 128），128k 上下文，batch=32
+print(kv_cache_gib(32, 8, 128, 131072, 32))  # 约 32 GiB → 单卡 80GB 需仔细规划
+```
+
+```bash
+# Nsight Systems 采集一次服务进程（TTFT/TPOT 分离观察）
+nsys profile -t cuda,nvtx -o serve_timeline python -m vllm.entrypoints.openai.api_server \
+  --model meta-llama/Llama-3.1-8B-Instruct --enforce-eager
+```
+
+## 小结
+
+prefill 与 decode 的二元对立是推理系统的主旋律：chunked prefill 是"混合"，PD 分离是"分家"，投机解码是"欺骗时间"。第 3 章先解决混合与分家之前的问题——KV Cache 怎么管理。
+
+## 参考资料
+
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180)
+- [Roofline: An Insightful Visual Performance Model](https://doi.org/10.1145/1498765.1498785)

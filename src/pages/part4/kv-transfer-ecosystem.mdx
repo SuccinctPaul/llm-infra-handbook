@@ -1,0 +1,69 @@
+---
+title: 第 20 章 · KV Cache 与数据传输生态
+description: LMCache / Mooncake / NIXL / FlexKV 对比、RDMA 传输技术与引擎集成路径。
+sidebar_position: 4.3
+---
+
+# 第 20 章 KV Cache 与数据传输生态
+
+## 功能概述
+
+- **定位**：PD 分离与分级缓存把"数据搬运"推到了关键路径。本章梳理 KV 传输与缓存的开源生态。
+- **前置知识**：第 10、14 章。
+- **产出**：能为自建 MaaS 选择并验证 KV 后端与传输方案。
+
+## 核心内容
+
+### 20.1 开源实现对比
+
+| 项目 | 定位 | 关键特征 |
+|---|---|---|
+| **LMCache** | 引擎-存储间的标准化 KV 层 | connector 抽象、chunk 化、零拷贝、layer-wise 流水线、多后端（CPU/磁盘/Redis/Mooncake） |
+| **Mooncake** | KVCache 中心的分离架构 | Transfer Engine（87/190 GB/s）+ Store（分布式 KV 池）；FAST'25 Best Paper；PyTorch 生态项目 |
+| **NIXL** | NVIDIA 传输库 | 统一内存/存储间异步 API；Dynamo/llm-d 采用 |
+| **FlexKV** | 分布式 KV 存储与缓存 | 腾讯 × NVIDIA 社区协作；支持 Mooncake Transfer Engine 分布式复用 |
+| **InfiniStore** | KV/张量存储 | 面向推理数据放置 |
+
+### 20.2 Redis/Valkey 生态与大 value 优化
+
+- 定位：L3 外部存储的"到处可运行"选项；
+- 优化要点（生产实践）：C++ 客户端重写（0.3→10 GB/s）、定长 chunk 消除元数据、批量流水线、2 GB/s 检索 SLO 作为"缓存划得来"的临界；
+- 运维：TTL 管理、命名空间按租户隔离、连接池与分片。
+
+### 20.3 传输技术
+
+| 技术 | 用途 |
+|---|---|
+| RDMA（IB/RoCE/eRDMA） | 跨机 KV 传输主力 |
+| GPUDirect RDMA | GPU 显存直出直入，绕过 CPU |
+| NVMe-oF | 远程块设备 |
+| 多网卡聚合 | 带宽叠加（Mooncake 多 NIC） |
+| 零拷贝 | 减少拷贝层次 |
+
+### 20.4 与引擎的集成路径
+
+- vLLM：KVConnector 接口（MooncakeStoreConnector、LMCacheConnector、NIXL 等）；
+- SGLang：hierarchical cache backend + Mooncake Transfer Engine；
+- TensorRT-LLM：PD 分离的 KV 传输支持；
+- 标准化现状：接口在收敛（connector 化），但跨引擎的 KV 布局仍未统一——开放问题（第 23 章）。
+
+## 使用示例：RDMA 带宽验证
+
+```bash
+# 集群侧验证 RDMA 带宽（需 perftest 与 RDMA 设备）
+ib_write_bw --dmersg=100 -x 3 -F --report_gbits
+
+# 集群侧验证 RoCE（同理，使用对应 RDMA 设备名）
+ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
+
+# 判定标准（概念）：单请求 KV 传输时间远小于其预计 decode 时长
+# 传输时间 ≈ KV 大小 / 实测带宽；不足则缩小 P/D 分离粒度或提升互联
+```
+
+## 小结
+
+KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。
+
+## 参考资料
+
+- [LMCache](https://github.com/LMCache/LMCache)｜[Mooncake](https://github.com/kvcache-ai/Mooncake)｜[NIXL](https://github.com/ai-dynamo/nixl)｜[FlexKV](https://github.com/taco-project/FlexKV)

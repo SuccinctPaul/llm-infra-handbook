@@ -1,0 +1,322 @@
+---
+title: 延伸 · 模型发布、灰度与回滚
+description: 权重/适配器/量化/tokenizer 的版本化、canary 与 shadow 灰度、版本与 KV 缓存键绑定、自动回滚判据与发布清单。
+sidebar_position: 4.10
+---
+
+# 延伸：模型发布、灰度与回滚
+
+> 故障库案例 11 记录了一个真实事故：**权重更新后旧 KV 未清，输出静默错误**。
+> 那一页讲的是"处置"，本篇讲的是"如何让这类事故根本不会发生"——
+> 靠的是**版本化 + 缓存键绑定 + 灰度判据**这三件工程事。
+
+## 功能概述
+
+- **定位**：模型上线是一次"换掉系统里最核心的状态"的操作。它必须像代码发布一样有版本、有灰度、有回滚路径。
+- **前置知识**：第 13 章（模型与适配器管理）、第 14 章（KV 缓存基础设施）、第 4.9 篇（评测闭环）。
+- **产出**：一套模型发布流水线定义、一份灰度指标与自动回滚判据、一份发布检查清单。
+
+## 核心内容
+
+### 1. 版本化的四个维度
+
+**"模型版本"不是一��东西。** 任何影响输出的东西都必须被版本化，否则缓存与回滚都无从谈起：
+
+| 维度 | 典型变更 | 影响的输出 | 必须绑定到缓存键？ |
+|---|---|---|---|
+| **权重版本** | 微调、继续训练、换基座 | logits 全部 | ✅ 必须 |
+| **适配器版本** | LoRA 原地重载 | 相关层输出 | ✅ 必须 |
+| **量化配置** | FP16→FP8、INT4、KV Cache FP8 | logits 数值、KV 数值 | ✅ 必须 |
+| **Tokenizer / 模板版本** | 换 tokenizer、改 chat template | token 序列 → KV 全变 | ✅ 必须 |
+
+```text
+还有一个容易漏的：
+  **并行度 / TP 度**（world_size）—— 决定 KV 的分片方式与布局，
+  换 TP 度后旧 KV 不可用（这条在第 14 章的键设计里已经出现）
+```
+
+**结论**：模型版本号必须是一个**向量**，不是一个标量：
+
+```text
+版本 = (权重 commit, adapter id+版本, 量化方案, tokenizer 版本, world_size)
+```
+
+### 2. 发布流水线（概念）
+
+```text
+① 制品化（artifact）
+   权重 + 适配器 + 量化配置 + tokenizer + 聊天模板 + 推理镜像 digest
+   → 全部记入模型目录，附校验和/签名
+   → 原则：线上运行的每一个字节都能追溯到一个不可变制品
+
+② 准入（gate）
+   评测门禁通过（见 /part4/eval-quality-loop）
+   + 性能回归：同一流量画像下的 goodput / TTFT / ITL 不劣化
+   + 成本核算：$/M token 在可接受区间
+
+③ 预热（warmup）
+   把权重/镜像预置到目标节点（ModelWarmup 类机制）
+   → 目标：扩容后从"分钟级冷启动"降到"秒级"
+
+④ 部署（deploy）
+   新版本以独立实例/独立路由组上线，与旧版本并存
+
+⑤ 灰度（canary）
+   小流量 → 观察 → 扩大 → 全量（见第 4 节）
+
+⑥ 归档（archive）
+   保留旧版本制品与配置，保留回滚窗口（至少覆盖一个完整业务周期）
+```
+
+### 3. 灰度策略谱系
+
+| 策略 | 流量来源 | 是否影响用户 | 能发现质量问题？ | 成本 | 适用 |
+|---|---|---|---|---|---|
+| **金丝雀** | 少量真实流量（1%→10%→50%） | ✅ 影响 | ✅ 能（但需足够样本量） | 低 | 常规发布 |
+| **影子（shadow）** | 真实流量的**副本**，结果丢弃 | ❌ 不影响 | ✅ 能（直接对比差异） | **高**（双倍推理） | 高风险变更、大版本 |
+| **双跑（dual-run）** | 两套版本同时服务，按比例/按用户切换 | ✅ 影响 | ✅ | 高 | 需要按用户灰度 |
+| **蓝绿切换** | 全部流量瞬间切换 | ✅ 影响 | ❌（切换后才发现） | 低 | 有完善回滚与监控 |
+
+```text
+决策要点：
+  - 质量风险高（换基座、大幅改输出风格）→ 影子对比先行
+  - 常规迭代（量化、微调）→ 金丝雀足够
+  - 流量小 → 金丝雀的样本量不足（见 /part4/eval-quality-loop），
+    此时只能靠"大样本离线 + 影子"补足，而不是把金丝雀比例调大后草率结论
+```
+
+### 4. 灰度路由的实现与两个硬约束
+
+```text
+路由维度：按权重比例 / 按用户 ID 哈希 / 按租户 / 按会话
+```
+
+**硬约束一：会话内必须版本一致（会话粘性）**
+
+```text
+同一个会话的多轮请求如果被路由到不同版本：
+  - 前缀缓存完全失效（KV 不可跨版本共享）→ 成本暴涨
+  - 更糟：模型看到的上下文与缓存不一致 → 输出质量异常
+→ 灰度路由必须以「会话」为最小切分单位
+```
+
+**硬约束二：不同版本不能共享 KV Cache**
+
+```text
+这要求 KV 缓存键包含版本维度（见第 5 节）。
+前提：引擎的块哈希是否覆盖了版本？多数引擎的哈希只覆盖 token 序列，
+     → 版本切换时必须显式 flush 或 bump 版本前缀，否则会命中错误 KV
+```
+
+### 5. 版本与缓存键的绑定
+
+平台自建 KV 后端（Connector / LMCache / Redis）的键设计，参考第 14 章并补上版本维度：
+
+```text
+format@model@weight_version@adapter@quant@world_size@chunk_hash
+   │        │            │        │       │          │
+   │        │            │        │       │          └─ 块哈希（token 序列 + 块边界）
+   │        │            │        │       └─ 并行度（TP/EP 度）→ 决定 KV 分片方式
+   │        │            │        └─ 量化方案（权重精度 + KV Cache 精度）
+   │        │            └─ 适配器身份与版本（无 adapter 时为 "-")
+   │        └─ 权重版本（commit hash 或发布版本号）
+   └─ KV 布局/格式版本（引擎升级导致布局变化时 bump）
+```
+
+**这个键同时解决三件事**：
+
+```text
+1) 跨版本复用 → 不会发生（键不同）
+2) 回滚 → 旧版本的缓存自然还在（键相同），回滚后可以立刻恢复旧命中
+3) 故障定位 → 从缓存键就能反推"这份 KV 是谁、哪个版本、什么精度算出来的"
+```
+
+> **反模式**：把版本信息放在**元数据**里而不是**键**里——元数据可以在查询后过滤，但 Redis/对象存储按前缀扫描时无法避免读到错误版本。**版本必须在键里。**
+
+### 6. 灰度观测指标与自动回滚判据
+
+```text
+四组指标（缺一不可）：
+
+A. 质量：分层准确率 / judge 胜率 / 格式合法率 / 拒答率
+B. 性能：P50/P99 TTFT、ITL P90/P99、goodput、错误率、5xx 比例
+C. 成本：$/M token、缓存命中率（掉太多说明版本键把缓存打废了）
+D. 业务：任务完成率、用户重试率、客诉量
+
+自动回滚触发条件（任一命中即回滚）：
+  - 质量指标相对对照组劣化超过阈值，且样本量已足够（否则继续观察，不要草率回滚）
+  - 错误率 / 5xx 比例相对基线翻倍
+  - P99 TTFT 或 ITL 劣化超过 SLO 预算
+  - goodput 相对基线下降超过阈值
+  - 缓存命中率断崖下跌（多半是版本键设计错误或 flush 策略过激）
+```
+
+```text
+"样本量已足够"这一条要写进规则：
+  反例：灰度刚开始 3 分钟，看到 2 个差评就回滚 → 频繁抖动，两头都做不好
+  正例：按预定样本量运行到时点再判定，或用序贯检验
+```
+
+### 7. 四个常被忽略的坑
+
+| 坑 | 机制 | 后果 | 处置 |
+|---|---|---|---|
+| **TP 度不同** | KV 的分片方式/布局随并行度变化 | 跨 TP 度的 KV 不可用；回滚到不同 TP 度时缓存全废 | world_size 进键；或明确"换 TP 度 = 冷启动" |
+| **KV 布局版本** | 引擎升级可能把 HND 改成 NHD（见深挖·注意力第 5 节） | 旧 KV 被新引擎读成乱码 | 布局版本进键；引擎升级视为版本变更 |
+| **Tokenizer / 模板变更** | token 序列改变 | 前缀缓存全部失效；**计费 token 数改变**；工具调用格式可能不兼容 | tokenizer 版本进键与模型目录；模板变更视为破坏性变更 |
+| **约束解码 schema 变更** | 客户端按旧 schema 解析 | 解析失败率飙升（不是 5xx，而是业务静默失败） | schema 版本进模型能力声明；灰度期双 schema 兼容 |
+
+> 这四个坑的共同点：**它们都不产生异常日志，只是让结果悄悄变错。**
+> 这也是为什么版本化必须落到缓存键与模型目录，而不是停留在发布单里。
+
+### 8. 回滚：能不能回滚取决于缓存键设计
+
+```text
+情形 1：权重更新（原地替换）
+  → 旧权重算出的 KV 对新权重是错的
+  → 必须 flush 前缀缓存，或 bump 权重版本前缀让旧 KV 自然失效
+  → SGLang: POST /flush_cache
+  → vLLM: 重启或使用官方提供的缓存重置接口
+
+情形 2：路由回滚（切回旧实例/旧版本）
+  → 若缓存键含版本 → 旧版本的 KV 仍然有效 → 回滚后立即恢复命中率
+  → 若缓存键不含版本 → 旧版本读到了新版本写的 KV → 静默错误，必须全量 flush
+```
+
+```text
+结论：回滚的"恢复速度"由缓存键设计决定。
+     这是一个在发布设计阶段就要决定、而不是回滚时才发现的问题。
+```
+
+### 9. 发布检查清单
+
+```text
+制品
+  □ 权重 / adapter / tokenizer / 模板 / 镜像 全部不可变且带校验和或签名
+  □ 模型目录已登记：版本向量、量化方案、TP 度、tokenizer 版本、能力声明
+
+准入
+  □ 评测门禁通过（含 holdout 集与分层报告）
+  □ 性能回归：goodput / TTFT / ITL 不劣化
+  □ 成本核算：$/M token 在预算内
+
+缓存与一致性
+  □ 缓存键包含全部影响输出的维度（权重 / adapter / 量化 / tokenizer / world_size）
+  □ 版本切换策略已定：flush 还是 bump 前缀
+  □ 跨版本不共享 KV（引擎侧已验证）
+
+灰度
+  □ 灰度以会话为最小切分单位（会话粘性）
+  □ 四组观测指标已接入看板（质量 / 性能 / 成本 / 业务）
+  □ 自动回滚判据已配置（含最小样本量门槛）
+  □ 影子对比已完成（高风险变更）
+
+回滚
+  □ 旧版本制品与配置保留，回滚窗口已约定
+  □ 回滚脚本演练过（不是"理论上能回滚"）
+  □ 回滚后缓存状态已确认（命中恢复 or 已 flush）
+```
+
+## 配置与命令参考
+
+```text
+模型目录条目（每版本一条）：
+  model_id, weight_commit, adapter_id+version, quant_scheme,
+  kv_dtype, world_size, tokenizer_version, chat_template_hash,
+  image_digest, capabilities, published_at, rollback_until
+
+灰度配置：
+  strategy: canary | shadow | dual-run
+  traffic_split: 按会话哈希
+  sticky: true（会话内版本一致）
+  min_samples: 判定所需样本量（来自评测篇的样本量公式）
+  rollback_rules: [质量劣化, 错误率, P99 延迟, goodput, 缓存命中率]
+
+权重更新后的缓存处理：
+  - bump 版本前缀（首选，无需全量 flush）
+  - 或显式 flush（SGLang: POST /flush_cache）
+```
+
+## 使用示例：版本键、灰度判定与回滚状态机
+
+```python
+import hashlib
+
+
+def kv_key(fmt, model, weight_version, adapter, quant, world_size, chunk_hash):
+    """版本化的 KV 缓存键：任何影响输出的维度都在键里"""
+    return "@".join([
+        fmt, model, weight_version,
+        adapter or "-", quant, str(world_size), chunk_hash,
+    ])
+
+
+def session_bucket(session_id, salt="canary", buckets=100):
+    """会话粘性分流：同一会话始终落到同一桶（→ 同一版本）"""
+    h = hashlib.sha256(f"{salt}:{session_id}".encode()).hexdigest()
+    return int(h[:8], 16) % buckets
+
+
+def route_version(session_id, canary_percent=5):
+    """金丝雀：canary_percent% 的会话进新版本，且会话内一致"""
+    return "canary" if session_bucket(session_id) < canary_percent else "stable"
+
+
+def evaluate_canary(control, treatment, min_samples=6000,
+                    max_quality_drop=0.01, max_itl_regression=0.10):
+    """灰度判定：样本量门槛 + 四组指标"""
+    n = min(len(control), len(treatment))
+    if n < min_samples:
+        return {"decision": "CONTINUE", "reason": f"样本不足 {n} < {min_samples}"}
+
+    fails = []
+    q_base = sum(control[:n]) / n
+    q_new = sum(treatment[:n]) / n
+    if q_base - q_new > max_quality_drop:
+        fails.append(f"质量下降 {(q_base - q_new):.3f}")
+
+    itl_base = sorted(control[:n])[int(0.9 * n)]
+    itl_new = sorted(treatment[:n])[int(0.9 * n)]
+    if itl_base and (itl_new - itl_base) / itl_base > max_itl_regression:
+        fails.append(f"ITL P90 劣化 {(itl_new - itl_base) / itl_base:.1%}")
+
+    if fails:
+        return {"decision": "ROLLBACK", "reason": "; ".join(fails)}
+    return {"decision": "PROMOTE", "reason": "四组指标均达标"}
+
+
+# 键设计演示：换权重版本 → 键不同 → 不可能命中对方 KV
+k_old = kv_key("v1", "qwen2.5-7b", "sha_abc123", None, "bf16/fp16", 2, "chunk_9f")
+k_new = kv_key("v1", "qwen2.5-7b", "sha_def456", None, "bf16/fp16", 2, "chunk_9f")
+print(k_old)
+print(k_new)
+print("键相同？", k_old == k_new)          # → False（版本隔离生效）
+
+# 会话粘性：同一会话无论调用多少次都落到同一版本
+print(route_version("sess-42"), route_version("sess-42"))   # → 同一结果
+
+# 灰度判定：样本不足时继续观察，不草率回滚
+print(evaluate_canary([1] * 100, [1] * 100))               # → CONTINUE
+```
+
+## 小结
+
+模型发布的工程本质是**在"改变核心状态"这件事上建立可控性**：
+
+```text
+可控性来自三件事：
+  1) 版本化 —— 把"模型版本"拆成权重/adapter/量化/tokenizer/并行度五个维度
+  2) 键绑定 —— 这些维度必须进入缓存键，否则版本隔离靠不住
+  3) 判据化 —— 灰度用四组指标 + 最小样本量判定，回滚规则事先写死
+
+最反直觉的一条：
+  回滚的"恢复速度"在发布设计时就已被决定（由缓存键设计决定），
+  不是回滚那一刻才决定的。
+```
+
+## 参考资料
+
+- [vLLM 文档（KV Connector 与缓存管理）](https://docs.vllm.ai/)
+- [SGLang 文档（缓存 flush 与多模型服务）](https://docs.sglang.ai/)
+- [AIBrix ModelClaim / ModelWarmup](https://aibrix.readthedocs.io/)
+- [Canary Release（渐进式发布实践）](https://martinfowler.com/bliki/CanaryRelease.html)

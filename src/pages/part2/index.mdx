@@ -1,0 +1,41 @@
+---
+title: 第二部分 · 引擎层（导言）
+description: 引擎层定位：从单机内核到多卡协同与异构算力。
+sidebar_position: 2.0
+---
+
+# 第二部分 · 引擎层
+
+**回答的问题：怎么把模型在（多种）硬件上跑快？**
+
+## 定位
+
+引擎层的叙事是三级跳：**单机内核（第 7–8 章）→ 多卡协同（第 9 章）→ 跨硬件异构（第 10–11 章）**。前两部分建立"一个模型在一种硬件上跑快"的能力，后两部分回答云端推理的真实问题：模型大到单机放不下、流量特征要求不同阶段用不同硬件、集群里本来就有多种卡。
+
+## 读者对象
+
+需要把模型在真实硬件上跑快的系统工程师。
+
+## 章节导航
+
+| 章节 | 链接 |
+|---|---|
+| 7. 加速器架构基础 | [/part2/accelerators](/part2/accelerators) |
+| 8. 推理引擎架构解剖 | [/part2/engine-internals](/part2/engine-internals) |
+| 9. 多卡协同：并行策略与通信 | [/part2/multi-gpu-parallelism](/part2/multi-gpu-parallelism) |
+| 10. PD 分离与 KVCache 中心化架构 | [/part2/pd-disaggregation](/part2/pd-disaggregation) |
+| 11. 异构算力：问题、方案与开放问题 | [/part2/heterogeneous-compute](/part2/heterogeneous-compute) |
+
+### 深挖篇
+
+| 篇目 | 链接 |
+|---|---|
+| 深挖 · 推理调度器设计 | [/part2/scheduler-deep-dive](/part2/scheduler-deep-dive) |
+| 深挖 · 推理 Kernel 优化 | [/part2/kernel-deep-dive](/part2/kernel-deep-dive) |
+| 深挖 · MoE 推理服务工程 | [/part2/moe-serving-deep-dive](/part2/moe-serving-deep-dive) |
+| 深挖 · 引擎后端与特性兼容矩阵 | [/part2/backend-compatibility](/part2/backend-compatibility) |
+| 深挖 · GPU 共享原语：MIG、MPS 与 vGPU | [/part2/gpu-sharing-primitives](/part2/gpu-sharing-primitives) |
+
+## 一条主线
+
+第 7 章建立硬件语言（带宽、互联、算力）；第 8 章看引擎如何组织这些硬件；第 9 章把单机扩展到多机；第 10 章把"同时干两种活"拆成"分开干"；第 11 章承认现实世界的硬件本来就是异构的，并留下尚未解决的开放问题。

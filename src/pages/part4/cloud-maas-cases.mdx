@@ -1,0 +1,66 @@
+---
+title: 第 21 章 · 云厂商 MaaS 案例研究
+description: 从公开信息反推云端推理架构：Azure OpenAI / Bedrock / 火山方舟 / 百炼与成本核算方法。
+sidebar_position: 4.4
+---
+
+# 第 21 章 云厂商 MaaS 案例研究
+
+## 功能概述
+
+- **定位**：云厂商不公开源码，但公开足够多的架构信号。本章训练"从公开信息反推架构"的方法，并示范成本核算。
+- **前置知识**：第三部分。
+- **产出**：一套案例分析框架 + 一个可复现的成本核算脚本。
+
+## 核心内容
+
+### 21.1 Azure OpenAI / OpenAI
+
+公开分享中反复出现的主题：Provisioned Throughput Units（PTU，预留容量单位）、prompt caching（前缀命中折扣）、批量 API 折扣——本质都是第 13/14/17 章机制的产品化。
+
+### 21.2 AWS Bedrock / Inferentia / Trainium
+
+自研芯片 + 托管服务的组合；推理成本优化围绕芯片代际与预留容量展开；对自建团队的启示：**专用硬件的成本曲线**值得纳入选型（第 7 章的一般化）。
+
+### 21.3 火山引擎方舟
+
+公开信息显示其推理优化围绕：PD 分离部署、KV Cache 管理、弹性与 SLO 分层——与第 10、15 章的工程实践同构。
+
+### 21.4 阿里百炼 / 硅基流动 / DeepSeek 官方 API
+
+共同点：OpenAI 兼容 API 降低迁移成本；prefix cache 命中直接反映在价格与延迟上；推理优化以"单位 token 成本"为竞争指标。
+
+### 21.5 方法论：如何从公开信息反推架构
+
+```text
+1. 收集信号：定价结构（缓存命中折扣→有前缀缓存）、SLA 条款（TTFT/TPOT 分层→PD 分离）、
+   区域与实例类型（芯片选择）、API 特性（batch/streaming/structured output）
+2. 对照本书架构层：每条信号映射到网关/路由/缓存/调度/计费的某一层
+3. 交叉验证：多来源信号一致时才下结论；标注置信度
+4. 输出：架构推断图 + 证据链 + 不确定性清单
+```
+
+## 使用示例：DeepSeek 公开部署成本核算还原
+
+```python
+# 公开信息口径还原：峰值 278 节点、日均约 226.75 节点、$2/GPU·时、每节点 8 GPU
+peak_nodes, avg_nodes, gpus_per_node, usd_per_gpu_hour = 278, 226.75, 8, 2.0
+
+peak_daily = peak_nodes * gpus_per_node * 24 * usd_per_gpu_hour
+avg_daily = avg_nodes * gpus_per_node * 24 * usd_per_gpu_hour
+print(f"峰值日成本: ${peak_daily:,.0f}")   # 约 $106,848
+print(f"日均成本:   ${avg_daily:,.0f}")    # 约 $87,072（与公开估算一致）
+
+# 单 token 成本换算（假设日均产出 1T output token）
+daily_tokens = 1e12
+print(f"$/M output token: ${avg_daily / (daily_tokens / 1e6):.3f}")
+```
+
+## 小结
+
+云厂商的每一项产品特性背后都有对应的架构决策。学会反推，就能把商业公开信息变成自己的架构情报；学会核算，就能把架构决策变成财务语言。
+
+## 参考资料
+
+- 各云厂商官方定价页与技术博客（Azure OpenAI、AWS Bedrock、火山引擎方舟、阿里百炼）
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)

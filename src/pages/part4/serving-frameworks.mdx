@@ -1,0 +1,82 @@
+---
+title: 第 19 章 · 开源服务框架与平台调研
+description: llm-d / AIBrix / Dynamo / Ray Serve / KServe / Triton / BentoML 与基础设施组件的选型。
+sidebar_position: 4.2
+---
+
+# 第 19 章 开源服务框架与平台调研
+
+## 功能概述
+
+- **定位**：引擎之上的"系统层"：谁负责路由、缓存、扩缩容、多模型管理。本章对比主流开源服务栈。
+- **前置知识**：第 12、13 章。
+- **产出**：一张选型决策树，能按团队与规模选择服务框架组合。
+
+## 核心内容
+
+### 19.1 llm-d
+
+- K8s 原生分布式推理栈（CoreWeave/Google/IBM/NVIDIA/Red Hat，2025-05 发起）；
+- 组成：Inference Scheduler（基于 IGW EPP，P/D、KV-cache、SLA、load 感知的过滤-打分路由）+ vLLM 模型服务器 + Remote Prefix Cache（KVConnector 可插拔层次）+ Variant Autoscaler；
+- 传输：NIXL；缓存：支持本地卸载（N/S）与共享（E/W）两种模式。
+
+### 19.2 AIBrix
+
+- 字节跳动开源（2025-02 进入 vLLM 项目组织），生产于豆包等业务；
+- 组成：LLM Gateway（引擎状态感知路由、prefix/PD 感知、会话亲和）+ 高密度 LoRA + LLM 应用定制 Autoscaler + StormService 多节点推理 + 异构 GPU + GPU 故障检测 + KV offloading；
+- v0.4+ 增加 PD 分离编排、专家并行支持、多引擎（vLLM/SGLang/TRT-LLM）。
+
+### 19.3 NVIDIA Dynamo + NIM
+
+- 四件套：Planner（动态 GPU 分配）+ Smart Router（KV 感知路由）+ Distributed KV Cache Manager（分层卸载）+ NIXL（传输）；
+- 后端无关：支持 TRT-LLM / vLLM / SGLang / PyTorch；
+- NIM 提供企业级封装（AI Enterprise）。
+
+### 19.4 通用 serving 框架
+
+| 框架 | 一句话定位 |
+|---|---|
+| Ray Serve | Python 原生的分布式推理管线（composition 最强） |
+| KServe | K8s 声明式 InferenceService CRD + Knative scale-to-zero（CNCF） |
+| Triton | 高性能多框架推理服务器（ Dynamo 的前身之一） |
+| BentoML | Python 函数到容器的最短路径 |
+
+关键认知：**引擎决定吞吐上限，服务框架决定运营体验**——不要指望换框架提升吞吐，要指望它解决路由/弹性/多模型。
+
+### 19.5 基础设施组件
+
+HAMi（GPU 虚拟化，见第 11 章）、Volcano（批调度，见第 15 章）、GPUStack（异构算力统一管理）、KubeRay（Ray on K8s）。
+
+### 19.6 选型决策树
+
+```text
+已在深度使用 K8s？
+├─ 是 → 需要声明式 CRD 与 scale-to-zero？
+│        ├─ 是 → KServe（+ ModelMesh 多模型）
+│        └─ 否 → llm-d（vLLM 深度整合）或 AIBrix（字节系功能全集）
+└─ 否 → 已有 Ray 集群？
+         ├─ 是 → Ray Serve
+         └─ 否 → BentoML 起步，流量上来再迁移
+
+追 NVIDIA 极致性能 + 企业支持 → Dynamo + NIM + TRT-LLM
+```
+
+## 对比表：开源 MaaS 栈能力矩阵
+
+| 能力 | llm-d | AIBrix | Dynamo | KServe | Ray Serve |
+|---|---|---|---|---|---|
+| 缓存感知路由 | 是（EPP） | 是 | 是（Smart Router） | 否 | 自定义 |
+| PD 分离编排 | 是 | 是 | 是 | 否 | 手动 |
+| KV 分层卸载 | 是 | 是 | 是 | 否 | 否 |
+| 多 LoRA | 依赖引擎 | 强 | 依赖引擎 | 否 | 依赖引擎 |
+| 异构 GPU | 依赖插件 | 是 | 依赖插件 | 否 | 否 |
+| scale-to-zero | 否 | 否 | 否 | 是 | 否 |
+| 生态绑定 | vLLM | vLLM/SGLang/TRT-LLM | 全后端 | 通用 | 通用 |
+
+## 小结
+
+服务框架的选择应基于现有基础设施（K8s？Ray？）与团队形态，而非基准测试排名。大多数团队的最优解是"一个引擎 + 一个 K8s 原生服务栈 + 一个 KV 缓存层"。
+
+## 参考资料
+
+- [llm-d](https://github.com/llm-d/llm-d)｜[AIBrix](https://github.com/vllm-project/aibrix)｜[Dynamo](https://github.com/ai-dynamo/dynamo)｜[KServe](https://kserve.github.io/kserve/)｜[Ray Serve](https://docs.ray.io/en/latest/serve/index.html)

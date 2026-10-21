@@ -1,0 +1,348 @@
+---
+title: 深挖 · GPU 共享原语：MIG、MPS 与 vGPU
+description: 多租户隔离的五个层次、MIG 硬件静态分区、MPS 上下文共享、软切分的代价，以及推理场景的选型决策。
+sidebar_position: 2.10
+---
+
+# 深挖：GPU 共享原语：MIG、MPS 与 vGPU
+
+> 第 11 章讲了 HAMi 一类的**软切分**与统一调度，但没回答一个更基础的问题：
+> **"把多租户放到同一张卡上"这件事，在硬件层到底有哪几种做法，各自的隔离强度与代价是什么？**
+> 本篇给出完整的隔离原语谱系，让"多租户共享 GPU"从口号变成可计算的选择。
+
+## 功能概述
+
+- **定位**：隔离粒度是 MaaS 多租户的第一性决策——它决定安全边界、性能可预期性与单位成本。
+- **前置知识**：第 7 章（加速器架构）、第 11 章（异构算力与池化）。
+- **产出**：能按"租户数 × 模型大小 × 隔离要求"推导出切分方案，并识别 MIG/MPS/软切分各自的失效模式。
+
+## 核心内容
+
+### 1. 隔离的五个层次
+
+```text
+从弱到强（同时也是从灵活到僵硬）：
+
+① 引擎内隔离      同一进程、同一权重，靠 adapter / 配额 / 缓存键做逻辑隔离
+                   隔离强度：最弱（一个 OOM 崩全部）
+② 进程级隔离      同卡多进程，各自独立 CUDA 上下文，显存靠驱动限额
+                   隔离强度：弱（显存不硬隔离，算力争抢）
+③ MPS 共享        多进程共享同一个 GPU 上下文
+                   隔离强度：弱（显存不隔离，OOM 互相影响）
+④ MIG 硬件分区     硬件把 GPU 切成独立实例，各有专属显存/SM/上下文
+                   隔离强度：强（显存硬隔离、算力硬隔离、独立上下文）
+⑤ 物理独占        整卡/整机给一个租户
+                   隔离强度：最强，成本最高
+```
+
+**选择的第一原则**：**隔离强度与"故障域"必须对齐**。
+
+```text
+一个租户的推理进程 OOM，会打掉谁？
+  ① 引擎内   → 打掉同卡所有租户（最坏）
+  ② 进程级   → 通常只打自己，但显存超限可能影响邻居
+  ③ MPS      → 会影响所有 client（显存共享池）
+  ④ MIG      → 只影响自己（有硬配额）
+```
+
+> 经验：**对外服务（SaaS、多租户共享）至少要用到 MIG 或独占；内部不同团队的共享可用软切分。**
+
+### 2. 四种方案横向对比
+
+| 维度 | **MIG**（硬件分区） | **MPS**（上下文共享） | **vGPU / 软切分**（HAMi 类） | **独占** |
+|---|---|---|---|---|
+| 隔离机制 | 硬件：独立显存 + 独立 SM 切片 + 独立 CUDA 上下文 | 同一 CUDA 上下文，多 client | 驱动层限额 + cgroup 约束 | 无共享 |
+| 显存隔离 | ✅ **硬隔离**，超额直接 OOM（只影响自己） | ❌ 不隔离，共享同一显存池，一个 client 吃满 others OOM | ⚠️ 软限额，可被绕过/超额 | ✅ |
+| 算力隔离 | ✅ 固定 SM 份额，带 QoS | ⚠️ 时间片，延迟随邻居抖动 | ⚠️ 算力 % 限额 | ✅ |
+| 性能可预期性 | **高**（与独占接近） | 中低 | 中（超额时塌陷） | 高 |
+| 切分粒度 | 固定 profile（不可任意组合） | 任意进程数 | 任意（显存 MB + 算力 %） | — |
+| 变更开销 | **重**：需重置 MIG 布局（销毁实例） | 轻：启停 client | 轻 | — |
+| 与 NVLink / TP 兼容 | ❌ 跨 MIG 实例不能做 TP（拓扑受限） | 同一卡内可以 | 同一卡内可以 | ✅ |
+| K8s 集成 | 需要 MIG-aware device plugin（暴露为 `nvidia.com/mig-*`） | 需 MPS 守护进程与独占模式 | 需自定义 device plugin | 简单 |
+| 典型用途 | 多租户共享一张大卡跑小模型 | 同卡多进程的推理/训练混部 | 集群级 GPU 共享与超售 | 高端/独占租户 |
+
+### 3. MIG：硬件静态分区
+
+MIG（Multi-Instance GPU）把一块 GPU 切成若干**独立实例**，每个实例有专属的显存、SM 切片、L2 切片、媒体引擎（解码/编码）与 CUDA 上下文。
+
+**profile 命名**：`1g.10gb` = 1 个 GPC（图形处理簇）+ 10GB 显存；`7g.80gb` = 整卡。
+
+| 卡型 | 可用 profile（实例数） |
+|---|---|
+| H100 80GB | `1g.10gb`×7、`1g.20gb`×4、`2g.20gb`×3、`3g.40gb`×2、`4g.40gb`×1、`7g.80gb`×1 |
+| H100 94GB | `1g.12gb`×7、`1g.24gb`×4、`2g.24gb`×3、`3g.47gb`×2、`4g.47gb`×1、`7g.94gb`×1 |
+| H200 141GB | `1g.18gb`×7、`1g.35gb`×4、`2g.35gb`×3、`3g.71gb`×2、`4g.71gb`×1、`7g.141gb`×1 |
+| A100 40GB | `1g.5gb`×7、`1g.10gb`×4、`2g.10gb`×3、`3g.20gb`×2、`4g.20gb`×1、`7g.40gb`×1 |
+| B200 180GB | `1g.23gb`×7、`1g.45gb`×4、`2g.45gb`×3、`3g.90gb`×2、`4g.90gb`×1、`7g.180gb`×1 |
+
+后缀含义：`+me` 含至少一个媒体引擎（NVDEC/NVENC/NVJPG/OFA）；`-me` 不含媒体引擎（纯计算）；`+gfx` 支持图形 API（GB20x 起）；`+me.all` 独占全部媒体引擎。
+
+**推理场景的关键推论**：
+
+```text
+H100 80GB 的 1g.10gb 实例：10GB 显存 + 1/7 SM
+  → 7B FP16（14GB）装不下 ❌
+  → 7B INT4（约 4GB）+ 少量 KV Cache → 装得下 ✅
+  → 且该实例只分到约 1/8 的显存带宽
+
+所以「MIG 多租户」的可行性高度依赖量化：
+  量化（INT4/FP8）从"可选优化"变成"MIG 方案的前提条件"
+  这也是第 6 章与本章的交汇点
+```
+
+**MIG 的收益与限制**：
+
+```text
+收益：
+  ✅ 显存硬隔离：一个租户 OOM 只影响自己
+  ✅ 算力硬隔离 + QoS：延迟不随邻居抖动
+  ✅ 独立 CUDA 上下文：安全边界清晰
+  ✅ 同一张 H100 可服务多个小模型租户，硬件利用率显著高于整卡独占
+
+限制（必须提前告诉运维）：
+  ⚠️ 布局变更代价高：改 profile 需重置 MIG 布局 → 会销毁并重建实例
+     → 意味着"调整租户配额"是一次会影响在线服务的操作
+  ⚠️ 跨 MIG 实例不能做张量并行：TP 需要完整权重
+     → MIG 切分后，每个实例只能跑整个模型（≤ 实例显存）
+  ⚠️ 碎片化：一个实例只能占一种 profile，不能自定义"任意 30GB"
+     → 需要"1g + 2g + 3g"这类组合，凑整卡时会有碎片
+  ⚠️ 与 MPS 互斥：两者不能同时启用
+  ⚠️ 同卡 MIG 实例之间的 P2P 需较新驱动支持（R570 起），且不适用于跨卡的 NVLink TP
+```
+
+### 4. MPS：共享 CUDA 上下文
+
+MPS（Multi-Process Service）允许多个进程共享一张 GPU：启动 `nvidia-cuda-mps-control` 守护进程，client 进程通过它接入。
+
+```text
+架构：
+  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+  │ MPS client A │   │ MPS client B │   │ MPS client C │
+  └──────┬───────┘   └──────┬───────┘   └──────┬───────┘
+         └──────────────────┼──────────────────┘
+                    ┌───────▼────────┐
+                    │  单一 CUDA 上下文 │   ← 所有 client 共享同一份显存与状态
+                    └───────┬────────┘
+                    ┌───────▼────────┐
+                    │      GPU       │
+                    └────────────────┘
+```
+
+**与 MIG 的本质差异**：
+
+```text
+MIG：每个实例一个独立的 GPU 硬件分区 + 独立上下文 → 硬隔离
+MPS：所有 client 一个上下文、一份显存池        → 无隔离
+```
+
+**关键后果**：
+
+```text
+1) 显存不隔离：client A 申请 90% 显存，client B 直接 OOM
+   → MPS 没有"每个 client 的显存配额"这个概念
+   → 实践中靠"每个 client 自己设上限 + 监控"来间接约束，不可靠
+
+2) 算力是时间片（默认）或百分比（CUDA_MPS_ACTIVE_THREAD_PERCENTAGE）
+   → 延迟随邻居负载抖动，尾延迟不可预测
+
+3) 共享上下文降低 GPU context 切换开销 → 对"多进程小工作集"很有效
+   → 适合：同卡多副本推理、小模型多租户、训练与推理混部
+   → 不适合：对隔离有硬要求、单个 client 显存需求大的场景
+```
+
+**运维要点**：
+
+```bash
+# 启动 MPS 守护进程（通常需要 GPU 独占模式）
+nvidia-cuda-mps-control -d
+
+# client 通过环境变量发现守护进程
+CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps CUDA_MPS_LOG_DIRECTORY=/tmp/nvidia-log python -m vllm.entrypoints.openai.api_server ...
+
+# 限制某 client 的算力份额
+CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50 python -m vllm.entrypoints.openai.api_server ...
+```
+
+> 注意：MPS 需要独占模式（`nvidia-cuda-mps-control` 会要求把 GPU 切到 EXCLUSIVE_PROCESS），这会与 K8s device plugin 的默认分配方式冲突——需要在节点上做专门配置。
+
+### 5. vGPU / 软切分：HAMi 类方案
+
+软切分的思路是**在驱动与调度层做限额，不改硬件**：
+
+```yaml
+# HAMi 风格的资源申请（第 11 章的资源字段）
+resources:
+  limits:
+    nvidia.com/gpu: 1          # 1 张物理 GPU
+    nvidia.com/gpumem: 8000    # 限制 8GB 显存（MB）
+    nvidia.com/gpucores: 30    # 限制 30% 算力
+```
+
+```text
+优点：
+  ✅ 粒度任意（显存按 MB、算力按 %）
+  ✅ 变更轻（改资源声明即可，无需重置硬件布局）
+  ✅ 与 K8s 调度深度集成，天然支持超售
+  ✅ 覆盖多品牌（NVIDIA/昇腾/国产卡）
+
+代价：
+  ⚠️ 软隔离：显存限额靠驱动/库强制，租户可以绕过（直接分配更多显存）
+  ⚠️ 性能不可预期：一旦某租户超出限额，其余租户延迟显著恶化
+  ⚠️ 不解决"一个进程 OOM 打掉全部"的故障域问题
+  ⚠️ 超售比例需要靠统计控制，无法硬保证
+```
+
+**判定**：软切分适合**内部共享**（团队间、训练与推理混部）；**对外 SaaS 的强隔离场景应上 MIG 或独占**。
+
+### 6. 选型决策
+
+```text
+决策输入：
+  N = 租户数（或业务线数）
+  S = 单租户模型显存需求（含 KV 池）
+  B = 单租户是否需要硬隔离（合规要求 / 高价值客户）
+  T = 是否需要跨实例张量并行（模型是否大于单实例容量）
+
+决策树：
+  模型大于单卡容量（必须 TP/PP/EP）
+    → 不用 MIG、不用 MPS → 整卡或整机独占
+  模型能放进 MIG 实例
+    → 需要硬隔离 → MIG（profile 按 S 上取整）
+    → 不需要硬隔离、租户多且模型小 → 软切分或 MPS
+  同卡跑多个副本以提利用率（模型小、显存宽裕）
+    → MPS（吞吐优先）
+  跨业务线的集群级共享与超售
+    → 软切分（HAMi 类）+ 调度器配额
+```
+
+**典型矩阵**：
+
+| 场景 | 推荐 | 理由 |
+|---|---|---|
+| SaaS 多租户，7B 模型，几十租户 | **MIG 1g + INT4 量化** | 硬隔离 + 单卡多租户；量化是前提 |
+| 内部 5 个团队共用一批 A100 | 软切分（HAMi） | 粒度灵活、变更轻、无需重置布局 |
+| 同卡跑 4 个推理副本提利用率 | MPS | 上下文共享降低切换开销 |
+| 70B+ 独占租户 | 整卡/整机独占 | MIG 装不下，TP 需要完整互联域 |
+| 训练与推理错峰混部 | 软切分 + 优先级 | 弹性优先于隔离 |
+
+### 7. 与 K8s 调度的集成
+
+```text
+MIG 模式：
+  - 需要 MIG-aware 的 device plugin，把每个 MIG 实例暴露为独立资源
+    （形如 nvidia.com/mig-1g.10gb）
+  - 调度器按资源名选 profile → 但 profile 变了 = 节点布局变了
+    → 调度器必须把"节点 MIG 布局"视为节点属性，不能假设一个节点只有一种切法
+  - 布局变更需要重置 → 一次破坏性操作，需要与发布流程协同（见 /part4/model-release-canary）
+
+MPS 模式：
+  - 需要节点级守护进程 + 独占模式，与默认 device plugin 分配方式冲突
+  - 实务上通常按节点打标签，整节点走一种策略（"这个节点跑 MPS 池，那个节点跑独占"）
+
+软切分：
+  - 自定义 device plugin 直接暴露显存/算力自定义资源
+  - 与标准 device plugin 的 `nvidia.com/gpu: 1` 语义不同 → 需要配额与超售策略配套
+```
+
+### 8. 陷阱清单
+
+| 陷阱 | 表现 | 处置 |
+|---|---|---|
+| MIG 1g 实例跑 FP16 大模型 | OOM 起不来 | 量化是前提；按 1g profile 的显存上取整选模型 |
+| 频繁调整 MIG profile | 每次都销毁重建实例，影响在线服务 | profile 变更纳入发布流程；用多 profile 组合应对多规格 |
+| 用 MIG 做 TP | 跨实例无法张量并行 | MIG 实例只跑完整模型 |
+| MPS client 显存不设限 | 一个 client 吃满，其余 OOM | 每个 client 显式限制分配 + 监控；必要时改用 MIG |
+| MIG 与 MPS 同时启用 | 互斥，配置冲突 | 二选一 |
+| 软切分当硬隔离用 | 合规风险 | 对外服务用 MIG/独占；软切分仅内部 |
+| 以为 MIG 实例能用满 NVLink 带宽 | TP 不可用，跨实例 P2P 受限 | 按单机能力规划 MIG 方案 |
+| MPS 与 K8s device plugin 冲突 | 调度异常 | 节点级打标签，整节点统一策略 |
+| 忽略 profile 碎片 | 整卡利用率上不去 | 用组合 profile；预留 `7g` 整机 profile 给大模型 |
+
+## 配置与命令参考
+
+```bash
+# 查看 MIG 状态与 profile
+nvidia-smi mig -lgip                       # 列出可用 profile
+nvidia-smi mig -Cgi 1g.10gb                # 创建 MIG 实例
+nvidia-smi mig -dgi MIG/1g.10gb/0/0        # 销毁实例
+nvidia-smi mig -Lgi                       # 查看当前布局
+
+# 客户端视角：MIG 实例看起来就是一张独立 GPU
+nvidia-smi -L                             # 查看 MIG 设备名
+CUDA_VISIBLE_DEVICES=MIG-1g.10gb/0 python -m vllm.entrypoints.openai.api_server --model <model>
+
+# MPS
+nvidia-cuda-mps-control -d                # 启动守护进程
+CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50 ...  # 限制单 client 算力份额
+```
+
+| 方案 | K8s 资源形态 | 变更成本 | 隔离强度 |
+|---|---|---|---|
+| MIG | `nvidia.com/mig-<profile>` | 高（需重置布局） | 强 |
+| MPS | `nvidia.com/gpu`（节点级配置） | 低 | 弱 |
+| 软切分 | `nvidia.com/gpu` + `nvidia.com/gpumem` + `nvidia.com/gpucores` | 低 | 弱（软） |
+| 独占 | `nvidia.com/gpu` | — | 最强 |
+
+## 使用示例：切分方案测算
+
+```python
+GIB = 1024 ** 3
+
+
+def mig_capacity(card_gib, mig_profile_gib, model_gib, kv_gib_per_seq,
+                 seqs=8, quant="fp16", overhead_gib=2.0):
+    """一个 MIG 实例能否装下「模型 + KV 池」，以及单卡能切几个这样的实例"""
+    usable = mig_profile_gib - overhead_gib
+    fits = (model_gib + kv_gib_per_seq * seqs) <= usable
+    instances = int(card_gib // mig_profile_gib)
+    return dict(profile_gib=mig_profile_gib, fits=fits,
+                instances_per_card=instances,
+                tenant_capacity_per_card=instances if fits else 0)
+
+
+# H100 80GB：1g.10gb profile，7B INT4（约 4GB）+ 每序列 0.1GB KV × 8
+print(mig_capacity(80, 10, 4.0, 0.1, seqs=8))
+# → {'profile_gib': 10, 'fits': True, 'instances_per_card': 8, 'tenant_capacity_per_card': 8}
+#   8 个实例 × 8 并发 = 单卡 64 并发（对比整卡独占：约 8–16 并发）
+
+# H100 80GB：同一 profile 想跑 FP16 7B（14GB）→ 装不下
+print(mig_capacity(80, 10, 14.0, 0.1, seqs=8))
+# → fits=False → 必须换 1g.20gb 及以上 profile，或先量化
+
+
+def soft_partition_budget(card_gib, tenants, reserve_ratio=0.15):
+    """软切分：按显存均分给 N 个租户（无硬保证）"""
+    usable = card_gib * (1 - reserve_ratio)
+    per_tenant = usable / tenants
+    return dict(per_tenant_gib=round(per_tenant, 1),
+                note="软限额，无硬隔离；单租户仍需为 KV 池留出峰值空间")
+
+
+print(soft_partition_budget(80, 8))
+# → 每租户约 8.5 GiB（软切分），但一个租户超用会拖慢其余 7 个
+```
+
+## 小结
+
+GPU 共享的三种原语，本质是**隔离强度与灵活性的取舍**：
+
+```text
+MIG   —— 硬件给隔离，代价是僵硬（固定 profile、变更需重置、不能 TP）
+MPS   —— 软件省上下文开销，代价是没有隔离（显存共享、延迟抖动）
+软切分 —— 调度层最灵活，代价是隔离只是约定而非保证
+
+给多租户 MaaS 的实践答案：
+  对外服务 + 模型小 + 租户多 → MIG + 量化（硬隔离的前提是量化让模型装得下）
+  内部共享 / 混部 / 超售    → 软切分（HAMi 类）
+  同卡多副本提利用率        → MPS
+  大模型独占                → 整卡/整机
+
+判断顺序永远是：先问"故障域要多大"，再问"利用率要多高"。
+```
+
+## 参考资料
+
+- [NVIDIA Multi-Instance GPU (MIG) User Guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/index.html)
+- [NVIDIA Multi-Instance GPU User Guide: Supported MIG Profiles](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html)
+- [NVIDIA CUDA Multi-Process Service](https://docs.nvidia.com/deploy/mps/index.html)
+- [HAMi 项目](https://github.com/Project-HAMi/HAMi)
