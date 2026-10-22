@@ -1,10 +1,10 @@
 ---
 title: 第 1 章 · 现代大模型架构全景
-description: Dense 基线、MoE、MLA、稀疏注意力与 MTP 的原理，以及当代架构的推理成本对比。
+description: Dense 基线、MoE、MLA、稀疏注意力、混合线性注意力与扩散模型的原理，以及当代架构的推理成本对比。
 sidebar_position: 1.1
 ---
 
-# 第 1 章 现代大模型架构全景
+# 第 1 章：现代大模型架构全景
 
 ## 功能概述
 
@@ -13,6 +13,18 @@ sidebar_position: 1.1
 - **产出**：能够阅读任一开源模型的技术报告，并快速判断其推理成本结构与适配的部署形态。
 
 ## 核心内容
+
+### 1.0 三条轴：理解任何新模型的第一框架
+
+2026 年的模型架构不再是"Transformer 的一种变体"，而是**三条独立轴上的组合**。读任何技术报告，先把这三条轴定位清楚，部署形态基本就定了。
+
+| 轴 | 取值 | 直接决定 |
+|---|---|---|
+| **记忆形态** | 增长的 KV Cache（Softmax 注意力）/ 固定大小递归状态（线性注意力）/ 两者混合 | 显存账本、并发上限、前缀缓存形态 |
+| **激活形态** | Dense / MoE | 算力需求、专家并行策略、负载均衡难度 |
+| **生成形态** | 自回归（逐 token）/ 扩散（并行去噪） | 调度语义、指标口径、投机解码是否适用 |
+
+三条轴互相正交。下面的章节按"记忆形态 → 激活形态 → 生成形态"展开，第 5 章与两个深挖篇分别处理记忆形态的新变体与生成形态的新变体。
 
 ### 1.1 Dense 架构基线
 
@@ -30,6 +42,11 @@ Llama 式解码器的标准组件：
 - **共享专家**：始终激活，承载通用知识，避免路由专家重复学习公共模式；
 - 稀疏性本质：总参数决定显存，激活参数决定计算——这是 MoE "省算力不省显存"的根源。
 
+**推理视角的两个陷阱**：
+
+1. MoE 的"算力省"是相对的。decode 阶段仍然要把**激活的那几个专家**的权重从显存读出来，权重读取量由激活参数量决定，不由总参数量决定。MoE 真正省下的是**算力（FLOPs）**，不是**带宽**——而 decode 是带宽瓶颈。**这就是"MoE 在高并发 decode 下优势缩水"的原因**（见第 9 章 EP 度与 batch 的定量关系）。
+2. 专家负载不均会直接变成 GPU 利用率不均，进而变成 ITL 抖动。EPLB 就是为这件事存在的（第 9 章）。
+
 ### 1.3 DeepSeekMoE
 
 - 256 个细粒度路由专家 + 1 个共享专家，每 token 激活 8 个路由专家；
@@ -40,8 +57,10 @@ Llama 式解码器的标准组件：
 
 - 将 KV 投影到低秩潜空间，推理时只缓存压缩后的潜向量，用时重构完整 K/V；
 - 配合解耦 RoPE（位置信息单独一路，不破坏潜空间压缩）；
-- 效果：相比 MHA，KV Cache 大幅下降（公开数据显示每 token 缓存量从百字节级降至约 8.5B 量级，具体以模型技术报告为准）；
+- 效果：相比 MHA，KV Cache 大幅下降。DeepSeek-V3 的公开口径是**每 token 70 KB**，而同为 70B 量级的 GQA 模型是 320 KB（按模型配置推算，见[第 2 章](/part1/prefill-and-decode)的显存账本表）；
 - 推理视角：MLA 用计算换显存，特别利好长上下文与高并发 decode。
+
+**MLA 的隐藏成本**：解耦 RoPE 意味着位置信息要单独走一路，attention kernel 需要同时处理"潜空间部分"和"位置部分"，backend 选择比 GQA 复杂（`FlashMLA` 等专用 kernel 因此出现）。换句话说，MLA 省的是显存，付出的是 kernel 复杂度与部分计算。
 
 ### 1.5 位置编码家族
 
@@ -54,29 +73,60 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 - **MoBA**（Moonshot）：块级路由的稀疏注意力；
 - **DSA**：NSA 的生产化演进（DeepSeek-V3.2-Exp 起采用）。
 
-### 1.7 多 Token 预测（MTP）
+关键认知：**可训练稀疏**（训练时就稀疏）优于**事后稀疏**（推理时裁剪已训练好的全注意力模型），后者有训练-推理失配。
+
+稀疏化减少的是"参与计算的 token 数"，**不减少 KV 存储**——稀疏注意力模型依然要为所有 token 存 KV。这是稀疏路线与线性注意力路线的根本差别（见 1.7）。
+
+### 1.7 混合线性注意力：把 KV Cache 换成固定大小的状态
+
+线性注意力用**固定大小的递归状态矩阵**概括历史，序列再长状态大小也不变。与稀疏注意力相反，它减的是**存储**而不是计算。
+
+| 方案 | 机制 | 推理侧后果 |
+|---|---|---|
+| **Gated DeltaNet（GDN）** | delta rule + 标量遗忘门 | 状态 O(1)；前缀缓存需要额外存状态检查点 |
+| **KDA** | GDN 的遗忘门按通道对角化 | 同上，压缩空间更大 |
+| **Qwen3-Next** | 3:1 混合（GDN : 全注意力），48 层 | KV 每 token 仅为全注意力的 1/4；原生 262k 上下文 |
+| **Kimi Linear** | 3:1 混合（KDA : MLA），48B / 激活 3B | 官方口径：KV 用量最多降 75%，1M 上下文解码吞吐最高 6× |
+
+详见[深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention)。
+
+### 1.8 多 Token 预测（MTP）
 
 训练时预测后续多个 token；推理时 MTP 头可直接作为投机解码的 draft，架构与推理优化协同设计的典范。
 
-### 1.8 当代架构横向对比
+### 1.9 扩散模型：把"逐 token"换成"并行去噪"
+
+掩码扩散语言模型（dLLM）不用自回归：它从"响应全 mask"出发，迭代预测多个位置并把低置信度的重新 mask，直到全部确定。
+
+- **代表模型**：LLaDA（8B）、LLaDA2.0（100B / 16B）、LLaDA2.1（Mini 16B / Flash 100B）、Dream 7B、Mercury（商业化）；
+- **收益**：前向次数从"约等于输出长度"降到"约等于输出长度的固定比例"，官方口径下吞吐可达数百至上千 token/s；
+- **代价**：每步更贵（双向注意力覆盖全序列）+ 未定稿位置反复重算，且批处理、指标口径、投机解码、结构化输出的语义全部要重写。
+
+详见[深挖 · 扩散语言模型（dLLM）推理](/part1/diffusion-llm-inference)。
+
+### 1.10 当代架构横向对比
 
 | 模型 | 架构 | 总参数 / 激活 | 注意力 | 专家结构 |
 |---|---|---|---|---|
 | Llama 3.1 405B | Dense | 405B / 405B | GQA | — |
 | Qwen3 系列 | Dense + MoE 变体 | 0.6B–235B | GQA | MoE 版含共享专家 |
+| Qwen3-Next-80B-A3B | MoE + 混合注意力 | 80B / 3.9B | GDN + Gated Attention 3:1 | 512 专家选 10 + 1 共享 |
 | DeepSeek-V3 / R1 | MoE | 671B / 37B | MLA | 256 路由 + 1 共享，top-8 |
 | Kimi K2 | MoE | 约 1T / 32B | MLA | 384 专家，top-8 |
+| Kimi Linear-48B-A3B | MoE + 混合注意力 | 48B / 3B | KDA + MLA 3:1 | — |
 | GPT-OSS 120B | MoE | 120B / 约 5B+ | GQA | 细粒度专家 |
+| LLaDA 2.0 | 扩散（非自回归） | 100B / 16B | 双向注意力 | — |
 
 > 数据以各模型官方技术报告为准；本表仅用于建立量级直觉。
 
-### 1.9 模型品类谱系：不止"会生成文本"这一种
+### 1.11 模型品类谱系：不止"会生成文本"这一种
 
 上面的对比都是**生成式**模型。但 MaaS 平台要服务的是一整类模型，它们的推理特性差异极大：
 
 | 品类 | 典型模型 | 推理形态 | KV Cache | 关键指标 |
 |---|---|---|---|---|
 | **生成式（chat）** | Llama / Qwen / DeepSeek / GPT-OSS | prefill + decode | ✅ 有 | TTFT / ITL / goodput |
+| **扩散生成式** | LLaDA / Dream / Mercury | 并行去噪 | ⚠️ 语义改变 | 吞吐 / 端到端延迟 |
 | **嵌入（embedding）** | BGE / E5 / GTE | 单次前向（pooling） | ❌ 无 | queries/s、P99 端到端 |
 | **重排（rerank）** | BGE-reranker / Cohere rerank | 逐对前向（cross-encoder） | ❌ 无 | 候选数 K 决定成本 |
 | **分类 / 奖励** | 奖励模型、情感/安全分类器 | 单次前向 | ❌ 无 | 准确率 / 延迟 |
@@ -100,7 +150,11 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 | MoE | 显存大、算力省，专家负载不均 | 专家并行（EP）+ 负载均衡 |
 | MLA | KV Cache 小 | 更大 batch、更长上下文 |
 | GQA | KV Cache 中等 | 标准 TP/DP 即可 |
-| 稀疏注意力 | 长上下文计算下降 | 依赖 kernel 实现成熟度 |
+| 稀疏注意力 | 长上下文计算下降，**KV 存储不变** | 依赖 kernel 实现成熟度 |
+| 混合线性注意力 | 状态 O(1)，KV 系数小 | 长上下文优先；需处理状态检查点 |
+| 扩散生成 | 前向次数少但单步更贵 | 独立模型品类、独立容量口径 |
+
+**决策顺序建议**：先定"记忆形态"（决定显存账本）→ 再定"激活形态"（决定并行策略）→ 最后定"生成形态"（决定调度与指标）。反过来先选引擎、再想架构，很容易做出"为了跑得动而降级模型"的技术债决策。
 
 ## 使用示例：从零实现微型 GQA + MoE 路由
 
@@ -161,9 +215,11 @@ print(MiniGQA(512, num_heads=8, num_kv_heads=2)(x).shape)   # torch.Size([2, 16,
 print(MiniMoE(512, num_experts=8, top_k=2)(x).shape)        # torch.Size([2, 16, 512])
 ```
 
+**应该看到什么**：两个 `torch.Size([2, 16, 512])`，即输入输出形状不变。注意这段 MoE 实现是**教学版**（逐专家循环），生产里要换成 GroupGEMM——见[深挖 · 推理 Kernel 优化](/part2/kernel-deep-dive)。
+
 ## 小结
 
-架构是推理成本的第一因。Dense 看权重带宽，MoE 看专家分布与负载，MLA 看 KV 压缩率，稀疏注意力看 kernel 成熟度——后续每一章的优化，都是在这些约束下腾挪。
+架构是推理成本的第一因。Dense 看权重带宽，MoE 看专家分布与负载，MLA 看 KV 压缩率，稀疏注意力看 kernel 成熟度，混合线性注意力看状态检查点，扩散模型看调度语义——后续每一章的优化，都是在这些约束下腾挪。
 
 ## 参考资料
 
@@ -171,3 +227,5 @@ print(MiniMoE(512, num_experts=8, top_k=2)(x).shape)        # torch.Size([2, 16,
 - [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
 - [Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention](https://arxiv.org/abs/2502.11089)
 - [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)
+- [Kimi Linear: An Expressive, Efficient Attention Architecture](https://arxiv.org/abs/2510.26692)
+- [Large Language Diffusion Models (LLaDA)](https://arxiv.org/abs/2502.09992)

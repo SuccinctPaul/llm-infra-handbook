@@ -1,10 +1,10 @@
 ---
-title: 故障排查案例库
+title: 延伸 · 故障排查案例库
 description: 按症状索引的生产故障库：现象、定位命令、根因、修复与预防措施。
 sidebar_position: 3.9
 ---
 
-# 故障排查案例库
+# 延伸 · 故障排查案例库
 
 > 使用方式：先按症状查索引表，再按案例执行定位命令。所有命令以实际环境为准。
 
@@ -39,7 +39,7 @@ sidebar_position: 3.9
 
 **定位**：
 
-```promql
+```text
 num_requests_waiting                     # 排队是否堆积
 histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))
 sum(rate(gpu_prefix_cache_hits_total[5m])) / (sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])))

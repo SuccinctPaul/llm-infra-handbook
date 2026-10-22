@@ -6,14 +6,16 @@
   "description": "云端大模型推理手册：从模型原理到 MaaS 平台",
   "scripts": {
     "dev": "vocs dev",
-    "build": "vocs build",
+    "build": "node scripts/validate.mjs && vocs build",
     "preview": "vocs preview",
     "check": "node scripts/validate.mjs",
     "check:json": "node scripts/validate.mjs --json",
     "check:strict": "node scripts/validate.mjs --strict",
     "new": "node scripts/new-page.mjs",
-    "sync-nav": "node scripts/sync-sidebar.mjs --check",
-    "stats": "node scripts/stats.mjs"
+    "sync-nav": "node scripts/sync-sidebar.mjs",
+    "stats": "node scripts/stats.mjs",
+    "check:baseline": "node scripts/validate.mjs --write-baseline",
+    "teeth": "node scripts/selftest.mjs"
   },
   "dependencies": {
     "react": "~19.3.0",

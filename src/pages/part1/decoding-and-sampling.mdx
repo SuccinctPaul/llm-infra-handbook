@@ -1,16 +1,16 @@
 ---
 title: 第 4 章 · 解码、采样与结构化输出
-description: 采样策略、投机解码（EAGLE/Medusa/n-gram/MTP）与约束解码的原理与配置。
+description: 采样策略、投机解码（EAGLE/Medusa/n-gram/MTP）、约束解码与推理模型思考预算的原理与配置。
 sidebar_position: 1.4
 ---
 
-# 第 4 章 解码、采样与结构化输出
+# 第 4 章：解码、采样与结构化输出
 
 ## 功能概述
 
-- **定位**：解码阶段决定"每个 token 怎么产生"。本章覆盖采样策略、投机解码与约束解码三类技术。
+- **定位**：解码阶段决定"每个 token 怎么产生"。本章覆盖采样策略、投机解码、约束解码与推理模型的思考预算四类技术。
 - **前置知识**：第 2 章。
-- **产出**：能为不同业务场景选择采样参数，理解投机解码的收益边界，会启用结构化输出。
+- **产出**：能为不同业务场景选择采样参数，理解投机解码的收益边界，会启用结构化输出，能为推理模型设定正确的 SLO 与预算。
 
 ## 核心内容
 
@@ -26,12 +26,34 @@ sidebar_position: 1.4
 
 推理引擎视角：temperature=0 时走贪心路径，可复用前缀缓存；高温+随机性会降低缓存命中。
 
+**参数之间会互相盖过**，这是最常见的调参困惑来源：
+
+| 组合 | 实际效果 | 说明 |
+|---|---|---|
+| `temperature=0` + 任何 top_k/top_p | 只有贪心 | 温度为 0 时截断参数不起作用 |
+| `temperature` 高 + `top_p` 高 | 几乎纯采样 | 两个旋钮同时放开，质量不可控 |
+| `temperature` 低 + `top_p` 紧 | 接近贪心但不完全确定 | 分类/抽取类任务的常用组合 |
+| `min_p` + `top_p` 同时开 | min_p 生效 | 两者语义部分重叠，建议只用一个 |
+
+**建议**：只调一个旋钮。业务要"稳定"就调低温度；要"多样"就调高温度并放宽 top_p，不要同时动。
+
 ### 4.2 投机解码
 
 - 框架：小模型（draft）快速生成 k 个候选 token，大模型（target）**一次前向并行验证**，接受匹配的前缀；
-- 变体：独立 draft 模型、**EAGLE / EAGLE-3**（特征级自回归草稿头）、**Medusa**（多头并行解码）、**n-gram / prompt lookup**（无需训练的检索式草稿）、**MTP**（模型自带多 token 头，DeepSeek 路线）；
 - 收益来源：验证是并行计算，把 memory-bound 的串行 decode 部分转成 batch 计算；
 - 边界：接受率低时白验证；与 chunked prefill 的兼容性因引擎和算法而异（生产上前需实测）。
+
+变体对比：
+
+| 变体 | 草稿来源 | 训练成本 | 典型场景 |
+|---|---|---|---|
+| 独立 draft 模型 | 另一个小模型 | 需额外维护 | 通用 |
+| **EAGLE / EAGLE-3** | target 的隐层特征 | 需训练草稿头 | 通用，质量最好 |
+| **Medusa** | target 上挂多个解码头 | 需训练 | 通用 |
+| **n-gram / prompt lookup** | 从输入里检索 | 零训练 | 摘要、抽取、代码补全（输出与输入高度重合） |
+| **MTP** | 模型自带的草稿头 | 训练时自带 | DeepSeek 路线，天生对齐 |
+
+判据与推导见[深挖 · 投机解码的数学](/part1/spec-decoding-math)。
 
 ### 4.3 约束解码（结构化输出）
 
@@ -39,9 +61,46 @@ sidebar_position: 1.4
 - 实现：xgrammar（SGLang/vLLM 常用后端）、outlines、llguidance；
 - 工程细节：schema 首次编译有开销，应复用 schema；强制字段前置于推理字段可能损害质量。
 
+**三条生产经验**：
+
+1. **编译成本要摊平**。schema → 有限状态机的编译不是免费的，同一 schema 的重复请求应命中编译缓存，否则高 QPS 下会成为 CPU 瓶颈。
+2. **约束的是形状，不是语义**。JSON Schema 保证"格式合法"，不保证"内容对"。质量评估要分开做（见[延伸 · 推理评测与质量闭环](/part4/eval-quality-loop)）。
+3. **约束会伤质量**。可用字段越多、schema 越复杂，模型被约束带偏的概率越高。**能不用约束就不用**——先用 prompt 要求格式，解析失败率超阈值再上约束。
+
 ### 4.4 早停与动态深度
 
 按置信度提前退出层数或终止生成，属于质量-延迟的细粒度权衡，生产中使用率低，适合作为优化储备。
+
+### 4.5 推理模型与思考预算【前沿】
+
+带"思考"的模型（reasoning model）在输出正式答案前先生成一段**思考 token**。这对服务侧是三个具体变化：
+
+**变化一：TTFT 的含义变了。**
+
+```text
+普通模型：TTFT ≈ 排队 + prefill
+推理模型：TTFT ≈ 排队 + prefill + 思考阶段（可能几十秒）
+```
+
+用户在前几十秒里看不到任何内容。**如果把推理模型和普通模型放在同一个 SLO 门槛下，推理模型会 100% 违约**。必须为推理请求单列 SLO 目标，或在产品侧区分"首字延迟"与"首答延迟"两个指标。
+
+**变化二：思考 token 计入输出 token，且成本更高。**
+
+- 计量上思考 token 计入输出 token（OpenAI 的 `usage.completion_tokens_details.reasoning_tokens` 会单独报出）；
+- 计费上通常与输出同价——**这意味着"更聪明的模型 + 同一个预算"可能直接击穿成本模型**；
+- 容量规划上要按"实际生成的 token 数"而不是"用户看到的 token 数"算并发。
+
+**变化三：思考预算必须可控。**
+
+| 机制 | 作用 | 工程含义 |
+|---|---|---|
+| 思考强度等级（各家模型档位不同） | 在少量到大量思考之间取舍 | 作为**请求级参数**暴露给业务 |
+| 思考 token 预算上限 | 给思考阶段设硬上限 | 上限必须能兜住，否则长尾请求击穿 SLO |
+| 强制思考 / 关闭思考 | 是否进入思考阶段 | 简单任务走关闭路径，省钱 |
+
+**平台的正确做法**：把"思考预算"当成一个**可路由的变量**。简单请求路由到低预算甚至关思考的模型/档位，复杂请求才给高预算——这比全局调参有效得多。路由判据可以是任务分类、难度预测，或先试低预算、失败再升级（级联策略）。详见[延伸 · 多模型路由与级联推理](/part3/model-routing-and-cascade)。
+
+**与投机解码的交互**：思考阶段的 token 分布更"尖锐"（模型在推理时置信度通常更高），因此**接受率往往比普通场景更高**，投机解码在推理模型上更划算。这是一个容易被忽略的正向交互。
 
 ## 配置与命令参考
 
@@ -49,6 +108,7 @@ sidebar_position: 1.4
 |---|---|---|
 | vLLM | 结构化输出 | 请求级 `response_format`；后端 `--structured-outputs-config` |
 | vLLM | 投机解码 | `--speculative-config`（方法、草稿 token 数等） |
+| vLLM | 思考预算 | 引擎侧的多轮思考与预算参数（以官方文档为准） |
 | SGLang | 结构化输出 | `--grammar-backend xgrammar`，请求级 `json=` / `regex=` |
 | SGLang | 投机解码 | `--speculative-algorithm eagle3` / `ngram` |
 
@@ -83,12 +143,15 @@ python -m sglang.launch_server --model-path Qwen/Qwen2.5-7B-Instruct \
   --grammar-backend xgrammar --port 30000
 ```
 
+**应该看到什么**：响应中的 `content` 是可直接 `json.loads` 的字符串，且 `finish_reason` 为 `stop`（不是 `length`）。若返回 422，说明 schema 与当前后端不兼容或约束无法满足——先放宽 schema 再查引擎版本（见[延伸 · 故障排查案例库](/part3/troubleshooting)）。
+
 ## 小结
 
-采样决定质量分布，投机解码决定延迟下限，约束解码决定可用性上限。三者都不改变模型权重，却直接改变用户体验与系统成本。
+采样决定质量分布，投机解码决定延迟下限，约束解码决定可用性上限，思考预算决定延迟上界与成本。四者都不改变模型权重，却直接改变用户体验与系统成本。推理模型的出现让最后这一条尤其重要：**延迟上界从"由用户自己控制输出长度"变成了"由平台控制思考预算"**。
 
 ## 参考资料
 
 - [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192)
 - [EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty](https://arxiv.org/abs/2401.15077)
 - [XGrammar](https://github.com/mlc-ai/xgrammar)
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)

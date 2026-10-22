@@ -4,22 +4,39 @@ description: PagedAttention 分页管理、Continuous Batching、Prefix Caching 
 sidebar_position: 1.3
 ---
 
-# 第 3 章 KV Cache 内存管理：PagedAttention 与 RadixAttention
+# 第 3 章：KV Cache 内存管理：PagedAttention 与 RadixAttention
 
 ## 功能概述
 
 - **定位**：KV Cache 管理是推理服务的基础原理，不是硬件特性。本章解释显存如何从"按请求预留"演进为"按块分页"，再到"跨请求复用"。
 - **前置知识**：第 2 章（两阶段与显存账本）。
-- **产出**：理解 block/block table/LRU 的设计，能解释 vLLM 与 SGLang 内存管理的本质差异。
+- **产出**：理解 block / block table / LRU 的设计，能解释 vLLM 与 SGLang 内存管理的本质差异，会设计并测量前缀缓存命中率。
 
 ## 核心内容
 
-### 3.1 PagedAttention
+### 3.1 从"预留"到"分页"
 
-- 操作系统的虚拟内存思想移植到 KV Cache：每个序列的逻辑 token 序列映射到不连续的物理 block；
+早期引擎按**最大序列长度**给每个请求预留一段连续显存：
+
+```text
+请求 A  实际 200 token / 预留 2048 token  → 内部碎片 90%
+请求 B  实际 1800 token / 预留 2048 token → 内部碎片 12%
+```
+
+两个问题：① 内部碎片——按最大值预留，短请求浪费；② 外部碎片——长短请求混排时，空闲的连续大块无法被小请求利用，只能留在池里等"刚好合适的"请求。
+
+PagedAttention 的做法来自操作系统的虚拟内存：**按固定大小切块，逻辑上连续、物理上离散**。
+
+```text
+序列 A（7 个 block）→ 物理块 [12, 3, 40, 7, 88, 21, 5]
+序列 B（2 个 block）→ 物理块 [3, 40]（与 A 共享前缀块，引用计数 +1）
+```
+
 - **block table**：类比页表，记录逻辑块到物理块的映射；
-- 收益：消除内部碎片（预留过量）与外部碎片（预留不足），显存利用率大幅提升，同显存下并发更高；
-- 代价：间接寻址、kernel 需支持非连续访存（FlashAttention 的 paged 变体）。
+- **收益**：内部碎片被压到"半个 block"以内，外部碎片基本消失；
+- **代价**：间接寻址带来一次额外查表，kernel 必须支持非连续访存（FlashAttention 的 paged 变体）。
+
+**收益的量级**：把"预留 2048 装 200 token"改成"按 16 token 分块"，内部碎片上界从 92% 降到 0.4%。这是"用一点算力换一堆显存"的典型交易。
 
 ### 3.2 Continuous Batching
 
@@ -27,20 +44,74 @@ sidebar_position: 1.3
 - iteration-level 调度：每一步都可以插入新请求、移除已完成请求，GPU 不空转；
 - 与 PagedAttention 是天然搭档：动态进出要求显存可随时分配与回收。
 
+```text
+静态批处理：      [A,B,C,D] ──────────► 全部结束（A 先算完也要等 D）
+连续批处理：      [A,B,C,D] → [B,C,D,E] → [C,D,E,F] → ...
+                  每一步都能换人
+```
+
+**这是本书第一次出现"吞吐与延迟的交换"**：静态批处理延迟稳定但浪费卡；连续批处理用尾延迟换吞吐。
+
 ### 3.3 Prefix Caching
 
-- 按块哈希 + LRU：相同前缀（系统提示、few-shot 模板、多轮历史）只算一次；
-- vLLM V1 将开销压到极致：即使 0% 命中率，吞吐损失也接近零；
-- 路由层联动：缓存是**实例局部**的，请求路由到错误的副本会导致命中率崩塌（第 13 章）。
+按块哈希 + LRU：相同前缀（系统提示、few-shot 模板、多轮历史）只算一次。
+
+工程细节决定了它能不能上线：
+
+| 环节 | 做法 | 坑 |
+|---|---|---|
+| 块哈希 | 对块内 token id 序列做哈希，与前一块哈希链接（链式哈希） | 只哈希本块会撞前缀不同但内容相同的块 |
+| 哈希粒度 | 至少 16 token 对齐 | 粒度太细 → 哈希计算开销占比上升 |
+| 命中判定 | 逐块比对哈希，命中部分直接复用 | 中途有一块不同 → 之后全部失效 |
+| 淘汰 | LRU（vLLM V1）/ 递归树 LRU（SGLang） | 无淘汰策略会让 KV 池被"只写一次"的请求占满 |
+| 共享块 | 引用计数，最后一个持有者释放时才回收 | 引用计数错了会提前释放（读到脏数据）或泄漏 |
+
+vLLM V1 将开销压到极致：即使 0% 命中率，吞吐损失也接近零。**这是"可以默认开启"的前提**。
+
+路由层联动：缓存是**实例局部**的，请求路由到错误的副本会导致命中率崩塌（第 13 章）。
 
 ### 3.4 RadixAttention（SGLang）
 
+与 PagedAttention 的差异不在"是否分页"，而在**前缀的组织方式**：
+
+| 维度 | vLLM（块哈希 + LRU） | SGLang（基数树） |
+|---|---|---|
+| 组织 | 哈希表：块 → 物理位置 | 基数树：token 序列前缀 → 节点 |
+| 匹配 | 逐块哈希比对 | 从根沿 token 逐个下行，最长公共前缀即命中 |
+| 共享 | 块级共享（哈希相同即共享） | 树节点级共享，天然支持"部分前缀 + 不同后缀" |
+| 调度 | 与调度解耦 | cache-aware：优先调度命中长的请求 |
+| 淘汰 | LRU | 递归 LRU（子树整体淘汰） |
+
 - 已结束请求的 KV Cache 不丢弃，按 token 序列组织成基数树；
 - 新请求匹配最长前缀，只计算剩余部分；
-- cache-aware 调度：优先调度命中长的请求，提高整体命中率；
-- 命中率数据（公开基准）：few-shot 85–95%、多轮对话 70–90%、agent 工作流 80–95%、唯一短 prompt 约 0%。
+- cache-aware 调度：优先调度命中长的请求，提高整体命中率。
 
-### 3.5 KV Cache 分层总览
+**基数树的代价**：树的查找与分裂/合并有 CPU 开销；块哈希法是 O(1) 查表。两者取舍的本质是"CPU 换命中率"。
+
+### 3.5 命中率：怎么测、怎么读
+
+公开基准给出的量级（来源为 SGLang 论文与公开测评，口径为对应负载形态下的前缀重复率）：
+
+| 负载形态 | 典型命中率 |
+|---|---|
+| few-shot（固定示例前缀） | 85–95% |
+| 多轮对话 | 70–90% |
+| agent 工作流（固定工具描述 + 骨架） | 80–95% |
+| 唯一短 prompt | 约 0% |
+
+**测量方法**（不要只看引擎自报的数字）：
+
+```text
+1. 在网关侧记录每个请求的输入 token 数与渲染后的前缀哈希
+2. 对照引擎的缓存统计：vLLM 暴露 prefix cache hit rate / 查询命中次数
+3. 用网关侧的前缀重复率做交叉验证：
+   理论命中率 ≈ 1 − (不同前缀的 token 数 / 总输入 token 数)
+4. 两边差异大 → 说明路由把请求打散到了不同副本（前缀亲和没生效）
+```
+
+**第 4 步是最有价值的诊断**：它把"缓存没生效"拆成了"前缀本来就不重复"与"路由把缓存打散了"两种完全不同的根因。
+
+### 3.6 KV Cache 分层总览
 
 ```text
 L0 VRAM（最快最贵） → L1 Host DRAM → L2 SSD/NVMe → L3 网络存储（Redis / 对象存储）
@@ -48,11 +119,21 @@ L0 VRAM（最快最贵） → L1 Host DRAM → L2 SSD/NVMe → L3 网络存储�
 
 分层是平台层（第 14 章）的主题，这里建立直觉：越往下容量越大、带宽越低、每 GB 成本越低。
 
-### 3.6 抢占与恢复
+一个常被忽略的中间层是 **Host DRAM**：它比 SSD 快两个数量级、比 VRAM 便宜两个数量级，是"把 KV 从显存挪出去"的最优下一站（见[第 14 章](/part3/kv-cache-infra)）。
+
+### 3.7 抢占与恢复
 
 - 显存不足时的两种策略：**recompute**（丢弃 KV 重算）vs **swap**（换出到 CPU）；
 - vLLM V1 默认 recompute——分页让重算的代价低于交换的搬移成本；
 - 抢占频率是重要的监控指标（频繁抢占说明容量规划失衡）。
+
+判断该用哪个：
+
+| 条件 | 倾向 |
+|---|---|
+| 序列长、prefill 昂贵 | recompute 成本高 → 倾向 swap |
+| 序列短、swap 带宽够 | swap 更划算 |
+| 换出-换入抖动频繁 | 说明 pool 太小，先扩 pool 再调策略 |
 
 ## 配置与命令参考
 
@@ -68,6 +149,14 @@ L0 VRAM（最快最贵） → L1 Host DRAM → L2 SSD/NVMe → L3 网络存储�
 | SGLang | `--enable-hierarchical-cache` | 淘汰的 KV 溢写主机内存 |
 | SGLang | `--page-size` | 页大小（token 数） |
 | SGLang | `--schedule-policy lpm` | 最长前缀优先调度 |
+
+### block size 怎么选
+
+| 取值 | 优点 | 缺点 |
+|---|---|---|
+| 小（如 8–16 token） | 碎片少、短请求友好 | 块数量多 → block table 大、哈希计算与间接寻址开销上升 |
+| 大（如 128–256 token） | 查表开销小、kernel 访存连续 | 短请求浪费、抢占粒度粗 |
+| 默认 | — | **改它之前先确认是不是特化 kernel 的前提**（见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)） |
 
 ## 使用示例：从零实现 mini PagedAttention 块分配器
 
@@ -99,12 +188,14 @@ seq = alloc.allocate(100)      # 100 token → 7 个 block（可来自不连续�
 print(len(seq), alloc.refcnt[seq[0]])  # 7 1
 ```
 
+**应该看到什么**：输出 `7 1`——100 token 占 7 个 block（最后一个 block 只用了 4 个位置，这就是残留的内部碎片，上界为 block_size−1），且引用计数为 1。
+
 ## 小结
 
 PagedAttention 解决"放得下"，continuous batching 解决"不空转"，prefix caching 与 RadixAttention 解决"不算重复的"。三者叠加，才有了现代推理引擎的吞吐量级。第 14 章将把这一逻辑推广到集群级缓存。
 
 ## 参考资料
 
-- [Efficient Memory Management for Large Language Serving with PagedAttention (SOSP 2023)](https://arxiv.org/abs/2309.06180)
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention (SOSP 2023)](https://arxiv.org/abs/2309.06180)
 - [SGLang: Efficient Execution of Structured Language Model Programs](https://arxiv.org/abs/2312.07104)
 - [SGLang Documentation](https://docs.sglang.ai/)

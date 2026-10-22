@@ -4,13 +4,13 @@ description: 为什么分离 prefill 与 decode、Mooncake/DistServe/Dynamo/llm-
 sidebar_position: 2.4
 ---
 
-# 第 10 章 PD 分离与 KVCache 中心化架构
+# 第 10 章：PD 分离与 KVCache 中心化架构
 
 ## 功能概述
 
 - **定位**：把 prefill 与 decode 拆到不同硬件池，是 2024 年后大规模推理服务的主流架构。本章讲清楚为什么、怎么做、收益怎么算。
 - **前置知识**：第 2、9 章。
-- **产出**：能设计 PD 分离集群，理解 KVCache 传输的关键指标与架构选型。
+- **产出**：能设计 PD 分离集群，能推导 P/D 配比，能判断某个负载下 PD 分离是否划算。
 
 ## 核心内容
 
@@ -20,14 +20,89 @@ sidebar_position: 2.4
 - 共址时互相干扰：长 prompt 的 prefill 会打断同批 decode 的节奏（ITL 抖动）；
 - 分离红利：**独立扩缩**（按 ISL/OSL 流量比分别扩容）、**异构红利**（prefill 用算力卡、decode 用带宽卡）、各自调优（batch、并行策略、token 预算互不妥协）。
 
+**2026 年的新变量：硬件形态本身开始分化**（见[第 7 章](/part2/accelerators)）。
+
+```text
+prefill 池：算力密集、容量充裕
+  → 通用 GPU（Hopper / Blackwell / Rubin）
+  → 乃至 context 专用卡（Rubin CPX：GDDR7 大容量 + 算力，只做 prompt 阶段）
+
+decode 池：带宽密集、容量紧张
+  → 带宽型 GPU（H100 / H200 / B200 / Rubin）
+  → 乃至 decode 专用加速器（Cerebras WSE-3T：片上 SRAM + 43.2 PB/s）
+```
+
+公开的评测框架文献已经观察到：**三个厂商生态在 2026 年同时收敛到分离式 prefill/decode 服务**。这不是巧合，是硬件形态分化后的必然结果——一旦 prefill 与 decode 用不同代际甚至不同架构的硬件，它们就没法住在同一个进程里。
+
 ### 10.2 传输层：KV Cache 怎么搬
 
 - **Mooncake Transfer Engine**：4×200Gbps RoCE 下约 87 GB/s、8×400Gbps 下约 190 GB/s（约为 TCP 的 2.4–4.6×）；多 NIC 带宽聚合、拓扑感知选路、故障自动换路径、零拷贝；
 - **NVIDIA NIXL**：统一的内存/存储间异步传输 API，推理数据移动专用，被 llm-d 采用；
 - 底层：RDMA / GPUDirect RDMA / NVMe-oF；
-- 关键指标：单请求 KV 传输时间必须远小于其 decode 时长，否则 decode 池空转。
+- 专用加速器侧的接口：Cerebras CS-4 的可编程 I/O 子系统支持两种连接模式，I/O 延迟从 5 μs 降到 2 μs，官方点名用于"prefill 引擎处理完 prompt 后把 KV 交给 Cerebras 做 decode"的异构分离式推理，并点名 AMD Helios、AWS Trainium 为生态伙伴。
 
-### 10.3 架构范式对比
+**传输的三个关键指标**：
+
+| 指标 | 定义 | 要求 |
+|---|---|---|
+| 单请求传输时延 | KV 大小 ÷ 有效带宽 | ≪ 该请求的 decode 时长 |
+| 集群聚合带宽 | QPS × 单请求 KV 字节数 | ≤ 传输网络总带宽 |
+| 传输放大系数 | 线上字节数 ÷ 逻辑 KV 字节数 | 越接近 1 越好（压缩/量化会改善它） |
+
+**第三条常被忽略**：如果传输前要解量化再重新量化，或者走了多次中转，实际搬运量会大于逻辑 KV 字节数。
+
+### 10.3 什么时候划算：一个可算的判据
+
+```text
+单请求 KV 大小 = 每 token KV 字节数 × 序列长度
+传输时延       = 单请求 KV 大小 ÷ 有效带宽
+请求总时长     = prefill 时长 + 传输时延 + decode 时长（OSL × 单 token 步时间）
+```
+
+**PD 分离的收益来自三处**，每处都要单独验证：
+
+| 收益项 | 成立条件 | 怎么验证 |
+|---|---|---|
+| 消除干扰 | 共址时 decode 的 ITL 抖动明显 | 对比共址 vs 分离的 ITL P99 |
+| 独立扩缩 | ISL/OSL 比例在不同时间段变化大 | 看扩缩容的频繁程度 |
+| 异构红利 | 两种硬件的"每元 token 成本"差异显著 | 换卡型重算单位经济 |
+
+**传输会不会吃掉收益**：
+
+```text
+例：Llama-3.1-70B（320 KB/token），128k 上下文
+  单请求 KV = 131072 × 320 KB ≈ 42.9 GB
+  有效带宽 87 GB/s → 传输 0.49 s
+  该请求若输出 500 token、decode 单步 42 ms → decode 约 21 s
+  → 传输占 2.3%，可被流水线完全隐藏 → 分离划算
+```
+
+但聚合口径才是真正的约束：
+
+```text
+所需聚合带宽 = QPS × 单请求 KV 字节数
+例：100 QPS × 128k 上下文 70B = 100 × 42.9 GB/s = 4.29 TB/s
+而单台 8×400Gbps NIC 约 400 GB/s → 差 10 倍以上
+```
+
+**结论：QPS 越高、上下文越长，KV 传输本身就越可能成为瓶颈**。这时候唯一出路是：缩短需要传输的 KV（量化、MLA）、把 KV 池做成多级的（本地命中就不传）、或者用预测式早拒绝把超载挡在门外。Mooncake 的分布式 KV 池与早拒绝机制正是为这个场景设计的。
+
+### 10.4 P/D 配比怎么推
+
+稳态下两个池各自接近满载：
+
+```text
+prefill 池：QPS × ISL ≤ prefill 池总 prefill token/s
+decode 池：QPS × OSL ≤ decode 池总 decode token/s
+
+→ prefill 节点数 / decode 节点数 = (decode 单节点 token/s) / (prefill 单节点 token/s)
+```
+
+**注意这个式子的方向**：decode 单节点产出越快，需要配的 prefill 节点越少。实际还要在式子外乘一个余量（利用率目标通常定在 60–70%，因为 prefill 的长尾会拖累整池）。
+
+**动态配比**：ISL/OSL 比例随时间变化时，固定配比必然一边过载一边闲置。Mooncake 的 Conductor 式调度器按实时流量动态分配 prefill 与 decode 实例，这是它相对静态配比方案的核心优势。
+
+### 10.5 架构范式对比
 
 | 范式 | 核心思想 |
 |---|---|
@@ -36,15 +111,17 @@ sidebar_position: 2.4
 | **NVIDIA Dynamo** | 编排层：Planner（动态 GPU 分配）+ Smart Router（KV 感知路由）+ KV Cache Manager（分层卸载）+ NIXL |
 | **llm-d** | K8s 原生：vLLM + Inference Gateway + EPP 智能调度 + KV cache manager + variant autoscaler |
 
-### 10.4 收益的正确度量：goodput
+### 10.6 收益的正确度量：goodput
 
 PD 分离的收益必须在**同 SLO 口径**下度量：公开实践显示 goodput 提升约 1.3–2.3×；若换成无约束 raw token/s，收益可能归零甚至为负（传输开销）。度量错误会导致错误的架构决策。
 
-### 10.5 KVCache 感知调度与全局缓存池
+**正确做法**：固定负载画像（ISL/OSL 分布、QPS），固定 SLO（TTFT P99 + ITL P99），对比两种架构的 goodput；同时单独报传输时延的 P50/P99，否则无法判断收益是被"消除干扰"还是被"多花了传输时间"换来的。
+
+### 10.7 KVCache 感知调度与全局缓存池
 
 - 调度器（Mooncake Conductor 式）检查请求前缀是否已有可复用 KV、决定在哪个 prefill 实例计算、传给哪个 decode 实例；
 - 过载时**预测式早拒绝**：预估无法满足 SLO 的请求直接拒绝，好过全员降级；
-- 【前沿】EPD 三分离、多模态 encoder 全局缓存（SGLang Encoder Global Cache Manager）。
+- 【前沿】EPD 三分离、多模态 encoder 全局缓存（SGLang Encoder Global Cache Manager）、NVIDIA 的"上下文内存"存储平台（2026 年随 Vera Rubin 发布）。
 
 ## 配置与命令参考
 
@@ -54,6 +131,8 @@ PD 分离的收益必须在**同 SLO 口径**下度量：公开实践显示 good
 | NIXL | 传输库，Dynamo / llm-d 采用 |
 | vLLM KVConnector | 可插拔 KV 层次接口（接 LMCache / Mooncake） |
 | AIBrix KV offloading | 跨引擎 KV 卸载与复用 |
+
+> 参数名与组件集成方式随版本演进较快，以官方文档为准。
 
 ## 使用示例：PD 分离集群拓扑（配置草图）
 
@@ -77,11 +156,12 @@ router:
 # 单请求 KV 传输时间 = KV 大小 / 有效带宽
 # 例：128k 上下文 KV 约 40GB，有效带宽 87GB/s → 传输约 0.46s
 #     若该请求 decode 时长数秒以上，传输可被隐藏；反之 P/D 分离不划算
+# 聚合判据：所需聚合带宽 = QPS × 单请求 KV 字节数，与传输网络总带宽对比
 ```
 
 ## 小结
 
-PD 分离是"承认两种负载不该共享同一份硬件"之后的自然结论。它的全部复杂度都压在 KV 传输通道上，而它的收益只有用 goodput 口径才能算清。
+PD 分离是"承认两种负载不该共享同一份硬件"之后的自然结论。它的全部复杂度都压在 KV 传输通道上，而它的收益只有用 goodput 口径才能算清。2026 年硬件形态的分化让这件事从"可选优化"变成"默认架构"。
 
 ## 参考资料
 
@@ -89,3 +169,5 @@ PD 分离是"承认两种负载不该共享同一份硬件"之后的自然结论
 - [DistServe (OSDI 2024)](https://arxiv.org/abs/2401.09670)
 - [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo)
 - [llm-d](https://github.com/llm-d/llm-d)
+- [Cerebras CS-4 发布说明（异构分离式推理与可编程 I/O）](https://www.globenewswire.com/fr/news-release/2026/08/19/3347356/0/en/cerebras-unveils-cs-4-up-to-30-times-faster-than-gpu-based-solutions.html)
+- [Evaluating Inference Compute for Generative AI: A Framework for Enterprise Workloads](https://arxiv.org/abs/2610.07094)

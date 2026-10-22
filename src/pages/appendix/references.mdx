@@ -13,6 +13,7 @@ sidebar_position: 5.2
 | [Attention Is All You Need](https://arxiv.org/abs/1706.03762)（2017） | Transformer 原始论文 |
 | [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)（2023） | 分组查询注意力 |
 | [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)（2024） | MLA + DeepSeekMoE + FP8 训练 |
+| [DeepSeek-V2 Technical Report](https://arxiv.org/abs/2405.04434)（2024） | MLA 原始论文与解耦 RoPE |
 | [Kimi K2 Technical Report](https://arxiv.org/abs/2507.20534)（2025） | 万亿参数 MoE 开源实践 |
 
 ## 注意力与长上下文
@@ -24,6 +25,50 @@ sidebar_position: 5.2
 | [Native Sparse Attention (NSA)](https://arxiv.org/abs/2502.11089)（2025，ACL Best Paper） | 硬件对齐可训练稀疏注意力 |
 | [MoBA: Mixture of Block Attention](https://arxiv.org/abs/2502.13189)（2025） | 块级稀疏注意力 |
 | [YaRN](https://arxiv.org/abs/2309.00071)（2023） | 上下文长度外推 |
+| [RoFormer](https://arxiv.org/abs/2104.09864)（2021） | RoPE 原始论文 |
+| [Efficient Streaming Language Models with Attention Sinks](https://arxiv.org/abs/2309.17453)（2023） | attention sink 与流式推理 |
+| [Ring Attention](https://arxiv.org/abs/2310.01889)（2023） | 环形注意力与序列切分 |
+| [DeepSpeed-Ulysses](https://arxiv.org/abs/2309.14509)（2023） | all-to-all 序列并行 |
+
+## 线性注意力与混合架构
+
+| 资料 | 主题 |
+|---|---|
+| [Gated Delta Networks: Improving Mamba2 with Delta Rule](https://arxiv.org/abs/2412.06464)（2024，ICLR 2025） | 带遗忘门的 delta rule 线性注意力 |
+| [Kimi Linear: An Expressive, Efficient Attention Architecture](https://arxiv.org/abs/2510.26692)（2025） | KDA 与 3:1 混合架构；KV 用量与长上下文吞吐 |
+| [dasc: Decay-Aware State Compression for Hybrid Linear-Attention Serving](https://arxiv.org/abs/2608.30386)（2026） | 状态检查点压缩与保留时长分析 |
+
+## 扩散语言模型
+
+| 资料 | 主题 |
+|---|---|
+| [Large Language Diffusion Models (LLaDA)](https://arxiv.org/abs/2502.09992)（2025） | 掩码扩散语言模型的奠基工作 |
+| [Mercury: Ultra-Fast Language Models Based on Diffusion](https://arxiv.org/abs/2506.17298)（2025） | 商业化 dLLM 与吞吐数据 |
+| [Dream 7B: Diffusion Large Language Models](https://arxiv.org/abs/2508.15487)（2025） | 开源 dLLM 基线 |
+| [LLaDA2.0: Scaling Up Diffusion Language Models to 100B](https://arxiv.org/abs/2512.15745)（2025） | 100B 规模与阈值解码配置 |
+| [LLaDA2.1: Speeding Up Text Diffusion via Token Editing](https://arxiv.org/abs/2602.08676)（2026） | M2T + T2T 联合阈值解码 |
+| [Fast-dLLM](https://arxiv.org/abs/2505.22618)（2025） | 训练无关的 KV Cache 与并行解码加速 |
+| [ES-dLLM](https://arxiv.org/abs/2603.10088)（2026） | 早跳过：冗余计算与稀疏注意力 |
+| [Window-Diffusion](https://arxiv.org/abs/2601.20332)（2026） | 窗口化 token 剪枝与缓存 |
+| [CAI-DLLM](https://arxiv.org/abs/2608.22646)（2026） | 收敛感知推理 |
+
+## 缓存理论与安全
+
+| 资料 | 主题 |
+|---|---|
+| [Semantic Caching for Low-Cost LLM Serving](https://arxiv.org/abs/2508.07675)（2025） | 语义缓存的形式化、失配成本与在线算法 |
+| [Rethinking Caching for LLM Serving Systems (SISO)](https://arxiv.org/abs/2508.18736)（2025） | 质心式语义缓存与动态阈值 |
+| [Continuous Semantic Caching (MobiHoc 2026)](https://arxiv.org/abs/2604.20021)（2026） | 连续查询空间下的理论保证 |
+| [LaCache: Robust Semantic Caching for LLM Serving](https://arxiv.org/abs/2608.01718)（2026） | 缓存碰撞攻击与响应前缀校验 |
+| [SmartCache: Context-Aware Semantic Cache (NeurIPS 2025)](https://arxiv.org/abs/2505.24434)（2025） | 上下文感知的语义缓存与跨会话 KV 共享 |
+
+## Agentic RL 基础设施
+
+| 资料 | 主题 |
+|---|---|
+| [RollArt (OSDI 2026)](https://www.usenix.org/conference/osdi26/presentation/gao) | 轨迹级解耦的 agentic RL 训练基础设施 |
+| [Libra](https://arxiv.org/abs/2606.03077)（2026） | 自适应运行时：训练/rollout/混合三池与有界 staleness |
+| [AReaL-DTE](https://arxiv.org/abs/2608.00455)（2026） | 稀疏策略权重传输（相邻版本变化 < 2%） |
 
 ## 推理系统与服务
 
@@ -34,6 +79,8 @@ sidebar_position: 5.2
 | [Mooncake (FAST 2025)](https://arxiv.org/abs/2407.00079) | KVCache 中心化分离架构 |
 | [DistServe (OSDI 2024)](https://arxiv.org/abs/2401.09670) | PD 分离的系统化 |
 | [MegaScale-Infer (SIGCOMM 2025)](https://doi.org/10.1145/3718958.3750506) | 注意力/FFN 分解与乒乓流水 |
+| [SARATHI](https://arxiv.org/abs/2308.16369)（2023） | chunked prefill 与解码混批 |
+| [Evaluating Inference Compute for Generative AI](https://arxiv.org/abs/2610.07094)（2026） | 推理加速器分类学与 PD 分离趋势分析 |
 | [vLLM V1 相关博文](https://blog.vllm.ai/) | V1 架构演进 |
 
 ## 解码与量化
@@ -45,6 +92,9 @@ sidebar_position: 5.2
 | [GPTQ](https://arxiv.org/abs/2210.17323)（2022） | 训练后量化 |
 | [AWQ](https://arxiv.org/abs/2306.00978)（2023） | 激活感知权重量化 |
 | [SmoothQuant](https://arxiv.org/abs/2211.10438)（2022） | 激活平滑量化 |
+| [QuaRot](https://arxiv.org/abs/2404.00456)（2024） | 旋转消除离群值，4 bit 无损 |
+| [H2O](https://arxiv.org/abs/2306.14048)（2023）｜[SnapKV](https://arxiv.org/abs/2404.14469)（2024） | KV 驱逐与重要性保留 |
+| [KIVI](https://arxiv.org/abs/2402.03150)（2024） | KV Cache 的 2 bit 非对称量化 |
 
 ## 多适配器与检索
 
@@ -84,6 +134,9 @@ sidebar_position: 5.2
 | 资料 | 主题 |
 |---|---|
 | [OpenAI Batch API 指南](https://platform.openai.com/docs/guides/batch) | 批处理语义、完成窗口与折扣 |
+| [OpenAI Prompt Caching 指南](https://developers.openai.com/api/docs/guides/prompt-caching) | 缓存断点、TTL 与命中字段 |
+| [Anthropic Prompt Caching 文档](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching) | 块级断点、TTL 与计费口径 |
+| [The Economics of LLM Inference](https://arxiv.org/abs/2403.11474)（2024） | 推理成本结构分析 |
 | [Stripe Billing](https://docs.stripe.com/billing) | 事件式计费与幂等设计参考 |
 | [NIST AI RMF（生成式 AI 剖面）](https://www.nist.gov/itl/ai-risk-management-framework) | 内容安全与风险治理框架 |
 

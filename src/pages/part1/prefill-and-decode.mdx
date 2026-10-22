@@ -1,16 +1,16 @@
 ---
 title: 第 2 章 · 推理的两阶段：Prefill 与 Decode
-description: prefill 与 decode 的计算特性、Roofline 分析、KV Cache 显存账本与推理指标体系。
+description: prefill 与 decode 的计算特性、Roofline 定量分析、KV Cache 显存账本与推理指标体系。
 sidebar_position: 1.2
 ---
 
-# 第 2 章 推理的两阶段：Prefill 与 Decode
+# 第 2 章：推理的两阶段：Prefill 与 Decode
 
 ## 功能概述
 
 - **定位**：把一次推理请求拆成两个计算特性完全相反的阶段，这是理解一切调度与优化（chunked prefill、PD 分离、continuous batching）的起点。
 - **前置知识**：第 1 章；矩阵乘法与访存的基本概念。
-- **产出**：能读懂 profiling 数据，判断系统瓶颈在计算还是带宽，建立 TTFT/TPOT/goodput 的指标体系。
+- **产出**：能读懂 profiling 数据，判断系统瓶颈在计算还是带宽，建立 TTFT/ITL/goodput 的指标体系，并能独立算出任意模型在某张卡上的并发上限。
 
 ## 核心内容
 
@@ -20,37 +20,100 @@ sidebar_position: 1.2
 - **Decode**：逐 token 生成，每步读取全部权重与全部 KV Cache，小矩阵向量乘（GEMV），**memory-bandwidth-bound**；
 - 两者对硬件的诉求相反：prefill 要算力与大批次预算，decode 要带宽与小而稳的调度。
 
+一次请求的端到端延迟因此可以拆成三段：
+
+```text
+E2E Latency = 排队等待 + Prefill 时间 + Σ(Decode 步耗时)
+              └─ 队列里等引擎空出来   └─ TTFT 的主体   └─ 决定 ITL
+```
+
+注意排队时间在 TTFT 之内。**"GPU 利用率不高但 TTFT 很差"通常就是排队时间造成的**——引擎没在算，但请求在等。这一点决定了第 13 章的准入控制与第 15 章的过载管理必须和引擎本身一起看。
+
 ### 2.2 Roofline 定量分析
 
-- 算术强度（FLOPs/Byte）决定处于屋顶的哪一侧；
-- decode 的算术强度极低（每读 1 字节权重只做少量计算），因此 GPU 算力利用率天然偏低——**decode 慢不是 GPU 不够快，而是带宽不够宽**；
-- 这解释了为什么 HBM 带宽（而非 TFLOPS）是推理选型的第一指标。
+算术强度（arithmetic intensity，FLOPs / Byte）决定 kernel 落在 Roofline 的哪一侧。
+
+**一个能算的例子**：8B 模型 FP16 权重 = 16 GB，单张 H100（HBM 约 3.35 TB/s，BF16 稠密算力约 990 TFLOPS）。
+
+```text
+Decode 一步（batch = 1）：
+  读权重        16 GB
+  做计算        2 × 8e9 = 16 GFLOP
+  算术强度      16e9 / 16e9 = 1 FLOP/Byte
+  Roofline 拐点 990e12 / 3.35e12 ≈ 295 FLOP/Byte
+  → 算术强度比拐点低两个数量级 → 严重带宽受限
+  → 峰值算力利用率上限约 1 / 295 ≈ 0.34%
+  → 理论上限 3.35 TB/s ÷ 16 GB ≈ 209 token/s
+```
+
+这个 209 token/s 是"8B FP16 单卡 batch=1 的物理天花板"。任何超过它的实测值都意味着发生了 batching（多序列共享权重读取）——**batch 之所以能提吞吐，物理原因就在这里：权重只读一次，服务多个序列**。
+
+Prefill 侧（512 token 一次算完）：
+
+```text
+Prefill 512 token：
+  做计算        2 × 8e9 × 512 ≈ 8.2 TFLOP
+  读权重 + KV   ≈ 16 GB + 0.06 GB
+  算术强度      ≈ 510 FLOP/Byte  >  295 → 越过拐点 → 计算受限
+  理论耗时      8.2 TFLOP ÷ 990 TFLOPS ≈ 8.3 ms（按 50% 效率约 17 ms）
+```
+
+**结论**：decode 慢不是 GPU 不够快，而是带宽不够宽。这解释了为什么 HBM 带宽（而非 TFLOPS）是推理选型的第一指标，也解释了为什么 MoE、量化、投机解码这些"减少读取量"的技术收益巨大，而单纯换更快的算力卡收益有限。
 
 ### 2.3 KV Cache：显存账本
 
 KV Cache 是推理的核心数据结构，其大小决定并发上限：
 
 ```text
-KV Cache 大小 = 2(K/V) × 层数 × KV头数 × 头维度 × 序列长度 ×  batch × 每元素字节数
+KV Cache 大小 = 2(K/V) × 层数 × KV头数 × 头维度 × 序列长度 × batch × 每元素字节数
 ```
 
 每 token 每层的 KV 字节数由架构决定：MHA 最大，GQA/MQA 递减，MLA 通过低秩压缩再降一个量级（见第 1、5 章）。
+
+**按模型配置推算的每 token KV 占用**（FP16，公式同上）：
+
+| 模型 | 层数 | KV 结构 | 每 token KV |
+|---|---|---|---|
+| Llama-3.1-8B | 32 | 8 KV 头 × 128 | 128 KB |
+| Llama-3.1-70B | 80 | 8 KV 头 × 128 | 320 KB |
+| Qwen2.5-72B | 80 | 8 KV 头 × 128 | 320 KB |
+| DeepSeek-V3（MLA） | 61 | 潜维 512 + RoPE 64 | 70 KB（与官方技术报告一致） |
+
+**把账算到集群上**（上下文 128k、并发 32）：
+
+| 模型 | 单序列 KV | 32 并发合计 | 折合 80 GB 卡数（纯 KV） |
+|---|---|---|---|
+| Llama-3.1-8B | 16 GiB | 512 GiB | 约 7 张 |
+| Llama-3.1-70B | 40 GiB | 1280 GiB | 约 16 张 |
+| DeepSeek-V3（MLA） | 8.6 GiB | 274 GiB | 约 4 张 |
+
+三件事在这里同时成立：① 长上下文的 KV 会**吞掉整个集群**；② MLA 的压缩不是"少一点"，是 4–5 倍的量级差异；③ 上面还没算权重——**权重和 KV 抢的是同一块显存**，这才是 `--gpu-memory-utilization` 的由来（参数名与默认值以官方文档为准）。
 
 ### 2.4 吞吐-延迟权衡
 
 - batch 越大吞吐越高，但每 token 的排队延迟上升；
 - Little's Law：系统内平均请求数 = 到达率 × 平均停留时间——容量规划的基本工具；
-- 结论：**没有免费的吞吐**，所有吞吐提升都以某种延迟为代价，工程上是选择"谁的延迟"（TTFT 还是 TPOT）。
+- M/M/1 近似的排队延迟：`排队时间 ≈ 服务时间 × ρ / (1 − ρ)`。利用率 ρ 到 0.9 时排队时间已经放大 9 倍，**这解释了"跑满就崩"的非线性**；
+- 结论：**没有免费的吞吐**，所有吞吐提升都以某种延迟为代价，工程上是选择"谁的延迟"（TTFT 还是 ITL）。
 
 ### 2.5 指标体系
 
 | 指标 | 定义 | 关注者 |
 |---|---|---|
-| TTFT | 首 token 延迟（prefill + 排队） | 交互式应用 |
+| TTFT | 首 token 延迟（排队 + prefill） | 交互式应用 |
 | TPOT / ITL | token 间延迟 | 流式体验 |
 | E2E Latency | 端到端延迟 | 应用层 |
 | 吞吐 | token/s、rps | 平台方 |
 | **goodput** | SLO 约束下的有效吞吐 | 生产系统（本书核心度量） |
+
+三者之间的关系：
+
+```text
+E2E ≈ TTFT + (输出 token 数 − 1) × ITL
+goodput = 满足 SLO（通常同时约束 TTFT 与 ITL）的请求数 / 时间
+```
+
+**goodput 是本书的核心度量**，因为它把"吞吐"和"延迟"绑在一起：把所有请求都塞进 batch 可以让 token/s 翻倍，但 ITL 崩掉之后 goodput 会掉到 0。**任何性能结论都必须用同一个 SLO 口径比较**，否则数字不可比（见附录 D）。
 
 ## 配置与命令参考：profiling 工具
 
@@ -69,9 +132,12 @@ def kv_cache_gib(layers, kv_heads, head_dim, max_len, batch, bytes_per_elem=2):
     total_bytes = 2 * layers * kv_heads * head_dim * max_len * batch * bytes_per_elem
     return total_bytes / 1024**3
 
-# 例：Llama-3-8B（32 层，8 个 KV 头，头维度 128），128k 上下文，batch=32
-print(kv_cache_gib(32, 8, 128, 131072, 32))  # 约 32 GiB → 单卡 80GB 需仔细规划
+# Llama-3.1-8B：32 层，8 个 KV 头，头维度 128
+print(kv_cache_gib(32, 8, 128, 131072, 1))   # 16.0 GiB → 单序列 128k 上下文
+print(kv_cache_gib(32, 8, 128, 131072, 32))  # 512.0 GiB → 32 并发，单卡 80GB 根本放不下
 ```
+
+**应该看到什么**：第二个数字明确大于任何单卡显存，说明"长上下文 + 高并发"必须靠分页、FP8 KV、KV 卸载或 PD 分离中的至少一项来破局——这正是第 3 章与第 14 章要解决的问题。
 
 ```bash
 # Nsight Systems 采集一次服务进程（TTFT/TPOT 分离观察）
@@ -79,11 +145,26 @@ nsys profile -t cuda,nvtx -o serve_timeline python -m vllm.entrypoints.openai.ap
   --model meta-llama/Llama-3.1-8B-Instruct --enforce-eager
 ```
 
+**应该看到什么**：时间线里出现两类明显不同的 kernel——prefill 阶段是密集的大 GEMM（shape 的 M 维等于 chunk 长度），decode 阶段是 M=1 的瘦长 GEMV。如果两类 kernel 交替出现且 decode 段 kernel 之间有明显空隙，说明瓶颈在 CPU 侧调度而非 GPU 计算（见[深挖 · 推理调度器设计](/part2/scheduler-deep-dive)）。
+
+### 实战：分离测量 prefill 与 decode
+
+| 步骤 | 命令 / 动作 | 验证点 |
+|---|---|---|
+| 1. 固定输出长度 | `vllm bench serve --num-prompts 200 --output-len 1` | 请求几乎不产生 decode token，TTFT ≈ prefill + 排队 |
+| 2. 固定输入长度 | `vllm bench serve --num-prompts 200 --input-len 512 --output-len 512` | 得到 TTFT 与 ITL 的基线 |
+| 3. 对比算术强度 | 用步骤 1 的 TTFT 减去排队时间 | prefill 段应与 FLOPs 成正比、与序列长度成二次方 |
+| 4. 反推带宽 | 用步骤 2 的 ITL × 权重字节数 | 若反推带宽接近卡标称值的 60–80%，说明已接近带宽墙 |
+| 5. 验证模型 | 提高并发到 batch 打满 | 吞吐上升而 ITL 线性恶化 → 确认带宽饱和 |
+
+**若第 4 步反推带宽远低于标称值**：先排除 KV 太小导致 batch 上不去（batch 上限由显存决定），再排除 kernel 未融合（每个小算子都读一遍权重）。
+
 ## 小结
 
-prefill 与 decode 的二元对立是推理系统的主旋律：chunked prefill 是"混合"，PD 分离是"分家"，投机解码是"欺骗时间"。第 3 章先解决混合与分家之前的问题——KV Cache 怎么管理。
+prefill 与 decode 的二元对立是推理系统的主旋律：chunked prefill 是"混合"，PD 分离是"分家"，投机解码是"欺骗时间"。两条要记住的数字是：**Roofline 拐点（决定 kernel 落在哪一侧）**与**每 token 的 KV 字节数（决定并发上限）**。第 3 章先解决混合与分家之前的问题——KV Cache 怎么管理。
 
 ## 参考资料
 
 - [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180)
 - [Roofline: An Insightful Visual Performance Model](https://doi.org/10.1145/1498765.1498785)
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)

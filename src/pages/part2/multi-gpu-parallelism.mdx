@@ -4,13 +4,13 @@ description: TP/PP/DP/DP-Attention/EP/ETP/CP 全景、通信开销模型、Wide-
 sidebar_position: 2.3
 ---
 
-# 第 9 章 多卡协同：并行策略与通信
+# 第 9 章：多卡协同：并行策略与通信
 
 ## 功能概述
 
 - **定位**：单机放不下或喂不饱时，多卡协同是必然。本章建立并行策略的完整地图与通信开销的定量模型。
 - **前置知识**：第 8 章。
-- **产出**：能为给定模型与集群推导并行策略，理解大规模 MoE 部署的核心矛盾。
+- **产出**：能为给定模型与集群推导并行策略，能估算通信开销并判断某个并行度方案是否划算。
 
 ## 核心内容
 
@@ -26,27 +26,118 @@ sidebar_position: 2.3
 | ETP | 专家内部再 TP | all-reduce | 单专家仍大 |
 | CP（上下文并行） | 序列长度 | all-gather/ring | 长上下文 |
 
+**选择顺序不是任意的**，有一个自然的优先级：
+
+```text
+1. 能装下吗？不能 → TP（机内，NVLink 带宽高，延迟低）
+2. TP 到机内上限还不够 → PP 跨机（层间只传激活，量小）
+3. MoE 模型 → 专家部分走 EP（attention 仍可 TP/DP-Attention）
+4. 长上下文 → prefill 用 CP；decode 不靠 CP（见第 5 章）
+5. 还要更多吞吐 → 加副本（DP）
+```
+
 ### 9.2 通信原语与开销模型
 
-- NCCL 是默认后端；all-reduce/all-gather/all-to-all 的通信量可解析估算；
-- 经验：跨机通信走 RDMA（IB/RoCE），机内走 NVLink；跨机 TP 通常不划算；
-- 重叠（overlap）技术把通信藏进计算：双 batch overlap、ping-pong pipeline（MegaScale-Infer，SIGCOMM 2025）。
+NCCL 是默认后端。各原语的**每 rank 通信量**（S = 张量字节数，N = rank 数）：
 
-### 9.3 大规模 MoE 专家并行
+| 原语 | 每 rank 通信量 | 典型场景 |
+|---|---|---|
+| all-reduce（ring） | 2S(N−1)/N | TP 的层输出 |
+| all-gather | S(N−1)/N | DP-Attention 的 KV |
+| all-to-all | S(1−1/N)（发 + 收） | MoE 的 dispatch / combine |
+| reduce-scatter + all-gather | S(N−1)/N | all-reduce 的分解实现 |
+| P2P（PP） | 每 stage 一份激活 | 流水线并行 |
+
+**通信量 × 带宽 = 时间**，再和计算时间比较，就知道并行度是不是划算。
+
+#### 一个能算的例子：Llama-3.1-70B、TP=8、80 层、hidden 8192、BF16
+
+```text
+单层激活张量（batch 1, decode）= 1 × 8192 × 2 B = 16 KB
+每层 2 次 all-reduce（attention 输出 + MLP 输出）
+  = 2 × 2 × 16KB × 7/8 = 56 KB / 层
+80 层合计 = 4.4 MB / decode step
+NVLink 400 GB/s → 约 11 μs
+```
+
+对比 decode step 本身的耗时（70B BF16 权重 140 GB ÷ 3.35 TB/s ≈ 42 ms）——**TP 的通信开销在 decode 里可以忽略**。
+
+再看 prefill（4096 token）：
+
+```text
+激活张量 = 4096 × 8192 × 2 B = 64 MB
+每层 all-reduce = 2 × 64MB × 7/8 = 112 MB / rank
+80 层 × 2 次 = 17.9 GB / rank
+NVLink 400 GB/s → 约 45 ms
+prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP ÷ 989 TFLOPS ≈ 580 ms
+→ 通信占 prefill 的约 8%
+```
+
+**结论**：TP 在机内（NVLink）是安全的；跨机换成 IB/RoCE（带宽通常低一个数量级）后，prefill 的通信占比会升到 50% 以上——**这就是"跨机 TP 通常不划算"的原因**。
+
+### 9.3 计算-通信重叠
+
+重叠（overlap）技术把通信藏进计算：
+
+| 手段 | 做法 | 代价 |
+|---|---|---|
+| 双 batch overlap | 一批算的时候传上一批 | 需要两份 batch，显存翻倍 |
+| ping-pong pipeline | 微批在模块间往返 | 需要细粒度调度（MegaScale-Infer，SIGCOMM 2025） |
+| 算子内融合通信 | 把 all-reduce 写进 kernel | 需要定制 kernel，工程量大 |
+
+**重叠的天花板**：通信量必须小于计算量才有意义。decode 阶段算力用得少，通信多，重叠收益有限；**prefill 阶段反之**。所以重叠技术主要服务于 prefill 与 EP。
+
+### 9.4 大规模 MoE 专家并行
 
 - **Wide-EP**：专家分布到更多 GPU（如 64 卡），每卡专家更少，权重加载压力下降、GroupGEMM 算术强度上升；
 - **EPLB**：专家负载均衡——静态（按历史频率重排专家到 GPU）与在线（运行时迁移）两种模式；
 - **DeepEP 的"相变"**【关键决策】：高吞吐模式与低延迟模式服务不同 batch 区间；小 batch 下拆批重叠反而降效——**同一优化在不同 regime 下符号相反**，必须实测。
 
-### 9.4 多机部署形态
+#### EP 度与 batch 的定量关系
+
+MoE 的 all-to-all 通信量（每次 dispatch/combine）：
+
+```text
+通信量 = token 数 × hidden 维度 × 2 字节 / EP 度（每 rank 收发各一份）
+```
+
+以 DeepSeek-V3（hidden 7168、61 层、EP=64）为例，prefill 4096 token：
+
+```text
+总通信量 = 4096 × 7168 × 2 B = 58.7 MB
+每 rank  ≈ 58.7 / 64 ≈ 0.92 MB（收发各一份）
+61 层 × 2（dispatch + combine）≈ 112 MB / rank / step
+NVLink 400 GB/s → 约 280 μs
+```
+
+**这个数字解释了 EP 的两个现象**：
+
+1. **EP 度越大，每 rank 通信量越小**，但 all-to-all 的次数与同步开销上升；
+2. **batch 越大，通信的"摊薄"效果越强**——同样的通信量服务更多 token，通信占比下降。
+
+因此存在一个临界 batch：低于它，EP 的通信开销吃掉收益，MoE 反而不如同参数量的 Dense 切分。**这个临界点必须实测**，不同模型、不同 EP 度、不同互联差异极大。
+
+### 9.5 多机部署形态
 
 Ray executor（vLLM 默认多机协调）、LeaderWorkerSet（K8s 多主机组）、AIBrix StormService。
 
-### 9.5 案例：DeepSeek-R1 671B 生产部署解剖
+| 形态 | 适用 | 注意 |
+|---|---|---|
+| Ray executor | 单个多机实例，引擎自带协调 | 故障域大（一台机器挂掉整个实例） |
+| LeaderWorkerSet | K8s 原生多主机组 | 依赖 K8s 调度器，与 GPU 拓扑感知配合 |
+| StormService | AIBrix 的多节点编排 | 面向多模型多副本 |
+
+### 9.6 案例：DeepSeek-R1 671B 生产部署解剖
 
 - 公开实践：prefill 阶段 EP32 跨 4 节点、decode 阶段 EP144 跨 18 节点，每卡承载少量路由专家 + 共享专家；
 - 峰值 278 节点、日均约 227 节点；按 $2/GPU·时估算日成本约 $87k（口径还原见第 21 章）；
 - 启示：MoE 部署的核心决策是 **EP 度 × P/D 配比 × 通信带宽**三者的联合优化。
+
+**从这组数字能反推出的三条经验**：
+
+1. **prefill 与 decode 用不同的 EP 度**（32 vs 144），因为两者的通信压力相反——prefill 计算量大、可以用 EP 换算力，decode 通信占比高、需要更多卡来摊薄；
+2. **P/D 节点配比是按 ISL/OSL 流量比定的**，不是拍脑袋；
+3. **MoE 的权重分布在节点间是不均衡的**——EPLB 的静态重排必须和 EP 度一起设计。
 
 ## 配置与命令参考
 
@@ -74,6 +165,16 @@ python -m sglang.launch_server --model-path <moe-model> \
                   └─ 层数多/跨机 → TP（机内）+ PP（跨机）混合
 ```
 
+**配套的自检问题**（每个都要能给出数字）：
+
+| 自检问题 | 判据 |
+|---|---|
+| TP 度定多少？ | 通信占 prefill 比例 < 10% |
+| 跨机 TP 还是 PP？ | 跨机通信占比高就改用 PP |
+| EP 度定多少？ | all-to-all 通信占比 < 20%，且在目标 batch 下实测 |
+| 要不要 DP-Attention？ | decode batch 大、attention 层 TP 通信成为瓶颈时 |
+| 要不要 CP？ | 只在 prefill 且序列长度确实超单机容量时 |
+
 ## 小结
 
 多卡协同的本质是**用通信换容量与算力**。通信在哪个区间是隐形成本、在哪个区间是主要成本，取决于并行策略与 batch 的相互作用——这是第 10 章 PD 分离的动机。
@@ -82,4 +183,5 @@ python -m sglang.launch_server --model-path <moe-model> \
 
 - [MegaScale-Infer (SIGCOMM 2025)](https://dl.acm.org/doi/10.1145/3718958.3750506)
 - [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+- [DeepEP 专家并行通信库](https://github.com/deepseek-ai/DeepEP)
 - [NVIDIA: Scaling Large MoE Models with Wide Expert Parallelism](https://developer.nvidia.com/)

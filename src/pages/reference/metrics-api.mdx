@@ -54,7 +54,7 @@ sidebar_position: 6.2
 
 ## PromQL 查询模板
 
-```promql
+```text
 # 1) P99 TTFT
 histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))
 

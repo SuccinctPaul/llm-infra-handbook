@@ -103,7 +103,7 @@ vllm serve Qwen/Qwen2.5-7B-Instruct --speculative-config '{"method": "ngram", "n
 # 对照组：不启用
 ```
 
-```promql
+```text
 # 2) 观测接受率相关指标（指标名以引擎实际导出为准）
 rate(vllm:spec_decode_num_accepted_tokens_total[5m])
 / rate(vllm:spec_decode_num_draft_tokens_total[5m])     # 实际接受率 α 的估计

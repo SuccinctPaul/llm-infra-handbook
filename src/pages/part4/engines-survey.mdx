@@ -1,14 +1,14 @@
 ---
 title: 第 18 章 · 开源推理引擎深度调研
-description: vLLM / SGLang / TensorRT-LLM / TGI / MLC-LLM / llama.cpp 的架构对比与选型。
+description: vLLM / SGLang / TensorRT-LLM / dInfer 等引擎的架构对比、2026 能力矩阵与选型。
 sidebar_position: 4.1
 ---
 
-# 第 18 章 开源推理引擎深度调研
+# 第 18 章：开源推理引擎深度调研
 
 ## 功能概述
 
-- **定位**：三大主力引擎的设计哲学、边界与适用场景，以及二线引擎的生态位。
+- **定位**：三大主力引擎的设计哲学、边界与适用场景，扩散模型引擎这一新分支，以及二线引擎的生态位。
 - **前置知识**：第 8 章。
 - **产出**：能按工作负载特征选择引擎，并读懂其调度设计差异。
 
@@ -18,6 +18,7 @@ sidebar_position: 4.1
 
 - V0 → V1 演进：V1 重写调度核心（EngineCore 独立进程、统一 token 预算），chunked prefill/prefix caching 默认开启；
 - 生态位：**最广的模型与硬件覆盖**、platform plugin 机制（TPU/Gaudi/Ascend 等）、多 LoRA、OpenAI + Anthropic API 兼容；
+- **混合架构支持**：为 Qwen3-Next 这类模型引入混合 KV Cache 管理器——同时管理线性层状态与全注意力 KV，并自动调整全注意力层的逻辑块大小，让两类占用**相同的物理显存**，从而维持统一分页；线性注意力算子来自 Flash Linear Attention 的 Triton 实现；**默认开启完整 CUDA Graph**（Triton kernel 的 launch 开销对 decode-only 批次影响显著）；
 - 多模态方向：vLLM-Omni；
 - 适合：大多数生产场景的默认选择。
 
@@ -26,6 +27,7 @@ sidebar_position: 4.1
 - 内核：RadixAttention（前缀复用）+ cache-aware 调度（lpm）+ HiCache 分层缓存；
 - 强项：**前缀重叠重的工作负载**（agent 循环、多轮对话、few-shot、RL rollout）；
 - 结构化输出：xgrammar 压缩 FSM，微秒级 logit mask 更新；
+- **扩散模型方向**：已开放块级扩散推理支持（block diffusion），让 dLLM 复用 AR 侧成熟的系统优化（连续批处理、缓存、调度）；
 - 适合：prefix 命中率高的多租户服务、RL 训练框架的 rollout 后端。
 
 ### 18.3 TensorRT-LLM
@@ -34,7 +36,13 @@ sidebar_position: 4.1
 - MoE 利器：Wide-EP、EPLB（静态/在线）；
 - 适合：NVIDIA 硬件上追极致性能、可接受学习曲线与较慢的模型覆盖节奏。
 
-### 18.4 其他引擎
+### 18.4 扩散模型引擎：dInfer
+
+- **dInfer** 是为扩散语言模型专门设计的推理引擎，提供步级调度、中间结果缓存与并行解码控制；
+- 公开对比中，扩散模型由 dInfer 承载、自回归基线由 SGLang 承载——**这本身就说明引擎差异会污染模型差异**；
+- 适合：dLLM 的生产服务；不适合通用 AR 负载。
+
+### 18.5 其他引擎
 
 | 引擎 | 生态位 |
 |---|---|
@@ -43,27 +51,55 @@ sidebar_position: 4.1
 | llama.cpp | CPU/端侧、GGUF 量化生态 |
 | DeepSpeed-Inference | 研究向、与 DeepSpeed 训练协同 |
 
-### 18.5 横向对比
+### 18.6 横向对比
 
-| 维度 | vLLM | SGLang | TensorRT-LLM |
-|---|---|---|---|
-| 设计中心 | 广度 + 默认稳妥 | 前缀复用 + 结构化 | 编译期优化 + NVIDIA 全栈 |
-| KV 核心思想 | PagedAttention + prefix cache | RadixAttention | 自管理 + 定制 kernel |
-| 硬件覆盖 | 最广（插件机制） | 广 | NVIDIA 为主 |
-| 模型覆盖速度 | 天级 | 周级 | 月级 |
-| MoE 大规模 EP | 支持（持续演进） | 支持（DeepEP 等） | Wide-EP 领先 |
-| API | OpenAI + Anthropic + gRPC | OpenAI + 原生 DSL | OpenAI 兼容 |
+| 维度 | vLLM | SGLang | TensorRT-LLM | dInfer |
+|---|---|---|---|---|
+| 设计中心 | 广度 + 默认稳妥 | 前缀复用 + 结构化 | 编译期优化 + NVIDIA 全栈 | 扩散模型的步级调度 |
+| KV 核心思想 | PagedAttention + prefix cache | RadixAttention | 自管理 + 定制 kernel | 中间结果缓存 + 部分 KV 缓存 |
+| 硬件覆盖 | 最广（插件机制） | 广 | NVIDIA 为主 | NVIDIA 为主 |
+| 模型覆盖速度 | 天级 | 周级 | 月级 | 跟随 dLLM 生态 |
+| 混合线性注意力 | 支持（混合缓存管理器 + FLA kernel） | 支持（以官方文档为准） | 以官方文档为准 | 不适用 |
+| 扩散生成 | 非主线 | 块级扩散支持 | 非主线 | **原生** |
+| MoE 大规模 EP | 支持（持续演进） | 支持（DeepEP 等） | Wide-EP 领先 | 不适用 |
+| 结构化输出 | 支持 | 强项（xgrammar） | 支持 | 早期，能力有限 |
+| API | OpenAI + Anthropic + gRPC | OpenAI + 原生 DSL | OpenAI 兼容 | 以官方文档为准 |
 
 > 版本与能力随时间快速变化，选型前以官方 Release Notes 与自有压测为准。
 
+### 18.7 选型决策树
+
+```text
+模型是扩散生成吗？
+├─ 是 → dInfer（或 SGLang 的块级扩散支持）
+│        → 注意：指标口径不同，不能与 AR 引擎直接比数字
+└─ 否 → 是混合线性注意力模型？
+   ├─ 是 → 需要引擎同时管理 KV 与递归状态
+   │      → 优先 vLLM（混合缓存管理器 + CUDA Graph 默认开启）
+   │      → 关键验证项：CPU launch 开销是否吃掉低并发延迟收益
+   └─ 否 → 主负载是什么？
+      ├─ 前缀高度重叠（agent / few-shot / 多轮）→ SGLang
+      ├─ 极致性能 + 全 NVIDIA 栈 + MoE 大规模 → TensorRT-LLM
+      ├─ 硬件/模型覆盖广度优先 → vLLM
+      └─ 端侧 / CPU → llama.cpp / MLC-LLM
+```
+
+### 18.8 跨引擎对比的三条纪律
+
+1. **固定后端与量化方案**。同一模型在不同引擎上可能走不同的 attention 后端（见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)），不固定就没有可比性。
+2. **固定 SLO 口径**。用 goodput 而不是 raw token/s 比较（见[第 16 章](/part3/observability-slo)）。
+3. **固定 prefix caching 开关**。一个引擎默认开、一个默认关，对比结果无意义。
+
 ## 源码走读建议
 
-对比三者的 scheduler 主循环：vLLM V1 的"统一 token 预算"、SGLang 的"最长前缀优先"、TensorRT-LLM 的"in-flight batching + 编译期批大小推断"——同一个 continuous batching 思想的三种工程表达。
+对比三者的 scheduler 主循环：vLLM V1 的"统一 token 预算"、SGLang 的"最长前缀优先"、TensorRT-LLM 的"in-flight batching + 编译期批大小推断"——同一个 continuous batching 思想的三种工程表达。再对比 dInfer 的步级调度：**它把"调度单位"从 token 换成了去噪步**，这是范式差异在代码结构上的直接体现。
 
 ## 小结
 
-引擎选型是"工作负载 × 硬件 × 团队能力"的交集，不存在 universally best 的引擎。用第 16 章的压测方法论在自己的流量上做最终裁决。
+引擎选型是"工作负载 × 硬件 × 团队能力"的交集，不存在 universally best 的引擎。2026 年的新增变量是**范式分化**：扩散模型有自己的引擎，混合注意力模型对缓存管理提出了新要求。用第 16 章的压测方法论在自己的流量上做最终裁决。
 
 ## 参考资料
 
-- [vLLM](https://github.com/vllm-project/vllm)｜[SGLang](https://github.com/sgl-project/sglang)｜[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)｜[TGI](https://github.com/huggingface/text-generation-inference)｜[MLC-LLM](https://github.com/mlc-ai/mlc-llm)｜[llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [vLLM](https://github.com/vllm-project/vllm)｜[SGLang](https://github.com/sgl-project/sglang)｜[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)｜[TGI](https://github.com/huggingface/text-generation-inference)｜[MLC-LLM](https://github.com/mlc-ai/mlc-llm)｜[llama.cpp](https://github.com/ggml-org/llama.cpp)｜[dInfer](https://github.com/inclusionAI/dInfer)
+- [Flash Linear Attention（线性注意力算子）](https://github.com/fla-org/flash-linear-attention)
+- [vLLM 官方博客：Qwen3-Next 支持](https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-09-11-qwen3-next.md)

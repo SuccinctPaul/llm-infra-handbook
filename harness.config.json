@@ -1,25 +1,108 @@
 {
-  "pagesDir": "src/pages",
+  "$comment": "llm-infra-handbook — 《云端大模型推理：从模型原理到 MaaS 平台》。跨仓库通用层（kit）的配置。",
+  "contentDir": "src/pages",
   "sidebarConfig": "vocs.config.ts",
-  "knownDirs": ["introduction", "part1", "part2", "part3", "part4", "reference", "appendix"],
-  "thresholds": {
-    "minLines": 40,
-    "maxDescriptionLength": 120,
-    "maxHeadingJump": 1
+  "structureSpec": "structure.md",
+
+  "pageTypes": {
+    "deep": {
+      "match": ["part*/*-deep-dive.mdx", "part*/*-deep-dive.md"],
+      "extension": ".mdx",
+      "requireSections": [
+        ["小结", "TL;DR"],
+        ["参考资料", "延伸阅读"]
+      ],
+      "maxLines": 700,
+      "requireReferenceSection": true
+    },
+    "labs": {
+      "match": ["labs/**"],
+      "extension": ".mdx",
+      "requireSections": [
+        ["小结", "TL;DR"],
+        ["参考资料", "延伸阅读"]
+      ],
+      "maxLines": 700,
+      "requireReferenceSection": true
+    },
+    "part-index": {
+      "match": ["part*/index.mdx", "part*/index.md"],
+      "extension": ".mdx",
+      "requireSections": [],
+      "maxLines": 300
+    },
+    "chapter": {
+      "match": ["part*/*.mdx", "part*/*.md"],
+      "extension": ".mdx",
+      "requireSections": [
+        ["小结", "TL;DR"],
+        ["参考资料", "延伸阅读"]
+      ],
+      "maxLines": 700,
+      "requireReferenceSection": true,
+      "requireChapterSummary": true
+    },
+    "appendix": {
+      "match": ["appendix/**"],
+      "extension": ".mdx",
+      "requireSections": [],
+      "maxLines": 900
+    },
+    "reference": {
+      "match": ["reference/**", "introduction/**"],
+      "extension": ".mdx",
+      "requireSections": [],
+      "maxLines": 900
+    },
+    "default": {
+      "match": ["**/*"],
+      "requireSections": [],
+      "maxLines": 700
+    }
   },
-  "fillerWords": ["众所周知", "需要注意的是", "显而易见", "不难看出", "不言而喻"],
-  "caliberMarkers": ["实测", "自测", "测量", "口径", "数据来源", "见附录 D", "以官方文档为准"],
-  "versionMarkers": ["以官方文档为准", "以官方仓库为准", "以官方文档与仓库为准"],
-  "rules": {},
+
+  "thresholds": {
+    "maxLines": 700,
+    "maxHeadingDepth": 4,
+    "maxConsecutivePoints": 5,
+    "pointLengthForCollapse": 60
+  },
+
+  "bannedTerms": [
+    "赋能", "一站式", "强大", "海量", "革命性", "颠覆", "显著提升", "大幅改善",
+    "值得注意的是", "需要指出的是", "总而言之", "综上所述", "让我们", "深入探讨",
+    "在当今", "这标志着", "值得一试", "前景广阔", "本文认为", "本手册认为"
+  ],
+  "noteismTerms": ["本轮", "本次调研", "下一轮", "待补", "抓取失败", "未取到"],
+
+  "allowedFenceLangs": [
+    "bash", "sh", "shell", "python", "py", "js", "javascript", "ts", "typescript", "json", "jsonc",
+    "yaml", "yml", "toml", "text", "plaintext", "diff", "console", "sql", "html", "xml", "csv",
+    "dockerfile", "dockerignore", "gitignore", "nginx", "conf", "makefile", "latex", "mermaid",
+    "protobuf", "env", "markdown", "rust", "rs", "go", "cpp", "c", "java", "kotlin", "swift",
+    "r", "julia", "haskell", "scala", "lua", "perl", "ruby", "php", "cs", "vb", "asm", "wasm",
+    "graphql", "proto", "cuda", "cmake", "docker", "nginxconf", "prometheus", "grafana", "yamlconf"
+  ],
+  "headingPunctuation": [],
+
+  "frontmatterExtensions": [".mdx"],
+  "requiredFrontmatter": ["title", "description"],
+
+  "requireSections": {
+    "extendedReading": ["延伸阅读", "扩展阅读"],
+    "chapterSummary": ["本章小结", "小结"],
+    "references": ["参考资料", "延伸阅读"]
+  },
+
+  "rules": {
+    "enabled": null,
+    "disabled": ["SRC-003"]
+  },
   "ignore": [],
-  "profiles": [
-    { "id": "site-index", "path": "^index\\.mdx$", "requiredSections": [] },
-    { "id": "part-index", "path": "^part[1-4]/index\\.mdx$", "requiredSections": ["章节导航"] },
-    { "id": "chapter", "nav": "^\\d+\\.", "requiredSections": ["小结", "参考资料"] },
-    { "id": "deep-dive", "nav": "^深挖", "requiredSections": ["小结", "参考资料"] },
-    { "id": "extension", "nav": "^(延伸|实战)", "requiredSections": ["小结", "参考资料"] },
-    { "id": "appendix", "path": "^appendix/", "requiredSections": [] },
-    { "id": "reference", "path": "^reference/", "requiredSections": [] },
-    { "id": "introduction", "path": "^introduction/", "requiredSections": [] }
-  ]
+
+  "numberAllowlist": [],
+  "verifiedArtifacts": { "pypi": [], "github": [] },
+  "knownChapterNumbers": [],
+  "checkCitationTraceability": true,
+  "defaultRequireReferenceSection": false
 }

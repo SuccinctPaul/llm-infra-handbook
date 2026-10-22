@@ -35,10 +35,15 @@ sidebar_position: 0.0
 - **专用算法 + 专用机器**：通用模型不等于通用推理引擎，成本效率来自算法与硬件的深度协同。
 - **推理经济学（goodput 优先）**：一切优化以 SLO 约束下的有效吞吐为度量，而非无约束的原始吞吐。
 - **KVCache 是一等公民**：显存是最贵资源，KV Cache 的管理、分层与复用是云端推理的主线。
+- **三条独立的轴**：模型的记忆形态（增长的 KV / 固定大小状态 / 混合）、激活形态（Dense / MoE）、生成形态（自回归 / 并行去噪）共同决定部署形态——2026 年的新模型主要在这三条轴上分叉。
 
 ## 快速入口
 
-- [快速开始：本地运行与文档贡献](/introduction/getting-started)
-- [全书地图：章节总览与标记约定](/introduction/structure)
-- [第一部分 · 地基层](/part1)
-- [附录 · 术语表](/appendix/glossary)
+| 入口 | 链接 |
+|---|---|
+| 快速开始：本地运行与文档贡献 | [/introduction/getting-started](/introduction/getting-started) |
+| 全书地图：章节总览与标记约定 | [/introduction/structure](/introduction/structure) |
+| 第一部分 · 地基层 | [/part1](/part1) |
+| 第四部分 · 生态与实践层 | [/part4](/part4) |
+| 附录 A · 术语表 | [/appendix/glossary](/appendix/glossary) |
+| 附录 G · 常见决策问答 | [/appendix/faq](/appendix/faq) |

@@ -1,69 +1,124 @@
-# 云端大模型推理手册 · 工作说明
+# AGENTS.md — 云端大模型推理：从模型原理到 MaaS 平台
 
-> 本文件是本仓库的**唯一入口**：任何 agent（OpenCode / Claude Code / Codex / Cursor…）读到这个仓库，
-> 先读这里，再按需读 `rules/` 与 `skills/`。人也按这套流程维护。
+> 从 0 开始理解、搭建并优化一套高可用、高性能、低成本的 Model-as-a-Service 平台。
+> 模型结构、硬件、算子、引擎、网关、缓存、调度，都是达成这一目的的手段；MaaS 工程是终点。
+>
+> 站点框架是 [Vocs](https://vocs.dev)。正文在 `src/pages/`，全书结构总纲在 `structure.md`。
 
-## 这是什么
+## 0 · 硬约束（每次动手前先看）
 
-《云端大模型推理：从模型原理到 MaaS 平台》的 Vocs 文档站。
+1. **不手写页面文件** —— 一律 `npm run new <profile> <slug>`，模板是骨架的唯一来源。
+2. **不跳过校验** —— 说「做完了」之前必须 `npm run check` 通过（exit 0）。
+3. **不改门禁来让它通过** —— 改 `harness.config.json` 绕过等于删掉规则。
+4. **不写占位符引用** —— `xxxx` / 截断的 DOI 是伪造指纹，比没引用更糟（SRC-004）。
+5. **不改规则只改一处** —— `rules/catalog.json`（机器读）与 `rules/05-validation.md`（人读）必须同步改，`VAL-002` 会拦住漂移。
+6. **每一页必须登记进 sidebar** —— Vocs 不自动收录页面，漏登记等于该页不存在（ARC-002）。
+7. **章节号连续** —— 一个目录下的 `chapter-N.md` 编号不能跳号（ARC-004）。
 
-- 页面：`src/pages/**/*.mdx`，路由 = 路径去掉 `.mdx`（`part1/index.mdx` → `/part1`）
-- 导航：`vocs.config.ts` 的 sidebar 是**唯一权威**（顺序、命名、归属）
-- 规划：`structure.md` 是**写作意图**；与实际页面冲突时以页面与 sidebar 为准
-- 规模：4 部分 23 章 + 深挖/延伸篇 + 附录 A–G + API 参考
+## 1 · 地图
 
-## 动手前必读
+```
+src/pages/
+├── index.mdx              首页
+├── introduction/          导言 · 全书地图 · 写作结构
+├── part1/                 第一部分 地基层：推理与 LLM 基础原理
+├── part2/                 第二部分 引擎层：把模型在硬件上跑快
+├── part3/                 第三部分 平台层：把引擎变成可运营的 MaaS
+├── part4/                 第四部分 生态实践层：业界怎么做 · 端到端调优
+├── appendix/              附录：术语表、FAQ、参考资料、代码映射、基准、开源清单、学习路径
+└── reference/             参考：API 索引、指标、连接器
 
-| 做什么 | 读哪个文件 |
-|---|---|
-| 判断页面归属、类型、骨架 | `rules/01-architecture.md` |
-| 写正文（语气、可扫读、可验证结果） | `rules/02-content.md` |
-| 事实、引用、性能口径、单一事实来源 | `rules/03-sources.md` |
-| frontmatter、MDX、链接、排版 | `rules/04-format-mdx.md` |
-| 提交前校验 | `rules/05-validation.md` |
-
-**skills（本仓库自带，按需加载）**
-
-| 何时用 | 读这个文件 |
-|---|---|
-| 新增或重写一页 | `skills/write-page/SKILL.md` |
-| 评审已有页面 | `skills/review-page/SKILL.md` |
-| 核验事实与性能数字 | `skills/fact-check/SKILL.md` |
-
-## 硬约束（不可协商）
-
-1. **新增页面必须登记 `vocs.config.ts`**，否则孤儿页校验报错（IA-001）。
-2. frontmatter 必含 `title` / `description` / `sidebar_position`；H1 与 title 语义一致。
-3. **代码块外不得出现 `{` `}` `<Tag>`** —— MDX 会当表达式/组件解析，直接构建失败（FMT-004）。
-4. 代码块必须标语言；围栏必须闭合。
-5. 中文与英文/数字之间留一个空格；中文引号用 ASCII 双引号 `"`；中文语境用全角标点。
-6. **性能数字必须标口径**（测量条件 + 来源 + SLO 口径）；版本敏感项标「以官方文档为准」。
-7. 章节/深挖/延伸页结尾保留「小结」与「参考资料」；部件导言页保留「章节导航」。
-8. 一个事实只在权威出处定义，其余页面给链接，不复制全文。
-9. **改标题 = 改锚点**：所有指向它的链接必须同步更新。
-10. 不擅自改 `structure.md` 的规划意图；结构确需变更时先说明再改。
-
-## 常用命令
-
-```bash
-node scripts/validate.mjs             # 全量校验（error 阻断提交，warn 提示）
-node scripts/validate.mjs --json      # 机器可读
-node scripts/new-page.mjs <part> <slug> "标题"   # 建页 + 登记侧边栏
-node scripts/sync-sidebar.mjs --check # 报告四处导航漂移
-node scripts/stats.mjs                # 页数 / 行数 / 字数
-npm run dev                           # 本地预览（需要先 npm install）
+structure.md               全书结构总纲（四部分二十三章 + 附录），与实现同步
 ```
 
-## 提交前
+页面命名：
+
+| 类型 | 命名 | 例子 |
+|---|---|---|
+| 章 | `partN/kebab-case.mdx` | `part1/modern-architectures.mdx` |
+| 深挖页 | `partN/*-deep-dive.mdx` | `part1/attention-and-rope-deep-dive.mdx` |
+| 部分导言 | `partN/index.mdx` | `part3/index.mdx` |
+
+## 2 · 命令
 
 ```bash
-node scripts/validate.mjs    # 必须 0 error
+npm run check          # 通用层校验（harness）：信息架构 / 表达 / 来源 / MDX
+npm run check:json     # 同上，机器可读
+npm run check:strict   # warn 级也失败
+npm run build          # 校验 + vocs 构建
+npm run teeth          # 门禁自检：证明每个门禁真的会报错
+npm run new <profile> <slug>   # 从模板脚手架
+npm run sync-nav       # sidebar ↔ 内容树对账
+npm run stats          # 内容统计
 ```
 
-再过一遍 `rules/05-validation.md` 第 3 节的人工清单（9 条）。
+**提交前必跑**：`npm run check`。pre-commit hook 会自动跑。
 
-## 边界
+`npm run check` 的失败项分三类：
+- **error** —— 必须修
+- **warn** —— 判断题，决定了就得做
+- **known** —— 已登记的存量问题（`harness.baseline.json`），不拦但会报；新增同类问题会拦
 
-- 本仓库**只放文档**；附录 F 规划的 `code/` 实验目录尚未创建。
-- 脚本零依赖、Node ≥ 18；**不要为了脚本引入依赖**。
-- 仓库目前没有 CI，校验靠本地执行。
+## 3 · 规则（常驻，必须遵守）
+
+`rules/` 是符号链接到共享 kit，五个文件，每次会话自动加载：
+
+| 文件 | 管什么 | 规则 ID |
+|---|---|---|
+| `rules/01-architecture.md` | 放哪、叫什么、怎么登记 | ARC-* |
+| `rules/02-content.md` | 怎么写、怎么让读者能验证 | TXT-* |
+| `rules/03-sources.md` | 数字从哪来、同一指标口径是否一致 | SRC-* |
+| `rules/04-format-mdx.md` | 怎么写才能构建通过 | MDX-* |
+| `rules/05-validation.md` | 规则 ID 总表 + 人工清单 | VAL-* |
+
+**本仓库的页面骨架**（`harness.config.json` → `pageTypes`）：
+
+| profile | 必需段落 |
+|---|---|
+| `chapter` | 功能概述 · 核心内容 · 小结 · 参考资料 |
+| `deep` | 小结 · 参考资料 |
+| `part-index` | （无） |
+| `appendix` / `reference` | （无） |
+
+**版本敏感参数一律标注**「以官方文档为准」——引擎 flag、配置字段、API 参数都随版本变。
+
+## 4 · Skills（按需加载）
+
+用 `skill` 工具按 ID 加载，或在提示里写 `@skill-id`。
+
+| Skill | 何时用 | 做什么 |
+|---|---|---|
+| `write-page` | 新建页面，或重写一个校验不过的页面 | 脚手架 → 填骨架 → 登记 sidebar → 校验 → 修 |
+| `review-page` | 审阅既有页面，或发布前 | 结构 → 构建 → 来源 → 内容真伪，四层递进 |
+| `fact-check` | 核实某个数字、引用、API flag | 回到一手来源，同时验证「存在」与「是这一篇」 |
+
+## 5 · 流程
+
+### 写一页
+
+1. 读 `rules/02-content.md` 与 `rules/04-format-mdx.md`
+2. `npm run new chapter <slug> --title "标题" --dir partN`
+3. 填 frontmatter（`title` / `description` / `sidebar_position`）+ 骨架段落
+4. `npm run sync-nav --write` 登记 sidebar
+5. `npm run check` 修到全绿
+6. `npm run build` 确认能构建
+
+### 审一页
+
+1. `npm run check` 看结构类问题
+2. `review-page` skill 做四层审阅
+3. 报告按严重度排序：Blocker / Should fix / Consider
+
+### 核实一个论断
+
+1. `fact-check` skill
+2. 回到一手来源：**同时**验证「存在」与「是这一篇」
+3. 核实不了的显式标「未核实」并给复查入口，不要猜
+
+## 6 · 人工清单（机器查不出）
+
+- [ ] 推导是否真的成立（RoPE / softmax 数值稳定性 / goodput 公式）
+- [ ] 引擎行为描述是否与对应版本的官方文档一致
+- [ ] 容量与成本估算的前提假设是否写明
+- [ ] 页面归属的部分/章是否正确
+- [ ] 语气是否像人写的

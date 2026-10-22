@@ -1,13 +1,15 @@
 ---
 title: 第 20 章 · KV Cache 与数据传输生态
-description: LMCache / Mooncake / NIXL / FlexKV 对比、RDMA 传输技术与引擎集成路径。
+description: LMCache / Mooncake / NIXL / FlexKV 对比、RDMA 传输技术与引擎集成路径，含 2026 的形态异构接口。
 sidebar_position: 4.3
 ---
 
-# 第 20 章 KV Cache 与数据传输生态
+# 第 20 章：KV Cache 与数据传输生态
 
 ## 功能概述
 
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
 - **定位**：PD 分离与分级缓存把"数据搬运"推到了关键路径。本章梳理 KV 传输与缓存的开源生态。
 - **前置知识**：第 10、14 章。
 - **产出**：能为自建 MaaS 选择并验证 KV 后端与传输方案。
@@ -24,13 +26,49 @@ sidebar_position: 4.3
 | **FlexKV** | 分布式 KV 存储与缓存 | 腾讯 × NVIDIA 社区协作；支持 Mooncake Transfer Engine 分布式复用 |
 | **InfiniStore** | KV/张量存储 | 面向推理数据放置 |
 
-### 20.2 Redis/Valkey 生态与大 value 优化
+### 20.2 2026 的新变量：接口开始分层
+
+传输生态正在从"一个库解决所有搬运"变成**分层接口**：
+
+| 层 | 组件 | 职责 |
+|---|---|---|
+| 设备内 | GPUDirect RDMA / NVLink | 显存 ↔ 网卡 |
+| 节点间 | Mooncake Transfer Engine、NIXL、RDMA/RoCE | 跨机 KV 搬运 |
+| 设备间 | Cerebras 可编程 I/O、专用 context 卡交接 | **跨硬件形态**的 KV 交接 |
+| 存储层 | Mooncake Store、FlexKV、Redis、对象存储 | 长驻与跨实例复用 |
+
+**跨硬件形态的交接是新出现的一层**。Cerebras CS-4 的可编程 I/O 子系统把 I/O 延迟从 5 μs 降到 2 μs，官方明确用于"prefill 引擎处理完 prompt 后把 KV 交给 Cerebras 做 decode"，并点名 AMD Helios、AWS Trainium 为生态伙伴。NVIDIA 则在 Vera Rubin 同期发布"上下文内存"存储平台。
+
+**这一层的开放问题**：这些接口目前都是各家私有协议，尚无事实标准（第 23 章）。自建平台的应对方式是**把 KV 交接抽象成自己的一层接口**（而不是直接绑死某个厂商），至少保证更换 decode 后端时控制面不用重写。
+
+### 20.3 传输放大系数
+
+一个容易被忽略的指标：**线上实际搬运的字节数 ÷ 逻辑 KV 字节数**。
+
+```text
+放大系数 = 1.0   理想：直接搬 KV
+        > 1.0   存在中转、重复搬运、格式转换、量化-反量化往返
+```
+
+放大系数直接进入成本公式：传输成本 ≈ 放大系数 × 逻辑 KV 大小 ÷ 有效带宽。**如果 PD 分离的收益来自"消除干扰"，而传输放大会吃掉这部分收益，那么架构决策就是错的**。
+
+常见放大来源：
+
+| 来源 | 放大 |
+|---|---|
+| 跨引擎转格式（布局转换、精度转换） | 1–2× |
+| 多级中转（GPU → DRAM → 网卡 → 对端） | 1–2× |
+| 反量化后再量化（目标端精度不同） | 1–1.5× |
+
+### 20.4 Redis/Valkey 生态与大 value 优化
 
 - 定位：L3 外部存储的"到处可运行"选项；
 - 优化要点（生产实践）：C++ 客户端重写（0.3→10 GB/s）、定长 chunk 消除元数据、批量流水线、2 GB/s 检索 SLO 作为"缓存划得来"的临界；
 - 运维：TTL 管理、命名空间按租户隔离、连接池与分片。
 
-### 20.3 传输技术
+**2026 年的提示**：缓存 TTL 与 API 层 prompt caching 的 TTL 是两个概念但会互相影响——引擎侧缓存活 5 分钟，API 侧缓存断点也活 5 分钟，两者的失效时刻不同步会导致"客户端以为命中了、引擎其实重算了"。排查命中率异常时，**先把两层的 TTL 对齐**。
+
+### 20.5 传输技术
 
 | 技术 | 用途 |
 |---|---|
@@ -39,12 +77,14 @@ sidebar_position: 4.3
 | NVMe-oF | 远程块设备 |
 | 多网卡聚合 | 带宽叠加（Mooncake 多 NIC） |
 | 零拷贝 | 减少拷贝层次 |
+| 可编程 I/O | 跨硬件形态的低延迟交接（专用设备） |
 
-### 20.4 与引擎的集成路径
+### 20.6 与引擎的集成路径
 
 - vLLM：KVConnector 接口（MooncakeStoreConnector、LMCacheConnector、NIXL 等）；
 - SGLang：hierarchical cache backend + Mooncake Transfer Engine；
 - TensorRT-LLM：PD 分离的 KV 传输支持；
+- **混合线性注意力模型的新问题**：除了全注意力 KV，还有不可分页的递归状态——现有 connector 抽象围绕"KV 块"设计，状态如何序列化与跨实例传输尚无共识（见[深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention)）；
 - 标准化现状：接口在收敛（connector 化），但跨引擎的 KV 布局仍未统一——开放问题（第 23 章）。
 
 ## 使用示例：RDMA 带宽验证
@@ -58,12 +98,23 @@ ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
 
 # 判定标准（概念）：单请求 KV 传输时间远小于其预计 decode 时长
 # 传输时间 ≈ KV 大小 / 实测带宽；不足则缩小 P/D 分离粒度或提升互联
+# 聚合判据：QPS × 单请求 KV 字节数 ≤ 传输网络总带宽
 ```
+
+| 步骤 | 验证点 |
+|---|---|
+| 1. 测节点内带宽 | 结果应接近卡间互联规格的 80%+ |
+| 2. 测跨机带宽 | 若显著低于节点内，优先查网卡数量与 NUMA 绑定 |
+| 3. 算单请求传输时延 | 与该请求的预计 decode 时长对比 |
+| 4. 算聚合需求 | 与链路总带宽对比，留出 30% 余量 |
+| 5. 压测中验证 | 传输时延 P99 是否随并发上升（拥塞信号） |
 
 ## 小结
 
-KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。
+KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。2026 年的新变量是**跨硬件形态的交接接口**开始出现，以及**混合架构给 KV 接口带来的新对象**（递归状态）。
 
 ## 参考资料
 
 - [LMCache](https://github.com/LMCache/LMCache)｜[Mooncake](https://github.com/kvcache-ai/Mooncake)｜[NIXL](https://github.com/ai-dynamo/nixl)｜[FlexKV](https://github.com/taco-project/FlexKV)
+- [Cerebras CS-4 发布说明（可编程 I/O 与异构分离式推理）](https://www.globenewswire.com/fr/news-release/2026/08/19/3347356/0/en/cerebras-unveils-cs-4-up-to-30-times-faster-than-gpu-based-solutions.html)
+- [KV Connector 接口（本书 API 参考）](/reference/connector-api)

@@ -8,6 +8,8 @@ sidebar_position: 5.1
 
 ## 推理基础
 
+
+> **版本**：文中涉及的引擎 flag、配置字段与默认行为随版本变化，以官方文档为准（引用快照：2026-10）。
 | 术语 | 定义 |
 |---|---|
 | Prefill | 推理第一阶段，处理整个输入 prompt，compute-bound |
@@ -83,6 +85,9 @@ sidebar_position: 5.1
 | MLA（Multi-head Latent Attention） | 低秩潜空间注意力，大幅压缩 KV Cache |
 | Copy-on-write（KV 共享） | 前缀共享块只读，新 token 写入新块的隔离策略 |
 | HND / NHD Layout | KV 张量布局（按头连续 / 按 token 连续）；跨引擎复用的障碍之一 |
+| Eviction / Snapshot | KV 驱逐（StreamingLLM/H2O/SnapKV）/ 保留子集；驱逐过的 KV 不得穿过 PD 链路与缓存层 |
+| KIVI | Key 按通道、Value 按 token 的 KV 量化方法 |
+| Eviction Metadata | KV 传输需携带的驱逐策略/版本元数据；缺失即静默质量事故 |
 
 ## 模型架构
 
@@ -98,8 +103,21 @@ sidebar_position: 5.1
 | MTP（Multi-Token Prediction） | 多 token 预测训练目标（可作投机解码草稿头） |
 | SWA（Sliding Window Attention） | 滑动窗口注意力 |
 | RoPE / YaRN | 旋转位置编码 / 长度外推方法 |
+| Matrix Absorption | 矩阵吸收：MLA 推理时将上投影并入 Q 侧，一步完成 q·K，同时减少每步计算与 KV 读取 |
+| Latent Vector（c_t） | MLA 缓存的低秩潜向量（与解耦 RoPE 项分开存储） |
 | RMSNorm / SwiGLU | 均方根归一化 / 门控激活 |
 | Speculative Decoding α | draft token 被接受的比率，决定投机收益 |
+| 思考预算 | 推理模型在输出答案前可生成的思考 token 上限；作为请求级参数暴露给业务 |
+| Reasoning Token | 推理模型的思考 token；计入输出 token 且通常同价 |
+| 掩码扩散（Masked Diffusion） | 生成时从全 mask 出发，迭代预测并重新 mask 低置信度位置的范式 |
+| dLLM | 扩散语言模型；并行去噪替代逐 token 生成 |
+| 阈值解码 | 按置信度阈值决定每步提交多少位置的解码策略（阈值越低步数越少、质量越差） |
+| 去噪步数 T | 扩散模型生成一条序列所需的前向次数；远小于输出长度 |
+| Gated DeltaNet（GDN） | 带标量遗忘门的 delta rule 线性注意力，用固定大小递归状态替代 KV |
+| KDA（Kimi Delta Attention） | GDN 的细化：遗忘门按通道对角化，各特征维度遗忘速率独立 |
+| 递归状态 | 线性注意力用以概括历史的固定大小矩阵；大小与序列长度无关 |
+| 保留时长 | 状态中不同头/通道记住远距离信息的时长差异；状态压缩的依据 |
+| 状态检查点 | 混合模型前缀复用时，在前缀边界上物化的递归状态快照 |
 
 ## 并行与分布式
 
@@ -118,6 +136,8 @@ sidebar_position: 5.1
 | GPUDirect RDMA / NVMe-oF | GPU 显存直连网卡 / 远程块存储协议 |
 | All-to-all（dispatch/combine） | MoE 的 token 分发与回收通信 |
 | Ping-pong Pipeline | 微批在模块间往返以隐藏通信（MegaScale-Infer） |
+| Ring Attention / Ulysses | 环形传递 KV / all-to-all 重布 head 维度的两种上下文并行实现 |
+| Sequence Shard | CP 的序列切分段；切分不均会造成 rank 间 step 时间方差 |
 
 ## Kernel 与算子
 
@@ -159,6 +179,21 @@ sidebar_position: 5.1
 | ADR | 架构决策记录 |
 | Xid Error / ECC | GPU 硬件错误 / 显存纠错；掉卡检测依据 |
 | P/D Ratio（P:D） | prefill 池与 decode 池的配比 |
+| Staleness 有界 | 异步 RL 中允许 rollout 使用的权重版本落后训练步数的上界 α |
+| 轨迹级解耦 | agentic RL 中按轨迹独立推进生成/环境交互/奖励，慢任务不阻塞其他 |
+| decode 专用加速器 | 权重常驻片上 SRAM、容量小带宽极高的设备，只承担 decode |
+| context 专用卡 | 只承担 prompt 处理阶段的专用卡（如 GDDR7 大容量、算力强带宽弱） |
+| 形态异构 | 设备连编程模型都不一致的异构：通用 GPU / 专用加速器并存 |
+| 传输放大系数 | 线上实际搬运字节数 ÷ 逻辑 KV 字节数；>1 说明存在中转或格式转换 |
+| 盈亏平衡命中率 | 缓存写入成本与读取折扣相抵的命中率；低于它则缓存是净成本 |
+| Cascade Routing | 级联路由：按请求难度分配小/大模型，成本-质量的帕累托优化 |
+| Compressed FSM | 压缩有限状态机：把确定性 token 序列压缩为单步输出的约束解码优化 |
+| Constrained Decoding | 约束解码：每步用 FSM mask 非法 token，保证输出合语法 |
+| Drain / 优雅停机 | SIGTERM 后摘流量、等在途完成、断开空闲连接再退出 |
+| Idempotency Key | 幂等键：全链路透传的请求 ID，使重试与计量安全 |
+| RTO / RPO | 恢复时间目标 / 恢复点目标；推理服务通常 RPO=0 |
+| MTTR | 平均修复时间；故障库与 runbook 的直接优化目标 |
+| Chaos Engineering | 混沌工程：主动注入故障验证韧性（杀实例/网络分区/过载） |
 
 ## 安全与合规
 
@@ -199,6 +234,16 @@ sidebar_position: 5.1
 | 升级率 | 级联中被送到第二级复核的请求比例，决定级联的经济性 |
 | 误杀率 / 漏放率 | 正常内容被拦 / 违规内容未被拦；必须同时度量与进门禁 |
 | 调整单 | 账单出具后对历史账单的补差记录（只增不改） |
+| Prompt Caching | 厂商对外承诺的"前缀 KV 复用"契约：自动或显式断点 + TTL + 命中折扣 |
+| 缓存断点（Breakpoint） | 标记"到此为止可被缓存"的位置；是请求级资源，数量有上限 |
+| 缓存 TTL | 前缀缓存的存活时间；决定复用窗口的长短 |
+| 缓存写入溢价 | 首次写入缓存时相对普通输入价的加价；命中率低时会成为净成本 |
+| 前缀亲和路由 | 把相同前缀的请求导回持有其 KV 的副本的路由策略；命中率的决定因素 |
+| 缓存命中 token 数（`cached_tokens`） | 响应中报告的缓存命中 token 数（OpenAI 字段名） |
+| 语义缓存 | 按语义相似度而非 token 匹配复用完整响应；带近似性 |
+| 失配成本 | 用语义相近请求的历史答案作答的期望效用损失 |
+| 缓存碰撞攻击 | 攻击者构造与受害者查询碰撞的请求，使其收到攻击者选定的响应 |
+| Lookahead Key | 由响应前若干 token 派生的校验键，用于防御缓存碰撞 |
 
 ## 批处理
 
@@ -210,6 +255,73 @@ sidebar_position: 5.1
 | 断点续跑 | 实例被回收后由其他实例接管未完成分片（分片状态需外置） |
 | 完成窗口 | 批任务承诺的完成时间上限（不是 SLA 上限，而是承诺） |
 
+## 输入与采样
+
+| 术语 | 定义 |
+|---|---|
+| BPE / SentencePiece / Unigram | 三大 tokenizer 算法家族；现代默认字节级 BPE |
+| 词表压缩率 | 同文本的 token 数之比；跨模型对比 TTFT 必须按 token 归一 |
+| Chat Template | 消息序列渲染为 prompt 字符串的模板；变量内容须后置以保护前缀缓存 |
+| min_p / typical | 相对最大概率的动态阈值 / 按信息量选典型 token 的采样策略 |
+| logits_processor | 采样前的分布修正链（重复惩罚、约束 mask 等），顺序在 temperature 之前 |
+| Batch Invariance | 结果不随 batch 组成变化的理想属性；推理系统默认不满足，需专门工程 |
+| 确定性模式 | 引擎提供的可复现推理选项（牺牲少量吞吐）；评测/审计必备 |
+
+## Prefill/Decode 与 kernel
+
+| 术语 | 定义 |
+|---|---|
+| FlashDecoding / split-KV | 单请求 KV 切多 SM 并行的小 batch decode 加速 |
+| chunked prefill 总计算不变 | 分块只改排程不改总 FLOPs；常见误解 |
+| CUDA Graph | 捕获 kernel 序列一次提交回放，消除 launch 开销；形状敏感 |
+| 形状分桶 | 把动态形状离散化为桶以复用 graph；与分配器碎片控制协同 |
+| Ring / Tree / NVLS | all-reduce 的三种算法：大消息带宽最优 / 小消息延迟最优 / 多机层次式 |
+| all-to-all regime | MoE 通信的两种模式（高吞吐/低延迟）不能共存于同一通信组 |
+| 激活峰值 | prefill 阶段的显存峰值，由 chunk 大小控制；与 KV 账本并列的第二本账 |
+| Workspace | 预分配的激活/临时显存；静态预留换取可预期性 |
+
+## 平台与治理
+
+| 术语 | 定义 |
+|---|---|
+| DRF / WFQ | 主导资源公平 / 加权公平队列；多租户预算分配算法 |
+| 底线份额 | 每租户的最低预算保障，防小租户被零封 |
+| Aging（老化） | 等待超时提升优先级，防饥饿 |
+| 复合 SLO | 请求级多条件同时满足（TTFT + ITL + 质量） |
+| Burn Rate | 错误预算消耗速率；多窗口（1h/6h）告警 |
+| IC（Incident Commander） | 事故指挥官：决策协调而不亲自操作 |
+| Postmortem | 无责复盘：时间线、根因、行动项（有 owner 与截止） |
+| MTTD / MTTA / MTTR | 检测 / 响应 / 恢复时间；值班体系的核心度量 |
+| 声明式管理面 | 提交期望状态由平台调和；幂等、可 diff、可回滚 |
+| Dry-run | 变更预览：返回将产生的变更清单而不执行 |
+| Cascade Routing | 按请求难度级联到不同规格模型的成本-质量优化 |
+| Encoder Cache | ViT 等编码器输出的跨实例缓存；EPD 三分离的收益来源 |
+| cached_tokens 计价 | 前缀命中 token 的折扣定价；2026 年云厂商标配 |
+
+## 系统与工程（第三批）
+
+| 术语 | 定义 |
+|---|---|
+| Token Choice / Expert Choice | MoE 路由的两种范式：每 token 选专家 / 每专家选 token |
+| 无辅助损失均衡 | 动态调整专家 bias 而非加 loss 的负载均衡（DeepSeekMoE） |
+| 容量因子（Capacity Factor） | MoE 训练时每专家可处理 token 的上限；推理不允许丢弃 |
+| GQA 组（group） | 一个 KV 头服务的 Q 头数；TP 切分时需按组对齐 |
+| enforce-eager | 禁用 CUDA Graph 的调试/对比选项 |
+| expandable_segments | PyTorch 分配器的抗碎片模式 |
+| X-Accel-Buffering | 代理缓冲开关；流式响应必须设为 no |
+| 增量解码器 | 处理 token→bytes 的 UTF-8 边界，暂存不完整字符的组件 |
+| Drain（排水） | 优雅停机时等待在途请求完成的阶段 |
+| 尾部采样 | 只保留慢请求/错误的 trace 采样策略（保问题不丢） |
+| 基数（Cardinality） | label 唯一组合数；高基数会打爆 TSDB |
+| 数据分级（L1–L3） | 敏感/可脱敏/公开的数据分级；决定端侧还是云端处理 |
+| GGUF k-quant | llama.cpp 的混合精度量化格式（Q4_K_M 等） |
+| 统一内存 | Apple Silicon 的 CPU/GPU 共享内存；端侧容量规划的新账本 |
+| vLLM-Ascend / MindIE | 昇腾 NPU 的 vLLM 插件路线 / 原生推理引擎 |
+| 知识地图 | 按主题（而非目录）组织的交叉索引，手册的检索入口 |
+| 能力模型（L1–L5） | 推理工程师的五级成长阶梯：集成→运维→性能→架构→专家 |
+| 机架级系统 | NVL72 类 72 GPU 统一域；调度单位从"节点"变"机架" |
+| 自调优推理 | 按流量画像自动搜索参数并按 regime 切换的系统能力 |
+
 ## 开源项目速查
 
 | 项目 | 一句话 |
@@ -220,4 +332,6 @@ sidebar_position: 5.1
 | llm-d / AIBrix / Dynamo / KServe / Ray Serve / BentoML / Triton | 服务框架与平台 |
 | HAMi / Volcano / GPUStack / KubeRay | 异构调度与算力管理 |
 | FlashAttention / DeepEP / xgrammar / CUTLASS | 算子与约束解码组件 |
+| Flash Linear Attention（FLA） | 线性注意力算子库（GDN / KDA / GLA 的 Triton 实现） |
+| dInfer | 面向扩散语言模型的推理引擎，提供步级调度与缓存 |
 | Redis / Valkey | 常用 KV 外部存储后端 |

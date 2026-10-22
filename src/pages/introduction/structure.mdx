@@ -15,6 +15,40 @@ sidebar_position: 0.2
 | 平台层 | 第 12–17 章 | 怎么把引擎变成高可用/低成本/多租户的 MaaS？ |
 | 生态实践层 | 第 18–23 章 | 业界怎么做？如何从零搭一个？ |
 
+## 按读者问题索引
+
+不知道该从哪章开始时，直接查问题：
+
+| 我要解决的问题 | 先读 | 再读 |
+|---|---|---|
+| 这个模型要多少显存、并发上限是多少 | [第 2 章](/part1/prefill-and-decode) | [深挖 · 推理定量工具箱](/part1/inference-math-toolkit) |
+| 为什么我的 TTFT 很差 | [深挖 · 请求生命周期](/part3/request-lifecycle) | [延伸 · 故障排查案例库](/part3/troubleshooting) |
+| 为什么我的 ITL 很差 | [第 2 章](/part1/prefill-and-decode) | [第 6 章](/part1/quantization)、[深挖 · 投机解码数学](/part1/spec-decoding-math) |
+| 缓存命中率上不去 | [第 3 章](/part1/kv-cache-management) | [延伸 · Prompt 缓存语义](/part3/prompt-cache-semantics)、[第 13 章](/part3/gateway-routing-tenancy) |
+| 要买多少卡 | [第 16 章](/part3/observability-slo) | [延伸 · 容量规划方法论](/part3/capacity-planning) |
+| 一次请求要多少钱 | [第 17 章](/part3/cost-optimization) | [延伸 · 计量计费](/part3/metering-billing) |
+| 选哪个引擎 | [第 18 章](/part4/engines-survey) | [第 19 章](/part4/serving-frameworks)、[附录 G](/appendix/faq) |
+| 选哪个卡 | [第 7 章](/part2/accelerators) | [第 11 章](/part2/heterogeneous-compute) |
+| 新模型架构怎么接 | [第 1 章](/part1/modern-architectures) | [深挖 · 混合线性注意力](/part1/hybrid-linear-attention)、[深挖 · 扩散语言模型](/part1/diffusion-llm-inference) |
+| 上线前的质量把关 | [延伸 · 评测与质量闭环](/part4/eval-quality-loop) | [延伸 · 模型发布灰度](/part4/model-release-canary) |
+| 服务在生产上崩了 | [延伸 · 可靠性与容灾设计](/part3/reliability-and-failover) | [延伸 · 故障排查案例库](/part3/troubleshooting) |
+| 我要自己搭一套 | [第 22 章](/part4/build-from-scratch) | [实战 · 端到端性能调优手册](/part4/performance-playbook) |
+
+## 三条轴 × 四层：怎么读这本手册
+
+第 1 章提出的三条轴（**记忆形态 / 激活形态 / 生成形态**）不只属于第 1 章——它们决定了这 76 页各自在讲什么。下表是横向索引：
+
+| 轴 | 取值 | 地基层 | 引擎层 | 平台层 | 生态层 |
+|---|---|---|---|---|---|
+| **记忆形态** | 增长的 KV | [第 3 章](/part1/kv-cache-management)、[第 5 章](/part1/long-context) | [第 14 章](/part3/kv-cache-infra) | [第 20 章](/part4/kv-transfer-ecosystem) | — |
+| | 固定大小状态 | [深挖 · 混合线性注意力](/part1/hybrid-linear-attention) | — | [第 23 章](/part4/open-problems) | — |
+| **激活形态** | Dense | [第 1 章](/part1/modern-architectures) | [第 9 章](/part2/multi-gpu-parallelism) | — | — |
+| | MoE | [第 1 章](/part1/modern-architectures) | [深挖 · MoE 推理服务工程](/part2/moe-serving-deep-dive) | — | — |
+| **生成形态** | 自回归 | [第 4 章](/part1/decoding-and-sampling) | [第 8 章](/part2/engine-internals) | [第 13 章](/part3/gateway-routing-tenancy) | [第 18 章](/part4/engines-survey) |
+| | 并行去噪 | [深挖 · 扩散语言模型](/part1/diffusion-llm-inference) | [第 18 章](/part4/engines-survey) | [第 23 章](/part4/open-problems) | — |
+
+**读法建议**：沿"轴"纵向读（把同一概念的纵向链路读完），再沿"层"横向读（每层的主干章 + 相关延伸篇）。只沿一条线读，会漏掉跨层的耦合——比如"混合线性注意力"同时改动了第 1 章的成本结构、第 14 章的缓存对象和第 23 章的开放问题。
+
 ## 第一部分 · 地基层（第 1–6 章）
 
 读完本部分，读者应能用第一性原理解释每一项优化的动机。
@@ -74,11 +108,22 @@ sidebar_position: 0.2
 | 深挖 · 推理定量工具箱 | 一 | 显存账本、Roofline、排队论、成本模型 | 可运行的计算脚本 |
 | 深挖 · PagedAttention 源码走读 | 一 | vLLM BlockPool / SGLang RadixCache | 命中率实验与调参表 |
 | 深挖 · 投机解码的数学 | 一 | 接受率 α、最优 k、收益判据 | 判断投机是否划算 |
+| **深挖 · 混合线性注意力与状态缓存** | 一 | GDN / KDA 状态递归、混合比例、状态检查点 | 长上下文的显存账本与缓存新形态 |
+| **深挖 · 扩散语言模型（dLLM）推理** | 一 | 并行去噪、阈值解码、加速谱系 | 新型推理范式的系统改造清单 |
+| 深挖 · 约束解码（结构化输出） | 一 | 有限状态机、约束与质量的权衡、验收指标 | 让输出可解析而不失质量 |
+| 深挖 · MLA 与矩阵吸收 | 一 | 低秩潜空间、矩阵吸收、decode 路径 | 把 KV 压缩做到 kernel 里 |
+| 深挖 · KV 压缩与驱逐 | 一 | 量化、重要性驱逐、注意力分布 | 长上下文的显存账本优化 |
+| 深挖 · Tokenizer 与输入处理 | 一 | BPE/Unigram、词表代价、chat template | 输入侧被低估的一环 |
+| 深挖 · 采样策略家族 | 一 | 各类采样的分布变换本质与代价 | 把采样参数调对 |
+| 深挖 · 数值确定性与 Batch Invariance | 一 | 非确定性的四个来源 | 回归测试与评测可信度 |
+| 深挖 · 注意力家族推理成本模型 | 一 | MHA/GQA/MLA/SWA/线性注意力的统一账本 | 架构选型的量化依据 |
 | 深挖 · 推理调度器设计 | 二 | token 预算、优先级、抢占、公平性 | 调参决策树 |
 | 深挖 · 推理 Kernel 优化 | 二 | FlashAttention / CUTLASS / 融合 / GroupGEMM | 优化流程与陷阱表 |
 | 深挖 · MoE 推理服务工程 | 二 | EP 度、regime、EPLB、量化 | MoE 部署决策流程 |
 | **深挖 · 引擎后端与特性兼容矩阵** | 二 | 后端选择逻辑、特性×特性/×硬件矩阵 | "为什么报不支持"的排查手册 |
-| **深挖 · GPU 共享原语：MIG、MPS 与 vGPU** | 二 | 隔离层次、MIG profile、MPS 与软切分 | 多租户切分方案的选型依据 |
+| 深挖 · GPU 共享原语：MIG、MPS 与 vGPU | 二 | 隔离层次、MIG profile、MPS 与软切分 | 多租户切分方案的选型依据 |
+| 深挖 · 权重加载与冷启动工程 | 二 | 权重格式、分片加载、内存映射、预热 | 冷启动时间的构成与优化 |
+| 深挖 · 上下文并行（CP）系统工程 | 二 | CP 切分、通信量、环形注意力、与 TP 的关系 | 长上下文 prefill 的扩展手段 |
 | 延伸 · 多模态推理服务 | 三 | EPD 三分离、encoder 缓存、视觉 token 账本 | 多模态部署与避坑 |
 | 延伸 · 容量规划方法论 | 三 | 流量画像 → 副本数推导 | 容量评审模板 |
 | 延伸 · 故障排查案例库 | 三 | 15 个症状 → 定位 → 修复 | 值班时的第一落点 |
@@ -93,6 +138,26 @@ sidebar_position: 0.2
 | 实战 · 端到端性能调优手册 | 四 | 基线 → 定位 → 优化矩阵 → 验收 | 可复现的调优流程 |
 | **延伸 · 推理评测与质量闭环** | 四 | golden set、judge 校准、A/B 显著性 | 质量门禁与样本量 |
 | **延伸 · 模型发布、灰度与回滚** | 四 | 版本化、灰度策略、缓存键绑定 | 发布流水线与回滚判据 |
+| **延伸 · Prompt 缓存语义与计费** | 三 | 缓存断点、TTL、命中计量、三价 | 前缀缓存的对外契约与账单归属 |
+| 延伸 · 语义缓存：理论、攻击与工程 | 三 | 失配成本、在线决策、缓存碰撞攻击 | 近似缓存的正确性边界 |
+| 深挖 · 请求生命周期与超时预算 | 三 | 全链路时序、分段耗时、超时反推、背压 | 从"引擎调参"到"延迟工程" |
+| 延伸 · 多模型路由与级联推理 | 三 | 模型选择、级联、难度预测、成本分档 | 一个入口服务多个模型的策略 |
+| 延伸 · 可靠性与容灾设计 | 三 | 故障模型、重试幂等、健康检查、多 AZ | 生产化必须补齐的可靠性工程 |
+| 深挖 · Prefill / Decode 优化专题 | 二 | 两阶段的算子级优化、split-KV、kernel 组合 | 把两个阶段分别榨干 |
+| 深挖 · CUDA Graph 与编译栈 | 二 | 图捕获、编译缓存、Triton 编译 | 消除 launch 与编译开销 |
+| 深挖 · 集合通信算法与拓扑 | 二 | ring/tree/NVLS、拓扑感知选路 | 通信开销的底层机制 |
+| 深挖 · 激活显存与 Workspace 管理 | 二 | 激活峰值、workspace 分配、碎片 | 显存账本里最容易被漏掉的一块 |
+| 深挖 · 部署拓扑图集 | 二 | 单机/多机/PD/多区域的拓扑与取舍 | 画自己的部署图 |
+| 深挖 · 多模态 Kernel 与预处理 | 二 | 图像解码、视觉 token 化、encoder 调度 | 多模态的 CPU/GPU 分界 |
+| 延伸 · 多租户调度公平性算法 | 三 | DRF、隔离、权重共享 | 多租户的资源分配算法 |
+| 延伸 · SLO 体系设计 | 三 | SLI 定义、分层承诺、错误预算 | 对外承诺怎么量化 |
+| 延伸 · 事故管理与复盘 | 三 | 事故分级、时间线、复盘模板 | 故障之后的组织能力 |
+| 延伸 · 管理面 API 设计 | 三 | 注册、部署声明、幂等语义 | 控制面的对外契约 |
+| 延伸 · 告警与 On-call 工程 | 三 | 告警分级、值班、疲劳控制 | 让告警真的有人看 |
+| 深读 · 论文精读系列 | 四 | 逐篇的方法、数据、局限 | 把关键论文读透 |
+| 综合 · 系统设计：从零设计一个 MaaS 平台 | 四 | 端到端设计、跨主题权衡 | 整体该怎么设计 |
+| 前沿 · 2026 前沿追踪 | 四 | 新模型、新硬件、新协议 | 最近有什么新东西 |
+| 实战 · 复现实验手册（8×H100） | 四 | 基线环境、压测脚本、结果记录 | 可复现的性能数据产出流程 |
 
 ## 标记约定
 

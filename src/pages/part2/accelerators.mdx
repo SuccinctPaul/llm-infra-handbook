@@ -1,48 +1,171 @@
 ---
 title: 第 7 章 · 加速器架构基础
-description: NVIDIA / AMD / 昇腾 / 国产加速卡的推理视角：带宽、互联与"带宽墙"。
+description: NVIDIA / AMD / 昇腾 / SRAM 架构加速器的推理视角：带宽、容量、互联与"带宽墙"，含 2026 代际对比。
 sidebar_position: 2.1
 ---
 
-# 第 7 章 加速器架构基础
+# 第 7 章：加速器架构基础
 
 ## 功能概述
 
-- **定位**：用推理的语言重新讲硬件。推理选型的第一指标不是 TFLOPS，而是**显存带宽**。
+- **定位**：用推理的语言重新讲硬件。推理选型的第一指标不是 TFLOPS，而是**显存带宽**与**能装下多少权重**。
 - **前置知识**：第 2 章（Roofline）。
-- **产出**：读懂硬件规格表，判断某卡型适配某模型/某阶段（prefill 或 decode）。
+- **产出**：读懂硬件规格表，判断某卡型适配某模型/某阶段（prefill 或 decode），并能解释 2026 年为什么出现了"decode 专用加速器 + prefill 引擎"的组合形态。
 
 ## 核心内容
 
-### 7.1 NVIDIA 架构
+### 7.1 选型的两个公式
+
+推理选型其实只有两个约束：
+
+```text
+容量约束：  权重字节数 + KV 字节数 ≤ 可用显存
+带宽约束：  decode 吞吐上限 ≈ 显存带宽 / (每 token 读取的权重 + KV 字节数)
+```
+
+两个约束互相拉扯：
+
+- **容量不够** → 必须切分（TP/PP）或卸载（KV offload、权重 offload）；
+- **带宽不够** → 必须压缩（量化、MLA）或换硬件。
+
+| 卡型的天然倾向 | 原因 |
+|---|---|
+| 大显存 + 高带宽 | 两者兼顾，什么都能跑 |
+| 大显存 + 低带宽 | 容量够但慢，适合 prefill（算力密集） |
+| 小显存 + 极高带宽 | 装不下大模型，但 decode 极快，**必须搭配一个 prefill 引擎** |
+| 片上 SRAM + 极低 I/O 延迟 | 权重常驻 SRAM，但要靠外部存储换容量 |
+
+**最后两类是 2026 年最重要的变化**：它们不是"更快的 GPU"，而是**产品形态的分化**——把 prefill 与 decode 当成两种不同的负载，各自用最合适的硬件。
+
+### 7.2 NVIDIA：从 Hopper 到 Rubin
 
 - 层次：SM（流式多处理器）→ CUDA Core / Tensor Core → Shared Memory / L1 / L2 → HBM；
-- 世代：Volta（T4）→ Ampere（A100）→ Hopper（H100/H200）→ Blackwell（B200/GB200）；
-- 互联：NVLink（GPU 间高带宽）、NVSwitch（全交换）、机架级 NVL72（统一显存域）；
+- 世代：Volta（T4）→ Ampere（A100）→ Hopper（H100/H200）→ Blackwell（B200/B300）→ **Rubin（2026）**；
+- 互联：NVLink（GPU 间高带宽）、NVSwitch（全交换）、机架级 NVL（统一显存域）；
 - 推理关键：Tensor Core 的 FP8/FP4 支持与 HBM 带宽共同决定 decode 上限。
 
-### 7.2 AMD ROCm 与 MI300X
+**Rubin 代的关键变化**（厂商公布值）：
 
-- 192GB HBM3、约 5.3TB/s 带宽，大显存路线；
-- ROCm 生态追赶中，vLLM 等主流引擎已支持，社区基准（如 DeepSeek 部署）已可用。
+| 项 | 数值 |
+|---|---|
+| 单 GPU 显存 | 288 GB HBM4 |
+| 单 GPU 显存带宽 | 22 TB/s（约为 Blackwell 的 2.8×） |
+| 单 GPU NVFP4 推理算力 | 50 PFLOPS（稀疏） |
+| 单 GPU NVLink | 第 6 代，3.6 TB/s |
+| 单 GPU NVFP4 训练算力 | 35 PFLOPS（稀疏） |
+| DGX Rubin NVL8 | 8 GPU / 2.3 TB 显存 / 176 TB/s / 400 PFLOPS NVFP4 / NVLink 交换 28.8 TB/s / 约 24 kW |
+| Vera Rubin NVL72 | 72 GPU + 36 Vera CPU / 20.7 TB HBM4 / 1.4 PB/s / NVLink 260 TB/s / 3.6 EF NVFP4 |
 
-### 7.3 昇腾与 CANN
+**两个值得注意的架构动作**：
+
+1. **在网络里做 FP8 计算**。NVLink 6 交换提供约 14.4 TFLOPS 的 FP8 集合通信加速（SHARP）。这意味着 all-reduce 的部分计算可以卸载到交换芯片上——对 TP 密集的 decode 是实打实的收益。
+2. **"上下文内存"存储平台**。CES 2026 与 Vera Rubin 同期发布，定位是为超长上下文（agentic 工作负载）提供专门的上下文存储层。这是把第 14 章的"KV 分层"从软件概念推向**硬件配套**的信号。
+
+**Rubin CPX：面向超长上下文的专用芯片**。这是 2026 年最有代表性的形态创新：
+
+| 项 | 数值 |
+|---|---|
+| 显存 | 128 GB **GDDR7**（不是 HBM） |
+| 算力 | 最高 30 PFLOPS NVFP4 |
+| 定位 | 百万 token 级代码 / 视频上下文的 **context 阶段**（prefill）专用 |
+| 配套机架 | Vera Rubin NVL144 CPX：144 CPX + 144 Rubin + 36 Vera，8 EF NVFP4，100 TB 快存，1.7 PB/s |
+| 上市 | 预计 2026 年底 |
+
+**Rubin CPX 用 GDDR7 换容量、放弃 HBM 换成本——因为它只做 prefill，prefill 是算力密集而非带宽密集的**。这是本章第一条公式的直接推论。
+
+### 7.3 AMD ROCm 与 MI355X
+
+- MI300X：192 GB HBM3、约 5.3 TB/s 带宽，大显存路线；
+- **MI355X**（2025 发布）：288 GB HBM3E、**8 TB/s** 带宽、256 CU / 1024 矩阵核、2.4 GHz、TSMC 3nm + 6nm 的第四代 CDNA；
+  - 原生支持 **MXFP8 / MXFP6 / MXFP4**——这让 AMD 成为少见的"新格式先行"厂商；
+  - SR-IOV 支持最多 8 个分区（硬件级切分，见[深挖 · GPU 共享原语](/part2/gpu-sharing-primitives)）；
+  - 8 卡底板内双向 160 GB/s 的 Infinity Fabric 一致性互联；
+- ROCm 生态追赶中，vLLM 等主流引擎已支持，社区基准已可用。
+
+**MI355X 的 8 TB/s 与 Blackwell 的 8 TB/s 量级相当，但容量 288 GB 更大**——在"大模型 + 长上下文"这类显存吃紧的场景里，容量有时比带宽更值钱。
+
+### 7.4 昇腾与 CANN
 
 - 910B 及达芬奇架构；CANN 栈：Driver → Runtime → 算子库 → 图引擎；
 - HCCL 对应 NCCL 的集合通信；
 - Ascend C 支持自定义算子；国产替代路径上的现实：算子覆盖与版本匹配是主要工程成本。
 
-### 7.4 其他加速器
+### 7.5 2026 年的其他加速器
 
-Intel Gaudi、Google TPU、Groq LPU，以及国产卡（寒武纪、海光、摩尔线程、沐曦、昆仑芯）——共性问题是生态与工具链成熟度（详见第 11 章）。
+**片上 SRAM 路线**（与传统 GPU 根本不同）：
 
-### 7.5 带宽墙再认识
+| 产品 | 关键规格（厂商公布值） | 定位 |
+|---|---|---|
+| Cerebras WSE-3 | 46,225 mm²，4 万亿晶体管，90 万核，44 GB 片上 SRAM，21 PB/s 显存带宽，214 PB/s 片上互联，125 PFLOPS | 公共云可用，作 decode 层 |
+| Cerebras WSE-3T（2026-08） | 同一硅片提频：250 PFLOPS，43.2 PB/s 显存带宽，53.5 PB/s 片上互联，2.4 Tbps I/O，I/O 延迟 5 μs → 2 μs | 提频而非换工艺 |
+| Cerebras CS-4 机架 | 3 片晶圆：750 PFLOPS，129.6 PB/s 显存带宽，160.5 PB/s 互联，7.2 Tbps I/O | 可编程 I/O，面向**异构分离式推理** |
+| Groq 3 LPU / LPX 机架（NVIDIA） | 片上 SRAM 0.5 GB/LPU，256 LPU 机架约 128 GB，约 150 TB/s / LPU | decode 协处理器（2026 Q3） |
+| Groq LPU v1 | 230 MB SRAM，80 TB/s，188 TFLOPS FP16 | 仅云服务 |
+
+**Cerebras CS-4 的可编程 I/O 是整件事的落点**：它明确支持"prefill 引擎处理完 prompt 后，把 KV 以 2 微秒级延迟交给 Cerebras 做 decode"，并点名 AMD Helios、AWS Trainium 作为生态伙伴。**这就是第 10 章 PD 分离的产品化形态**——一个厂商做 decode 专用芯片，另一个厂商做 prefill 引擎，中间用低延迟传输缝合。
+
+**其他**：
+
+| 产品 | 关键规格（厂商公布值） |
+|---|---|
+| Google TPU v7 Ironwood | 192 GB HBM，约 7.4 TB/s，约 4.6 PFLOPS FP8 |
+| AWS Trainium3 | 144 GB HBM，约 4.9 TB/s，约 2.5 PFLOPS FP8 |
+| Intel Gaudi 3 | HBM2e |
+| SambaNova SN40L / SN50 | 编译器管理的分层内存 |
+| 国产卡 | 寒武纪、海光、摩尔线程、沐曦、昆仑芯——共性问题是生态与工具链成熟度（详见第 11 章） |
+
+### 7.6 2026 推理加速器横向对比
+
+> 下表均为**厂商公布值**，口径为厂商自测的峰值规格；不同厂商的"稀疏/稠密"标注方式不一致，SRAM 带宽是片上聚合值，**与 HBM 带宽不可直接比较**。跨厂商比较必须以自有工作负载实测为准。
+
+| 设备 | 权重常驻位置 | 容量 | 带宽 | 峰值算力（稠密，厂商公布） | 形态 |
+|---|---|---|---|---|---|
+| H100 SXM | HBM3 | 80 GB | 3.35 TB/s | 约 989 TFLOPS BF16 | 通用 |
+| H200 | HBM3e | 141 GB | 4.8 TB/s | 约 989 TFLOPS BF16 | 通用 |
+| B200 | HBM3e | 192 GB | 8 TB/s | 约 2.2 PFLOPS FP8 | 通用 |
+| **Rubin** | HBM4 | 288 GB | 22 TB/s | 17.5 PFLOPS FP8 / 50 PFLOPS NVFP4（稀疏） | 通用 |
+| **Rubin CPX** | GDDR7 | 128 GB | — | 30 PFLOPS NVFP4 | **context 专用** |
+| MI355X | HBM3E | 288 GB | 8 TB/s | 约 5 PFLOPS FP8 | 通用 |
+| TPU v7 Ironwood | HBM | 192 GB | 7.4 TB/s | 4.6 PFLOPS FP8 | 通用（云） |
+| Trainium3 | HBM | 144 GB | 4.9 TB/s | 2.5 PFLOPS FP8 | 通用（云） |
+| WSE-3 | **片上 SRAM** | 44 GB | 21 PB/s | 125 PFLOPS FP16（稀疏） | **decode 专用** |
+| WSE-3T | **片上 SRAM** | 44 GB | 43.2 PB/s | 250 PFLOPS | **decode 专用** |
+| Groq 3 LPU | **片上 SRAM** | 0.5 GB/LPU | 约 150 TB/s/LPU | — | **decode 协处理器** |
+
+### 7.7 两种产品形态
+
+把上表压扁，得到 2026 年的分野：
+
+```text
+形态 A：通用 GPU（权重常驻 HBM）
+  容量大、算力足、能独立跑完整模型
+  弱点：decode 阶段带宽仍然有限
+
+形态 B：专用解码器（权重常驻片上 SRAM）
+  带宽极高、I/O 延迟极低
+  弱点：容量极小（44 GB / 0.5 GB 级）、算力不足以做 prefill
+  → 必须搭配形态 A（或专用 prefill 引擎）做 PD 分离
+```
+
+公开的评测框架文献已经把这个分野形式化：decode 专用区间（高带宽、低容量）与 prefill 池（算力密集、HBM 充裕），并且观察到**三个厂商生态在 2026 年同时收敛到分离式 prefill/decode 服务**。
+
+**这条趋势对平台侧的含义**：未来的 MaaS 平台很可能不是"一种卡跑全部"，而是"**prefill 池 + decode 池 + 传输层**"的三段式。第 10 章的 PD 分离、第 14 章的 KV 分层、第 15 章的弹性调度都要按这个形态来设计。
+
+### 7.8 带宽墙再认识
 
 推理（尤其 decode）是带宽问题。选型公式的直觉：
 
 ```text
 decode 吞吐上限 ≈ 显存带宽 / (每 token 需读取的权重 + KV 字节数)
 ```
+
+**这条公式的推论**（也是本章最有价值的部分）：
+
+1. 换更快的算力卡对 decode 帮助有限——瓶颈在读取，不在计算；
+2. 量化直接乘在分子上（读取字节数减少），是 decode 阶段最有效的优化；
+3. MLA 减少了 KV 那部分读取，收益在长上下文下放大；
+4. 批处理让一次读取服务多个序列，是**唯一不需要改模型就能提升 decode 吞吐的手段**；
+5. decode 专用加速器把这条公式的分子拉到极限——代价是必须重新组织整个服务形态。
 
 ## 配置与命令参考：硬件信息获取
 
@@ -56,10 +179,13 @@ nvidia-smi -q -d MEMORY
 # AMD
 rocm-smi --showmeminfo vram --showuse
 
-# 理论带宽参考（以官方规格为准）：
+# 理论带宽参考（厂商公布值，以官方规格为准）：
 # A100 80GB ≈ 2.0 TB/s｜H100 SXM 80GB ≈ 3.35 TB/s｜H200 141GB ≈ 4.8 TB/s
-# B200 192GB ≈ 8 TB/s｜MI300X 192GB ≈ 5.3 TB/s
+# B200 192GB ≈ 8 TB/s｜MI300X 192GB ≈ 5.3 TB/s｜MI355X 288GB ≈ 8 TB/s
+# Rubin 288GB ≈ 22 TB/s
 ```
+
+**应该看到什么**：`utilization.gpu` 高不代表 decode 快——decode 阶段 GPU 常常"利用率高但带宽没跑满"，因为 kernel 之间有间隙。以 `nvidia-smi dmon` 观察 `sm` 与 `fb`（帧缓冲）两个百分比更有意义：**`fb` 接近 100% 才是带宽饱和**。
 
 ## 使用示例：用带宽模型估算 decode 上限
 
@@ -72,14 +198,24 @@ def decode_throughput_limit(bandwidth_tbps, model_gb, kv_bytes_per_token, batch)
 
 # 例：H100（3.35 TB/s）跑 7B FP16 权重（约 14GB），batch=32，KV 每 token 约 0.1MB
 print(f"{decode_throughput_limit(3.35, 14, 0.1e6, 32):.0f} token/s 量级")
+
+# 同模型换到 Rubin（22 TB/s）→ 同一公式下上限约 6.5 倍
 ```
+
+**应该看到什么**：H100 上的结果落在"几百 token/s 量级"；把带宽换成 22 TB/s 后结果放大到数千量级。**注意这只是上限**——真实吞吐还受 kernel 效率、调度开销与通信影响，通常是上限的 50–70%。
 
 ## 小结
 
-硬件是推理系统的物理边界。把每一块卡的"带宽账本"算清楚，后面的并行策略、PD 分离、异构调度才有讨论的基础。
+硬件是推理系统的物理边界。2026 年的关键变化不是"卡更快了"，而是**产品形态开始按 prefill / decode 分化**：通用 GPU 继续做大容量，decode 专用加速器把权重塞进片上 SRAM 换取极高带宽，再用低延迟传输把两者缝在一起。把每一块卡的"带宽账本"算清楚，后面的并行策略、PD 分离、异构调度才有讨论的基础。
 
 ## 参考资料
 
 - [NVIDIA Data Center GPU 规格](https://www.nvidia.com/en-us/data-center/)
-- [AMD Instinct MI300X](https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html)
+- [NVIDIA DGX Rubin NVL8 规格](https://www.nvidia.com/en-us/data-center/dgx-rubin-nvl8.md)
+- [Inside NVIDIA Rubin GPU Architecture](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai)
+- [NVIDIA Rubin CPX 发布说明](https://www.globenewswire.com/news-release/2025/09/09/3147154/0/en/NVIDIA-Unveils-Rubin-CPX-A-New-Class-of-GPU-Designed-for-Massive-Context-Inference.html)
+- [AMD Instinct MI355X 产品手册](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/product-briefs/amd-instinct-mi355x-gpu-brochure.pdf)
+- [Cerebras CS-4 发布说明](https://www.globenewswire.com/fr/news-release/2026/08/19/3347356/0/en/cerebras-unveils-cs-4-up-to-30-times-faster-than-gpu-based-solutions.html)
+- [Cerebras Wafer-Scale Cluster 规格](https://cdn.sanity.io/files/e4qjo92p/production/b3779b8136a3a03a7b31913cb680e33d68423e58.pdf)
+- [Evaluating Inference Compute for Generative AI: A Framework for Enterprise Workloads](https://arxiv.org/abs/2610.07094)
 - [华为昇腾 CANN 文档](https://www.hiascend.com/)

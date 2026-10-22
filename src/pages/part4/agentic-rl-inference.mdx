@@ -1,15 +1,17 @@
 ---
-title: Agentic 与 RL Rollout 推理
+title: 延伸 · Agentic 与 RL Rollout 推理
 description: 智能体工作负载的调度特征、上下文管理，以及面向 RL 训练的推理（rollout）系统设计。
 sidebar_position: 4.7
 ---
 
-# Agentic 与 RL Rollout 推理
+# 延伸 · Agentic 与 RL Rollout 推理
 
 > 本篇补全书主线未覆盖的两类新兴负载：agentic（多轮工具调用）与 RL rollout（为训练服务的推理）。它们把推理系统从"单次请求最优"推向"长会话最优"与"集群吞吐最优"。
 
 ## 功能概述
 
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
 - **定位**：2025 年后，token 消耗的主力从单轮问答转向 agent 循环与 RL rollout，两者的优化目标与在线服务显著不同。
 - **前置知识**：第 3、10、13、18 章。
 - **产出**：能针对 agentic 流量设计路由与缓存策略，能为 RL 训练配套 rollout 推理集群。
@@ -80,6 +82,52 @@ sidebar_position: 4.7
 
 rollout 场景常用投机解码提吞吐；MTP 头作为自带 draft 是 DeepSeek 路线的优势。注意：投机解码改变 token 分布的数值细节，训练-推理一致性需评估。
 
+### 2.5 2026 前沿：Agentic RL 的训练基础设施【前沿】
+
+2026 年 agentic RL 的重心从"怎么把 rollout 跑快"转向**"怎么把 rollout、environment、reward、training 四个阶段解耦"**。原因是 agentic 负载的四个阶段特性完全不同：
+
+| 阶段 | 计算特性 | 资源需求 | 长尾来源 |
+|---|---|---|---|
+| Prefill | 算力密集 | 算力型 GPU | 长 prompt |
+| Decode | 带宽密集 | 带宽型 GPU | 长输出 |
+| **Environment** | CPU / I/O 密集 | **CPU 集群** | `env.reset()` 的网络延迟、`env.step()` 的轨迹差异 |
+| **Reward** | 无状态、可并行 | **Serverless** | 低利用率 |
+
+**两条代表性系统的做法**：
+
+- **RollArt**（OSDI 2026）：把四个阶段映射到最合适的硬件（prefill 重任务 → 算力卡、decode 重任务 → 带宽卡、environment → CPU 集群），在**轨迹级**解耦 rollout（慢的或失败的环境不会阻塞其他轨迹），无状态 reward 计算卸载到 serverless，用**staleness 有界的异步权重同步**让 rollout 与训练重叠。公开数据：训练时间减少 1.31–2.05×，已在 3000+ GPU 的集群上训练千亿参数 MoE 模型。
+- **Libra**（arXiv:2606.03077）：把集群划成训练池 / rollout 池 / 弹性混合池三档，瞬时不均衡由混合 worker 吸收，持续漂移则在流水线空隙重划；rollout 池内部按**预测的剩余长度**分桶路由到不同 TP 度的实例。
+
+**staleness 的数学框架**（这是 RL 训练独有的约束）：
+
+```text
+异步 RL 的迭代时间由较慢的阶段决定：
+  T_iter = max(T_rollout, T_train)
+允许 rollout 使用的权重版本满足：
+  version ≥ n − α        α = 允许的最大滞后步数
+缓冲大小 ≈ O(α · E)      E = 每步期望轨迹数
+α = 1 在速度与稳定性之间取平衡
+```
+
+**权重更新的稀疏性——一个反直觉但极有价值的发现**（AReaL-DTE，arXiv:2608.00455）：
+
+```text
+论文报告：相邻两个策略版本之间，BF16 权重元素中改变的比例 < 2%
+          （Qwen3-8B / Qwen3-30B-A3B，在 GSM8K / HumanEval / MATH-500 / LogiQA 上）
+推论：rollout 消费的是 BF16 权重，BF16 表示未变的元素根本不需要传输
+做法：只传变化的索引与值（两轮协议，避免死锁），rollout worker 直接 scatter 进自己的分片
+```
+
+**这条发现的工程含义**：跨集群权重同步（动辄数百 GB、数十秒）可以被压到"只传 2% 的变化"。**在 agentic RL 里，权重同步不再是不可优化的物理约束**——这直接改变了 colocate 与 separate 两种部署形态的取舍。
+
+**工具链的收敛**：vLLM 在 2026-05 推出原生 RL API，把权重同步从"各框架各写一遍"变成标准能力——这说明权重同步协议正在标准化，和 KV Connector 的收敛是同一个趋势。
+
+**对平台侧的启示**：
+
+1. **推理引擎要暴露"权重热替换"与"缓存失效"的原子操作**，否则每次同步都要停机或承担不一致风险（见 2.2 的 flush 前缀缓存）。
+2. **训练-推理一致性不只是数值问题**，还包括 MoE 路由与 top-p 候选集的对齐——两侧引擎看到的候选集合不同，会让 RL 的重要性采样估计有偏。
+3. **RL 集群不是在线集群**：它的目标函数是集群吞吐，SLO 语义完全不同（见[延伸 · 批处理与异步离线推理](/part3/batch-offline-serving)的"批通道独立参数"原则）。
+
 ## 生态与集成
 
 | 项目 | 角色 |
@@ -120,3 +168,7 @@ Agentic 与 RL rollout 分别把推理系统推向两个极端：前者要求**�
 - [Mooncake 项目与更新日志](https://kvcache-ai.github.io/Mooncake/)
 - [TorchSpec: Speculative Decoding Training at Scale](https://pytorch.org/blog/torchspec-speculative-decoding-training-at-scale)
 - [SGLang RL 相关文档](https://docs.sglang.ai/)
+- [RollArt: Disaggregated Multi-Task Agentic RL Training at Scale (OSDI 2026)](https://www.usenix.org/conference/osdi26/presentation/gao)
+- [Libra: Efficient Resource Management for Agentic RL Post-Training](https://arxiv.org/abs/2606.03077)
+- [AReaL-DTE: Sparse Policy-Weight Transfer for Online Agentic Reinforcement Learning](https://arxiv.org/abs/2608.00455)
+- [vLLM 博客：Native RL APIs](https://vllm.ai/blog/2026-05-28-native-rl-apis)
