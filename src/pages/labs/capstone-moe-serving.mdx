@@ -1,0 +1,195 @@
+---
+title: 实验 8 · Capstone：MoE 部署实战
+description: 从 EP 度扫描到 EPLB 重排的完整 MoE 部署实验：负载不均度量、regime 判定与组件级量化验收。
+sidebar_position: 7.8
+---
+
+# 实验 8：Capstone — MoE 部署实战
+
+> 目标：综合运用第 9 章、MoE 服务工程与量化章节，完成一次**有数据的 MoE 部署决策**。建议有 8+ GPU 或单机多卡环境。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 部署一个开源 MoE 模型（如 Qwen3-30B-A3B 或同规模）
+  2) EP 度扫描实验（复现"通信反超"的相变）
+  3) 负载不均度量与 EPLB 重排
+  4) 组件级量化（专家 INT4/FP8 + attention FP8）与验收
+
+验收标准：
+  □ EP 度-吞吐曲线在案，能指出本硬件的最优 EP 度
+  □ 负载最大/最小 GPU 利用率比 < 1.3（重排后）
+  □ 量化版本通过质量验收（golden set 掉点 < 阈值）
+  □ 一份完整 ADR（含"为什么不选其他 EP 度"）
+```
+
+## 2. 环境与模型
+
+```bash
+# 单机 8 卡场景的候选模型（显存约束内的 MoE）
+# Qwen3-30B-A3B（30B 总/3B 激活，FP16 ≈ 60GB）→ TP4/EP4 单机可行
+# 更大模型（671B 级）需多机——本实验方法不变，规模缩放
+
+# 基线部署（TP=8，无 EP）
+vllm serve Qwen/Qwen3-30B-A3B \
+  --tensor-parallel-size 8 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-batched-tokens 8192 \
+  --served-model-name moe-baseline
+```
+
+## 3. 实验一：EP 度扫描（核心实验）
+
+```bash
+# 一次只改 EP 度，其余固定；每个配置跑第 6 章的压测
+for ep in 1 2 4 8; do
+  # TP=8/EP=ep（attention 部分仍 TP=8，专家分布 ep 卡）
+  vllm serve Qwen/Qwen3-30B-A3B \
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --expert-parallel-size $ep \
+    --max-num-batched-tokens 8192 &
+  sleep 120    # 等 ready
+  python bench/bench.py --model moe-baseline --concurrency $CONC --prompts 300
+  mv report.md "report_ep${ep}.md"
+  kill %1
+done
+```
+
+```text
+在两种 batch regime 下各跑一遍（这是实验的关键——单次扫描会错过相变）：
+  regime A：并发 4（延迟敏感，小 batch）
+  regime B：并发 64（吞吐优先，大 batch）
+
+预期曲线形态（第 2.8 篇的 regime 判据）：
+  regime A：EP 增大 → 通信延迟主导 → 吞吐可能下降
+  regime B：EP 增大 → 权重加载摊薄 → 吞吐上升
+  → 结论：EP 度是 batch 的函数，不存在全局最优
+```
+
+```python
+# bench/sweep_ep.py —— 汇总两种 regime 的结果
+import re, glob
+rows = {}
+for f in glob.glob("report_ep*.md"):
+    ep = int(re.search(r"ep(\d+)", f).group(1))
+    txt = open(f).read()
+    gp = float(re.search(r"goodput \| ([\d.]+)%", txt).group(1))
+    rows.setdefault(ep, {})[f] = gp
+for ep, d in sorted(rows.items()):
+    print(f"EP={ep}: {d}")
+```
+
+## 4. 实验二：负载不均度量与 EPLB
+
+```bash
+# 1) 度量：EP=8 压测期间，采集各卡利用率方差
+nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv -l 1 > gpu_util_ep8.csv &
+
+# 2) 分析（负载最大/最小比）
+python - <<'PY'
+import csv, statistics
+rows = list(csv.DictReader(open("gpu_util_ep8.csv")))
+utils = {}
+for r in rows:
+    utils.setdefault(r["index"], []).append(int(r[" utilization.gpu".strip()]) if " utilization.gpu" in r else int(r["utilization.gpu"]))
+means = {k: statistics.mean(v) for k, v in utils.items() if v}
+print("各卡平均利用率:", {k: round(v) for k, v in means.items()})
+print(f"最大/最小比: {max(means.values()) / max(min(means.values()), 1):.2f}")
+PY
+```
+
+```bash
+# 3) 统计专家激活频率（为静态 EPLB 做准备）
+python - <<'PY'
+# 概念：hook router 输出，在压测流量上统计每专家被选次数
+# counts = {}  # expert_id -> count
+# 保存为 expert_freq.json，作为 EPLB 的输入
+PY
+
+# 4) 启用 EPLB（vLLM：--enable-eplb；SGLang：--enable-eplb）
+vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel \
+  --enable-eplb --eplb-config '{"rebalance_interval": 100}'
+
+# 5) 重测负载比（验收：< 1.3）与吞吐（应改善或持平）
+```
+
+## 5. 实验三：组件级量化
+
+```bash
+# 策略：专家 FP8/INT4 + attention/dense FP8（第 6 章 6.4 的组件级思路）
+# 1) 先 KV FP8（最低风险）
+vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel \
+  --kv-cache-dtype fp8 --enable-eplb
+
+# 2) 权重 FP8（如官方提供 FP8 checkpoint 则直接加载）
+vllm serve Qwen/Qwen3-30B-A3B-FP8 --tensor-parallel-size 8 --enable-expert-parallel
+
+# 3) 每步验收（顺序不可颠倒：先 KV 后权重，先低风险后高风险）
+for cfg in "fp16-kv-fp16" "fp8-kv-fp16" "fp8-kv-fp8w"; do
+  python bench/bench.py --model moe --concurrency 32 --prompts 300
+  python eval/eval.py --dataset golden.jsonl --model moe    # 质量门禁
+done
+```
+
+```text
+量化验收记录：
+| 配置 | 吞吐 Δ | TTFT Δ | 显存 Δ | 质量 Δ（golden set） | 结论 |
+|---|---|---|---|---|---|
+| KV FP8 | | | | | |
+| 权重 FP8 | | | | | |
+
+判定：质量掉点 < 2% 且吞吐/显存收益显著 → 采用；否则回退该步
+```
+
+## 6. 结果汇总与 ADR
+
+```markdown
+## ADR：MoE 模型部署配置（<日期>）
+- 模型/硬件：Qwen3-30B-A3B @ 8×<GPU>
+- 负载画像：并发 <P50/P90>，ISL/OSL 分布 __
+
+### EP 度决策
+- 扫描数据：EP=1/2/4/8 在 regime A/B 下的 goodput（附表）
+- 决策：EP=<值>，因为 __（引用 regime 数据）
+- 代价：通信开销 __；不选 EP=8 因为 __
+
+### 负载均衡
+- 重排前负载比 __；EPLB 后 __（目标 < 1.3）
+- 模式：静态/在线，重排间隔 __
+
+### 精度
+- 组件级配置：专家 __ + attention __ + KV __
+- 质量验收：golden set 掉点 __%（阈值 2%）
+
+### 复审条件
+- 流量 batch 分布变化 > 30% / 引擎大版本升级 / 硬件变更
+```
+
+## 7. 验收清单
+
+```text
+□ EP 度扫描完成（两种 regime，曲线在案）
+□ 最优 EP 度有数据支撑（而非默认值）
+□ 负载比 < 1.3（重排后）
+□ 组件级量化按序验收，每步有质量数据
+□ ADR 完整（含"为什么不选其他的"）
+□ 结果归档（报告 + CSV + 配置快照）
+```
+
+## 8. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| EP 越大越慢 | regime A（小 batch） | 用 regime 数据说话，别默认最大 EP |
+| 重排后负载没改善 | 频率统计与线上流量不符 | 用线上 trace 统计，而非合成 |
+| 量化后质量掉得多 | 只量化了专家但模型敏感 | 组件级回退（attention 保持 FP8） |
+| EPLB 权重更新卡顿 | CUDA graph 未兼容 | 更新安排在前向之间（第 2.8 篇） |
+
+## 小结
+
+MoE 部署是全书最复杂的单点决策，而本实验把它拆成三个可执行的问题：**EP 度由 regime 定、负载由 EPLB 平、精度按组件验收**。三个问题都有数据回答时，你就具备了生产级 MoE 的部署能力。
+
+## 参考资料
+
+- [MoE 推理服务工程](/part2/moe-serving-deep-dive)｜[MoE 架构原理](/part1/moe-architecture-deep-dive)｜[多卡协同](/part2/multi-gpu-parallelism)｜[量化与压缩](/part1/quantization)

@@ -1,0 +1,422 @@
+---
+title: 实验 10 · 生产级 MaaS 部署（K8s 全套）
+description: 以 vLLM 为核心的生产级 MaaS 完整 K8s 清单：PD 双池、Redis、路由、HPA、探针、发布灰度与验收。
+sidebar_position: 7.12
+---
+
+# 实验 10：生产级 MaaS 部署（K8s 全套）
+
+> [架构篇](/part3/production-maas-architecture)给出图纸，本实验给出**可 apply 的施工图**：一套覆盖架构篇九层的完整 K8s 清单，从单集群到 PD 分离、从探针到灰度。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 部署生产级 MaaS 最小完整集（网关/路由/P 池/D 池/KV/监控/控制面）
+  2) 落实高可用配置（探针分层/PDB/拓扑分布/优雅停机）
+  3) 落实弹性（HPA + 预热）
+  4) 跑通发布灰度与回滚
+
+验收标准：
+  □ kubectl apply 一套清单起全部组件
+  □ 杀任一 Pod：服务不中断（错误率毛刺后恢复）
+  □ HPA 按队列深度扩容（观察副本数变化）
+  □ canary 发布 + 自动回滚判据生效
+  □ 四层看板可见（SLO/资源/缓存/连接）
+```
+
+## 2. 集群与前置
+
+```bash
+# 前置：K8s 1.28+ / GPU 节点池（标 NPU 标签）/ Ingress Controller / cert-manager / metrics-server
+kubectl get nodes -L gpu,nvidia.com/gpu.product
+
+# 命名空间与标签规范
+kubectl create namespace maas
+```
+
+## 3. 完整清单（按层组织）
+
+### 3.1 配置与密钥
+
+```yaml
+# 00-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: maas-config, namespace: maas}
+data:
+  MODEL_NAME: "Qwen/Qwen2.5-7B-Instruct"
+  SERVED_NAME: "qwen2.5-7b"
+  KV_ROLE: "kv_both"
+  REDIS_URL: "redis://redis-svc:6379"
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: maas-secrets, namespace: maas}
+type: Opaque
+stringData:
+  API_KEYS: "sk-tenant-a,sk-tenant-b"      # 生产：接 KMS/外部密钥管理
+```
+
+### 3.2 Prefill 池（计算型配置）
+
+```yaml
+# 10-prefill.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vllm-prefill, namespace: maas}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: vllm-prefill}}
+  template:
+    metadata:
+      labels: {app: vllm-prefill, role: prefill}
+    spec:
+      terminationGracePeriodSeconds: 120          # 优雅停机：覆盖 drain
+      topologySpreadConstraints:                   # 跨节点/机架分布
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: vllm-prefill}}
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          args:
+            - vllm
+            - serve
+            - $(MODEL_NAME)
+            - --served-model-name
+            - $(SERVED_NAME)
+            - --kv-transfer-config
+            - '{"kv_connector":"LMCacheConnector","kv_role":"kv_producer"}'
+            - --gpu-memory-utilization
+            - "0.90"
+            - --max-num-batched-tokens
+            - "16384"                              # 大 budget：TTFT 优先
+            - --max-model-len
+            - "32768"
+            - --port
+            - "8000"
+          env:
+            - {name: MODEL_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: MODEL_NAME}}}
+            - {name: SERVED_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: SERVED_NAME}}}
+            - {name: LMCACHE_REMOTE_URL, valueFrom: {configMapKeyRef: {name: maas-config, key: REDIS_URL}}}
+          ports: [{containerPort: 8000}]
+          resources:
+            limits: {nvidia.com/gpu: 4}
+          startupProbe:                             # 分层探针：冷启动宽限
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 10
+            failureThreshold: 60                    # 最长 10 分钟（权重加载+编译）
+          readinessProbe:                           # 含 warmup 完成才算就绪
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:                            # 假死检测
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 15
+            failureThreshold: 4
+          lifecycle:
+            preStop:                                # drain：先摘流量再退出
+              exec: {command: ["/bin/sh", "-c", "sleep 10"]}
+```
+
+### 3.3 Decode 池（带宽型配置）
+
+```yaml
+# 11-decode.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vllm-decode, namespace: maas}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: vllm-decode}}
+  template:
+    metadata:
+      labels: {app: vllm-decode, role: decode}
+    spec:
+      terminationGracePeriodSeconds: 180
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          args:
+            - vllm
+            - serve
+            - $(MODEL_NAME)
+            - --served-model-name
+            - $(SERVED_NAME)
+            - --kv-transfer-config
+            - '{"kv_connector":"LMCacheConnector","kv_role":"kv_consumer"}'
+            - --gpu-memory-utilization
+            - "0.90"
+            - --max-num-batched-tokens
+            - "4096"                               # 小 budget：ITL 优先
+            - --max-num-seqs
+            - "128"
+            - --port
+            - "8000"
+          env:
+            - {name: MODEL_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: MODEL_NAME}}}
+            - {name: SERVED_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: SERVED_NAME}}}
+            - {name: LMCACHE_REMOTE_URL, valueFrom: {configMapKeyRef: {name: maas-config, key: REDIS_URL}}}
+          ports: [{containerPort: 8000}]
+          resources:
+            limits: {nvidia.com/gpu: 4}
+          startupProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 10, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 5, failureThreshold: 3}
+          livenessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 15, failureThreshold: 4}
+          lifecycle:
+            preStop: {exec: {command: ["/bin/sh", "-c", "sleep 20"]}}   # decode drain 更长（流式在途）
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vllm-prefill-svc, namespace: maas}
+spec:
+  selector: {app: vllm-prefill}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vllm-decode-svc, namespace: maas}
+spec:
+  selector: {app: vllm-decode}
+  ports: [{port: 8000, targetPort: 8000}]
+```
+
+### 3.4 KV 缓存层（Redis）
+
+```yaml
+# 20-redis.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: redis, namespace: maas}
+spec:
+  serviceName: redis
+  replicas: 1                                  # 生产：Sentinel/Cluster + 持久化策略
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+        - name: redis
+          image: redis:8-alpine
+          args: ["redis-server", "--save", "", "--maxmemory", "16gb",
+                 "--maxmemory-policy", "allkeys-lru"]
+          ports: [{containerPort: 6379}]
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: ["ReadWriteOnce"], resources: {requests: {storage: 100Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis-svc, namespace: maas}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+```
+
+### 3.5 路由与网关（Ingress + 推理路由）
+
+```yaml
+# 30-gateway.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maas-gateway
+  namespace: maas
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"        # 流式必须
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/upstream-keepalive-connections: "256"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Connection "";
+      tcp_nodelay on;
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: ["llm.example.com"], secretName: maas-tls}]
+  rules:
+    - host: llm.example.com
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend: {service: {name: inference-router, port: {number: 80}}}
+---
+# 生产路由：llm-d EPP / AIBrix Gateway / Dynamo Router（此处以 Service 占位）
+apiVersion: v1
+kind: Service
+metadata: {name: inference-router, namespace: maas}
+spec:
+  selector: {app: inference-router}
+  ports: [{port: 80, targetPort: 8080}]
+```
+
+### 3.6 弹性与高可用
+
+```yaml
+# 40-scaling.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: vllm-decode-hpa, namespace: maas}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: vllm-decode}
+  minReplicas: 3
+  maxReplicas: 12
+  behavior:
+    scaleDown: {stabilizationWindowSeconds: 600}      # 缩容保守（防抖动）
+  metrics:
+    - type: Pods
+      pods:
+        metric: {name: vllm_num_requests_waiting}     # 排队深度驱动
+        target: {type: AverageValue, averageValue: "4"}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: vllm-decode-pdb, namespace: maas}
+spec:
+  minAvailable: 2                                     # 自愿干扰下保底副本
+  selector: {matchLabels: {app: vllm-decode}}
+```
+
+### 3.7 可观测性
+
+```yaml
+# 50-monitoring.yaml
+apiVersion: v1
+kind: ServiceMonitor
+metadata: {name: vllm, namespace: maas}
+spec:
+  selector: {matchLabels: {role: decode}}
+  endpoints: [{port: http, path: /metrics, interval: 5s}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: maas-slo, namespace: maas}
+spec:
+  groups:
+    - name: inference-slo
+      rules:
+        - alert: TTFTP99Breach
+          expr: histogram_quantile(0.99, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le)) > 2
+          for: 10m
+          labels: {severity: page}
+        - alert: KVCachePreemption
+          expr: rate(vllm_num_preemptions_total[5m]) > 1
+          for: 5m
+          labels: {severity: warn}
+        - alert: PrefixHitDrop
+          expr: sum(rate(vllm_gpu_prefix_cache_hits_total[10m])) / (sum(rate(vllm_gpu_prefix_cache_hits_total[10m])) + sum(rate(vllm_gpu_prefix_cache_queries_total[10m]))) < 0.3
+          for: 15m
+          labels: {severity: warn}
+```
+
+## 4. 部署与验证
+
+```bash
+# 一键部署
+kubectl apply -f 00-config.yaml -f 10-prefill.yaml -f 11-decode.yaml \
+  -f 20-redis.yaml -f 30-gateway.yaml -f 40-scaling.yaml -f 50-monitoring.yaml
+
+# 观察启动（冷启动分解：镜像/权重/编译/预热——第 2.11 篇）
+kubectl -n maas get pods -w
+kubectl -n maas logs -f deploy/vllm-decode | grep -E "Started|Uvicorn|ready"
+
+# 冒烟
+curl https://llm.example.com/v1/chat/completions \
+  -H "Authorization: Bearer sk-tenant-a" -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5-7b","messages":[{"role":"user","content":"hello"}],"max_tokens":32}'
+```
+
+## 5. 高可用验证（对应实验 7）
+
+```bash
+# 1) 杀 Pod：错误毛刺后自动恢复
+kubectl -n maas delete pod -l app=vllm-decode --grace-period=0 --force &
+python bench/bench.py --url https://llm.example.com --model qwen2.5-7b \
+  --concurrency 16 --prompts 300
+# 观察：错误率短暂上升 → startup/readiness 保护 → 恢复；PDB 保证最小副本
+
+# 2) 优雅停机：滚动更新时流式不中断
+kubectl -n maas rollout restart deploy/vllm-decode
+# 压测中的 SSE 连接应自然完成（preStop drain 生效）
+
+# 3) HPA：压测升副本
+python bench/bench.py --concurrency 64 --prompts 2000 &
+kubectl -n maas get hpa -w       # 副本数应按排队深度上升
+```
+
+## 6. 发布灰度（canary）
+
+```yaml
+# 60-rollout.yaml —— Argo Rollouts 风格的灰度（概念）
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: vllm-decode, namespace: maas}
+spec:
+  replicas: 6
+  strategy:
+    canary:
+      steps:
+        - setWeight: 10                       # 10% 流量到新版本
+        - pause: {duration: 15m}              # 观察期（覆盖流量周期）
+        - analysis:                           # 自动回滚判据
+            templates: [{templateName: slo-check}]
+        - setWeight: 50
+        - pause: {duration: 15m}
+        - setWeight: 100
+  selector: {matchLabels: {app: vllm-decode}}
+```
+
+```text
+回滚判据（任一触发即回）：
+  - TTFT P99 > SLO 持续 5m
+  - 错误率 > 1%
+  - 抢占率 > 0 持续 5m
+  - 质量抽样掉点 > 2%
+```
+
+## 7. 连接容量核查（对应专题篇）
+
+```bash
+# fd 与 conntrack（节点级）
+kubectl debug node/<node> -it --image=busybox -- cat /proc/sys/fs/file-max
+ss -s
+dmesg | grep -i conntrack | tail
+
+# 连接数压测（不是 QPS 压测）
+python bench/conn_bench.py --target-conns 20000 --url https://llm.example.com/v1/chat/completions
+```
+
+## 8. 验收清单
+
+```text
+□ 七组 YAML 全部 apply 成功，Pod Ready
+□ 冒烟（普通/流式/结构化）通过
+□ 杀 Pod 验证：PDB 保底 + 自动恢复 + 错误毛刺有界
+□ 优雅停机验证：滚动更新中 SSE 不中断
+□ HPA 验证：排队深度驱动扩容，缩容有稳定窗口
+□ canary 验证：10% → 100% + 自动回滚判据
+□ 三层告警（SLO/抢占/命中率）就位
+□ 连接容量核查（fd/conntrack/连接压测）
+□ 容量与 SLO 参数记录入 ADR
+```
+
+## 9. 常见问题
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| Pod 反复重启 | startup 阈值太紧（编译慢） | 加大 failureThreshold |
+| 滚动更新断流 | preStop 缺失/太短 | drain ≥ 最长生成时间 |
+| HPA 不扩容 | 指标名不匹配/无数据 | 核对 metrics 端点与 ServiceMonitor |
+| 流式变伪流式 | Ingress 缓冲未关 | `proxy-buffering: "off"` |
+| canary 期命中率降 | 新旧版本共存打散缓存 | 版本进缓存键 + 灰度期监控 |
+
+## 小结
+
+这套清单把架构篇的九层全部落成可 apply 的 YAML。它的价值不在"能跑"，而在把高可用（探针/PDB/拓扑）、弹性（HPA/预热）、发布（canary/回滚）、连接（缓冲/keepalive）四类生产机制**一次性配齐**——这正是"实验室"与"生产"的分界线。
+
+## 参考资料
+
+- [生产级 MaaS 架构](/part3/production-maas-architecture)｜[大规模连接工程](/part3/large-scale-connections)｜[故障注入实验](/labs/chaos-lab)｜[模型发布灰度](/part4/model-release-canary)

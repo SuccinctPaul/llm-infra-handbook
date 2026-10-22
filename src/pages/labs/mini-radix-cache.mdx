@@ -1,0 +1,273 @@
+---
+title: 实验 3 · mini RadixAttention
+description: 从零实现基数树前缀缓存与 cache-aware 调度，量化命中率收益并复现路由亲和效应。
+sidebar_position: 7.3
+---
+
+# 实验 3：mini RadixAttention
+
+> 目标：实现 SGLang 的核心机制——**把已结束请求的 KV 保留在基数树中，跨请求复用**，并用实验量化命中率与路由策略的关系。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 实现 RadixCache（插入/匹配/淘汰/引用保护）
+  2) 实现 cache-aware 调度（最长前缀优先）
+  3) 量化不同负载下的命中率（few-shot/多轮/唯一短 prompt）
+  4) 复现"路由亲和 vs 轮询"的命中率差异
+
+验收标准：
+  □ 相同前缀的第二个请求命中，且命中长度 = 公共前缀长度
+  □ few-shot 场景命中率 > 70%
+  □ 亲和路由命中率 ≫ 轮询（多副本时差距数十倍）
+  □ LRU 淘汰后正在使用的节点不被驱逐（引用保护）
+```
+
+## 2. 实现：RadixCache
+
+```python
+# mini_radix.py —— 教学版 RadixAttention 缓存
+from collections import OrderedDict
+import hashlib
+
+class TreeNode:
+    __slots__ = ("children", "kv_ids", "last_access", "lock_ref")
+    def __init__(self):
+        self.children: dict[int, TreeNode] = {}   # 边按 token 压缩：key=下一 token
+        self.kv_ids: list[int] = []               # 该节点对应的 KV 块（逻辑）
+        self.last_access = 0
+        self.lock_ref = 0                          # 被在途请求引用，不可淘汰
+
+class RadixCache:
+    """前缀树：key 为 token 序列，value 为 KV 块引用"""
+    def __init__(self, capacity_blocks=256):
+        self.root = TreeNode()
+        self.capacity = capacity_blocks
+        self.used = 0
+        self.clock = 0
+        self.stats = {"hit_tokens": 0, "miss_tokens": 0, "evicted": 0}
+
+    # —— 匹配最长前缀，返回 (命中 token 数, 命中节点路径) ——
+    def match_prefix(self, tokens: list[int]) -> tuple[int, list[TreeNode]]:
+        node, path, hit = self.root, [self.root], 0
+        i = 0
+        while i < len(tokens):
+            child = node.children.get(tokens[i])
+            if child is None: break
+            node = child; path.append(node); hit += 1; i += 1
+            node.last_access = self.clock; self.clock += 1
+        return hit, path
+
+    # —— 插入（请求结束后调用）——
+    def insert(self, tokens: list[int], kv_ids: list[int]):
+        node = self.root
+        for t in tokens:
+            node.children.setdefault(t, TreeNode())
+            node = node.children[t]
+        node.kv_ids = kv_ids
+        self.used += len(kv_ids)
+        node.last_access = self.clock; self.clock += 1
+        self._evict_if_needed()
+
+    # —— LRU 淘汰：从叶子向上，跳过 lock_ref > 0 的节点 ——
+    def _evict_if_needed(self):
+        while self.used > self.capacity:
+            leaves = []
+            def dfs(n):
+                if n.lock_ref > 0: return
+                if not n.children: leaves.append(n); return
+                for c in n.children.values(): dfs(c)
+            dfs(self.root)
+            if not leaves: return                      # 全部被锁，无法淘汰
+            victim = min(leaves, key=lambda n: n.last_access)
+            parent = self._find_parent(victim)
+            if parent: del parent.children[self._edge_token(parent, victim)]
+            self.used -= len(victim.kv_ids); self.stats["evicted"] += len(victim.kv_ids)
+
+    def _find_parent(self, target):
+        stack = [self.root]
+        while stack:
+            n = stack.pop()
+            for c in n.children.values():
+                if c is target: return n
+                stack.append(c)
+        return None
+
+    def _edge_token(self, parent, child):
+        for t, c in parent.children.items():
+            if c is child: return t
+        return None
+
+    def inc_lock(self, path):
+        for n in path: n.lock_ref += 1
+
+    def dec_lock(self, path):
+        for n in path: n.lock_ref = max(0, n.lock_ref - 1)
+```
+
+## 3. Cache-aware 调度
+
+```python
+# 调度器：按最长前缀优先（lpm）排序等待队列
+import queue
+
+class LpmScheduler:
+    def __init__(self, cache: RadixCache):
+        self.cache = cache
+        self.waiting = []          # [(hit_len, req_id, tokens)]
+
+    def submit(self, req_id: str, tokens: list[int]):
+        hit, _ = self.cache.match_prefix(tokens)
+        self.cache.stats["hit_tokens"] += hit
+        self.cache.stats["miss_tokens"] += len(tokens) - hit
+        self.waiting.append((hit, req_id, tokens))
+
+    def pick_next(self):
+        if not self.waiting: return None
+        self.waiting.sort(key=lambda x: -x[0])       # lpm：最长前缀优先
+        return self.waiting.pop(0)
+
+    def hit_rate(self) -> float:
+        s = self.cache.stats
+        total = s["hit_tokens"] + s["miss_tokens"]
+        return s["hit_tokens"] / total if total else 0.0
+```
+
+## 4. 实验一：负载形态决定命中率
+
+```python
+# test_radix.py
+import random
+from mini_radix import RadixCache, LpmScheduler
+
+SYSTEM = list(range(100, 140))        # 40 token 系统提示
+
+def workload_fewshot(n=100):          # few-shot：相同示例前缀 + 不同问题
+    return [SYSTEM + list(range(200 + i, 200 + i + 8)) for i in range(n)]
+
+def workload_multiturn(n=20, turns=5):# 多轮：历史前缀逐轮增长
+    reqs = []
+    for s in range(n):
+        hist = SYSTEM[:]
+        for t in range(turns):
+            hist = hist + [1000 + s * 100 + t] * 4
+            reqs.append(hist[:])
+    return reqs
+
+def workload_unique(n=100):           # 唯一短 prompt：无可复用
+    return [list(range(i * 50, i * 50 + 32)) for i in range(n)]
+
+def run(workload, label):
+    cache = RadixCache(capacity_blocks=512)
+    sched = LpmScheduler(cache)
+    for i, tokens in enumerate(workload):
+        sched.submit(f"r{i}", tokens)
+        # 简化：请求立即完成并写回缓存（只取前 64 token 作为可缓存前缀）
+        cache.insert(tokens[:64], kv_ids=list(range(len(tokens[:64]) // 16)))
+    print(f"{label:>12}: 命中率 {sched.hit_rate():.0%}  "
+          f"(命中 {cache.stats['hit_tokens']} / 总 {cache.stats['hit_tokens'] + cache.stats['miss_tokens']})")
+
+run(workload_fewshot(),    "few-shot")
+run(workload_multiturn(),  "multi-turn")
+run(workload_unique(),     "unique")
+```
+
+预期（与第 3 章公开基准同向）：
+
+```text
+few-shot   : 命中率 70–90%（示例部分全部复用）
+multi-turn : 命中率 60–85%（历史逐轮命中）
+unique     : 命中率约 0%（正常现象——此时不该为缓存投入）
+```
+
+## 5. 实验二：路由亲和 vs 轮询
+
+```python
+# 复现"缓存是实例局部的，路由决定命中率"
+def route_round_robin(replicas, requests):
+    """轮询：请求均匀打到所有副本"""
+    caches = [RadixCache() for _ in range(replicas)]
+    scheds = [LpmScheduler(c) for c in caches]
+    for i, tokens in enumerate(requests):
+        scheds[i % replicas].submit(f"r{i}", tokens)
+        caches[i % replicas].insert(tokens[:64], kv_ids=[])
+    total_hit = sum(s.cache.stats["hit_tokens"] for s in scheds)
+    total = total_hit + sum(s.cache.stats["miss_tokens"] for s in scheds)
+    return total_hit / total
+
+def route_affinity(replicas, requests):
+    """会话亲和：同一会话（前缀）固定落到同一副本"""
+    caches = [RadixCache() for _ in range(replicas)]
+    scheds = [LpmScheduler(c) for c in caches]
+    # 按"前缀签名"分桶：相同前缀 → 同一副本
+    for i, tokens in enumerate(requests):
+        sig = hash(tuple(tokens[:32]))
+        r = sig % replicas
+        scheds[r].submit(f"r{i}", tokens)
+        caches[r].insert(tokens[:64], kv_ids=[])
+    total_hit = sum(s.cache.stats["hit_tokens"] for s in scheds)
+    total = total_hit + sum(s.cache.stats["miss_tokens"] for s in scheds)
+    return total_hit / total
+
+reqs = workload_fewshot(200)
+for replicas in (1, 2, 4, 8):
+    rr = route_round_robin(replicas, reqs)
+    af = route_affinity(replicas, reqs)
+    print(f"副本 {replicas}: 轮询 {rr:.0%} vs 亲和 {af:.0%}")
+```
+
+预期：
+
+```text
+副本 1: 轮询 = 亲和（无区别）
+副本 2: 轮询约 50% × 单副本命中率；亲和接近单副本水平
+副本 8: 轮询趋近 1/8；亲和仍高
+→ 结论：副本数增加时，不做亲和 = 缓存收益被稀释（第 13 章的核心论点）
+```
+
+## 6. 实验三：淘汰与引用保护
+
+```python
+def test_eviction_safety():
+    cache = RadixCache(capacity_blocks=10)          # 极小容量
+    # 1) 插入一个"在用"的长前缀
+    hit, path = cache.match_prefix(SYSTEM)
+    cache.inc_lock(path)                              # 在途请求持有
+    cache.insert(SYSTEM, kv_ids=list(range(8)))
+    # 2) 用大量唯一请求填满缓存，触发淘汰
+    for i in range(30):
+        cache.insert(list(range(1000 + i * 20, 1000 + i * 20 + 20)), kv_ids=[i])
+    # 3) 被锁节点必须仍在
+    hit2, _ = cache.match_prefix(SYSTEM)
+    assert hit2 == len(SYSTEM), "被锁前缀不得被淘汰"
+    cache.dec_lock(path)
+    print("引用保护生效：在用前缀未被驱逐；evicted =", cache.stats["evicted"])
+```
+
+## 7. 验收清单
+
+```text
+□ 三种负载的命中率形态符合预期（few-shot 高 / unique ≈ 0）
+□ 前缀匹配返回最长公共前缀（不是整棵子树）
+□ LRU 淘汰跳过 lock_ref > 0 的节点
+□ 路由亲和 vs 轮询的差距被复现并记录
+□ lpm 调度的饥饿现象被观察（加老化前后对比）
+```
+
+## 8. 扩展练习
+
+```text
+1) 边压缩：把线性链压缩为单边多 token（标准 radix tree 优化），测量查找耗时变化
+2) 分页粒度：把"逐 token 边"改为"逐块边"（16 token），对比内存开销与命中粒度
+3) 前缀污染：在系统提示开头注入随机 ID，观察命中率崩塌
+4) 与实验 1 集成：把 RadixCache 接入 MiniEngine 的 KVCacheManager（替换块哈希）
+```
+
+## 小结
+
+RadixAttention 的本质是**把"请求结束"从"缓存丢弃"改为"缓存入库"**。本实验的三个数字（负载决定命中率上限、路由决定命中率实绩、淘汰必须尊重引用）构成了前缀缓存的全部工程要点。
+
+## 参考资料
+
+- [SGLang 论文](https://arxiv.org/abs/2312.07104)｜[第 3 章](/part1/kv-cache-management)｜[源码走读](/part1/paged-attention-source-tour)

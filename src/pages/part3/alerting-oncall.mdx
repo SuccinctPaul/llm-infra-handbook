@@ -1,0 +1,128 @@
+---
+title: 延伸 · 告警与 On-call 工程
+description: 告警设计原则、症状 vs 原因告警、burn rate 多窗口、抑制与降噪、on-call 轮值与疲劳管理。
+sidebar_position: 3.24
+---
+
+# 延伸：告警与 On-call 工程
+
+> 告警系统的产品是"值班工程师的注意力"——它是最稀缺的资源，设计目标是每一次呼叫都值得。
+
+## 1. 设计原则
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+```text
+1) 每个告警必须可行动（有明确处置步骤，否则不该呼叫）
+2) 症状告警优先于原因告警（用户疼了才叫人，别为"CPU 高"叫人）
+3) 多条件与持续时间（for: 5m）防止毛刺呼叫
+4) 分级：page（立即）/ ticket（工作时间）/ 记录（趋势）
+5) 每个 page 级告警必须有对应 runbook（第 3.21 篇）
+```
+
+## 2. 症状 vs 原因
+
+| 症状告警（page） | 原因告警（ticket/记录） |
+|---|---|
+| SLO 达成率下降 | 单副本错误率升高 |
+| 错误预算 burn rate 超限 | GPU 利用率高 |
+| 成功率跌破阈值 | 队列深度上升 |
+| 5xx 率突增 | 缓存命中率下降 |
+
+原则：**原因告警用于趋势分析，症状告警用于呼叫**。把原因告警设成 page 是告警疲劳的头号来源。
+
+## 3. Burn Rate 多窗口（错误预算）
+
+```yaml
+# 14.4 倍 burn rate（1 小时窗口）+ 6 倍（6 小时窗口）→ page
+- alert: ErrorBudgetBurnFast
+  expr: |
+    (1 - (sum(increase(request_success_total{slo="met"}[1h])) / sum(increase(request_success_total[1h])))) > 14.4 * (1 - 0.99)
+  for: 2m
+  labels: {severity: page}
+
+- alert: ErrorBudgetBurnSlow
+  expr: |
+    (1 - (sum(increase(request_success_total{slo="met"}[6h])) / sum(increase(request_success_total[6h])))) > 6 * (1 - 0.99)
+  for: 15m
+  labels: {severity: page}
+```
+
+含义：快烧（1h 窗口）立即呼叫，慢烧（6h）也呼叫但允许更长的确认时间；低于阈值的消耗只进看板。
+
+## 4. 推理场景的告警集
+
+| 告警 | 条件（示例） | 级别 | 指向 |
+|---|---|---|---|
+| SLO burn | 见上 | page | [SLO 设计](/part3/slo-design) |
+| TTFT P99 破线 | 持续 10m | page | 案例 1 |
+| 抢占风暴 | `rate(num_preemptions_total[5m]) > 1` | page | 案例 3 |
+| 错误率 | 5xx > 1% 持续 5m | page | 案例库 |
+| 缓存命中骤降 | < 30% 持续 15m | ticket | 案例 4 |
+| 队列深度 | waiting > 阈值 × 2 | ticket | 扩容 |
+| KV 使用率 | > 95% 持续 10m | ticket | 容量 |
+| 掉卡/Xid | Xid 错误出现 | page | 案例 8 |
+| 冷启动超时 | ready 时间 > 预算 | ticket | 第 2.11 篇 |
+| 存储不可用 | Redis 探测失败 | ticket | 降级路径 |
+
+## 5. 降噪：抑制、静默、聚合
+
+```text
+抑制（inhibition）：高级别告警触发时抑制相关低级别（如 SLO page 抑制单副本告警）
+静默（silence）：维护窗口、已知问题处理中（必须有过期时间，禁止无限静默）
+聚合（group）：同源告警合并为一条（by: alertname, pool, model）
+路由：按值班表 + 升级策略（5 分钟未确认升级到 backup）
+```
+
+## 6. On-call 组织
+
+```text
+轮值：主值班 + backup；交接文档（在途问题、近期变更、静默列表）
+负荷控制：每人每周 page 数设上限（如 ≤ 2 次），超出即触发可靠性投入
+  而非"再坚持一下"——持续超载必然导致漏响应
+升级路径：值班 → 领域专家 → IC（SEV1 时直接进作战室）
+事后：每次 page 必须有一次轻量复盘（是否必要？能否自动恢复？）
+```
+
+## 7. 自动化恢复（自愈）
+
+```text
+按风险从低到高：
+  1) 自动摘除不健康副本（readiness 失败 → 摘流量）
+  2) 自动重启卡死实例（watchdog + 次数上限）
+  3) 自动扩容（SLO 驱动的安全动作，带冷却与上限）
+  4) 自动回滚（发布期指标破线 → 上一版本）
+原则：自动化动作必须可观测（记录每次动作）+ 可关闭（kill switch）
+     且自动回滚必须比人工更快（这是它的唯一存在理由）
+```
+
+## 8. 度量告警系统本身
+
+```text
+- 信噪比：page 中"真事故"占比（目标 > 80%）
+- MTTD：从故障发生到告警触发（目标 < 2m）
+- 每值班周期 page 数（疲劳度指标）
+- 未确认/超时升级次数（响应健康度）
+- 自动恢复占比（自愈覆盖率）
+```
+
+## 9. 检查清单
+
+```text
+□ 每个 page 级告警有 runbook 且被验证过
+□ 症状告警与原因告警分层（page vs ticket）
+□ burn rate 多窗口配置
+□ 抑制/静默（带过期）/聚合规则就位
+□ 值班表 + backup + 升级路径
+□ 每周 page 数上限与超载响应机制
+□ 自愈动作可观测、可关闭
+□ 告警系统自身指标（信噪比/MTTD）在看板
+```
+
+## 小结
+
+告警系统的成败标准只有一个：**值班工程师是否信任每一次呼叫**。信任来自信噪比——而信噪比来自"症状级 page + runbook 完备 + 自动恢复 + 负荷上限"这套组合，缺任何一环都会退化到狼来了。
+
+## 参考资料
+
+- [Google SRE Workbook: Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/)｜[事故管理](/part3/incident-management)

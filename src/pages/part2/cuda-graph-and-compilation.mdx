@@ -1,0 +1,116 @@
+---
+title: 深挖 · CUDA Graph 与编译栈
+description: CUDA Graph 的捕获与回放、形状分桶、torch.compile 与 Triton autotune 在推理的收益与坑。
+sidebar_position: 2.15
+---
+
+# 深挖：CUDA Graph 与编译栈
+
+> 当 kernel 已经很快，延迟的大头往往是"启动 kernel 的 CPU 开销"。CUDA Graph 与编译优化针对的正是这部分。
+
+## 1. 问题：kernel launch 开销
+
+```text
+每个 decode step 需要启动数百个 kernel：
+  每次 launch ≈ 数微秒 CPU 开销（驱动、参数校验、调度）
+  → 数百 kernel × 数微秒 = 毫秒级 CPU 时间，与 GPU 计算重叠失败时直接暴露为 ITL
+高并发下，Python + launch 开销成为吞吐瓶颈（vLLM V1 重写的主因之一）
+```
+
+## 2. CUDA Graph：一次捕获，多次回放
+
+```text
+捕获（capture）：记录一段 GPU 工作的 kernel 序列与依赖 → 编译为 graph
+回放（replay）：一次 API 调用提交整张图 → CPU 开销从 N 次 launch 降为 1 次
+适用：形状固定的重复工作（decode step 的形状高度规则）
+```
+
+```text
+decode：每步形状相同（batch 固定时）→ graph 友好
+prefill：形状随请求变化 → 不可直接捕获
+```
+
+## 3. 形状分桶（shape bucketing）
+
+```text
+问题：graph 绑定形状，batch 变化则需重新捕获（昂贵）
+方案：把 batch/序列长度离散化为若干桶（如 batch ∈ {1,2,4,8,...,256}）
+     每桶预捕获一张 graph；运行时选最接近的桶（向上取整，多算的 mask 掉）
+代价：少量浪费计算（桶内 padding）
+收益：消除动态重捕获的抖动
+```
+
+实践要点：
+
+- 桶的粒度是 tradeoff：太细 → 捕获太多、显存（graph 也占显存）；太粗 → padding 浪费；
+- **权重热更新后必须重建 graph**（权重地址变化）——这是 RL rollout 的常见坑（见 [Agentic 与 RL](/part4/agentic-rl-inference)）；
+- 大规模 EP 下动态 shape（专家数变化）会破坏 graph，需要自研 kernel 从显存读通信大小（NVIDIA 在 NVL72 的做法）。
+
+## 4. torch.compile 在推理的角色
+
+```text
+收益：算子融合（减少 launch 与 HBM 往返）、自动调优、常数折叠
+模式：
+  - 默认模式：通用
+  - reduce-overhead：启用 CUDA Graph（对 decode 有效）
+坑：
+  1) 编译时间长（首次启动分钟级）→ 冷启动恶化（第 2.11 篇）
+  2) 动态 shape 触发重编译（guard 失效）→ 运行时抖动
+  3) 与自定义 kernel / 手写 extension 的交互需验证
+  4) 编译缓存必须落盘并复用（否则每次扩容都付编译成本）
+```
+
+## 5. Triton autotune
+
+```text
+机制：首次运行时对同一 kernel 的多种配置实测，选最快者并缓存
+收益：免手写即可获得接近调优后的性能
+代价：
+  1) 首次运行的 autotune 尖峰（warmup 必须覆盖）
+  2) 缓存键设计不当会在多模型/多形状下反复重调
+  3) 确定性：autotune 选择可能随环境变化（影响可复现性）
+```
+
+## 6. 三层优化栈的分工
+
+| 层 | 手段 | 解决什么 | 风险 |
+|---|---|---|---|
+| 驱动层 | CUDA Graph | launch 开销 | 形状绑定、显存占用 |
+| 编译器层 | torch.compile / fusion | 冗余 kernel 与往返 | 编译时间、动态 shape |
+| kernel 层 | Triton/CUTLASS 定制 | 计算与访存效率 | 维护成本、正确性 |
+
+顺序建议：**先 Graph 与 compile（低成本、自动），再定制 kernel（高成本、手工）**。
+
+## 7. 诊断：你是不是有 launch 开销问题
+
+```bash
+# 1) Nsight Systems 看 kernel 之间的 gap（CPU 在准备下一个 launch）
+nsys profile -t cuda python serve.py
+
+# 2) py-spy 看 Python 侧占用
+py-spy top --pid <pid>
+#   若 GPU 利用率低且 Python 占用高 → launch/调度开销问题
+
+# 3) 简单实验：enforce-eager 对比（关闭 graph/compile）
+vllm serve <m> --enforce-eager    # 若差距大 → 你正受益于图/编译优化
+```
+
+## 8. 检查清单
+
+```text
+□ decode 路径启用 CUDA Graph（或 reduce-overhead）
+□ 形状分桶策略明确（桶粒度与显存占用已知）
+□ 编译缓存落盘复用（冷启动预算内）
+□ warmup 覆盖 autotune 与首次编译（避免首请求尖峰）
+□ 权重更新流程包含 graph 重建
+□ enforce-eager 对比数据在案（量化优化收益）
+□ 动态 shape 的 guard 行为已知（避免生产重编译抖动）
+```
+
+## 小结
+
+当计算优化到头，CPU 侧的"提交工作"会成为新瓶颈。CUDA Graph 与编译栈是这一层的标准答案——它们的风险不在性能，而在**形状假设被破坏时的隐性抖动**（重编译、重建 graph），这需要被显式管理而非偶然发现。
+
+## 参考资料
+
+- [CUDA Graph 文档](https://docs.nvidia.com/cuda/cuda-c-programming-guide/)｜[torch.compile](https://pytorch.org/docs/stable/torch.compiler.html)

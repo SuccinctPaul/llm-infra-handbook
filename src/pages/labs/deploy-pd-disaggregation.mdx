@@ -1,0 +1,227 @@
+---
+title: 实验 5 · PD 分离部署实验
+description: 部署 prefill/decode 双池 + LMCache + Redis + 缓存感知路由，用 goodput 口径量化分离收益。
+sidebar_position: 7.5
+---
+
+# 实验 5：PD 分离部署实验
+
+> 目标：把第 10 章的理论落地——部署 P/D 双池、KV 传输与缓存感知路由，并用**同 SLO 口径**量化收益（这是全书最容易被做错的对比）。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 部署 prefill 池 + decode 池 + KV 传输（LMCache/Mooncake 类连接器）
+  2) 部署 Redis 作为 L3 KV 缓存
+  3) 部署缓存感知路由（前缀亲和）
+  4) 对比"聚合部署 vs PD 分离"的 goodput（同 SLO）
+
+验收标准：
+  □ P/D 两池独立工作；KV 从 P 传到 D（传输指标可见）
+  □ 相同前缀的请求路由到同一副本（命中率 > 50%）
+  □ goodput 口径的对比报告完成（含 SLO 定义与口径声明）
+  □ 传输与计算重叠的证据（profile 或指标）
+```
+
+## 2. 架构
+
+```text
+                    ┌─────────────┐
+   客户端 ────────▶ │  路由器      │  前缀亲和 + P/D 分流
+                    └──────┬──────┘
+              ┌────────────┴────────────┐
+              ▼                         ▼
+       ┌─────────────┐          ┌─────────────┐
+       │ Prefill 池  │──KV(RDMA)─▶│ Decode 池  │
+       │ 计算型配置  │          │ 小 batch    │
+       └─────────────┘          └─────────────┘
+              │                         │
+              └─────▶ Redis (L3 KV 缓存) ◀┘
+```
+
+## 3. Compose 实现
+
+```yaml
+# docker-compose.pd.yml
+services:
+  redis:
+    image: redis:8-alpine
+    command: redis-server --save "" --maxmemory 8gb --maxmemory-policy allkeys-lru
+    ports: ["6379:6379"]
+
+  prefill:
+    image: vllm/vllm-openai:latest
+    command: >
+      vllm serve Qwen/Qwen2.5-7B-Instruct
+      --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_producer"}'
+      --gpu-memory-utilization 0.90 --max-num-batched-tokens 16384
+      --port 8100
+    environment:
+      - LMCACHE_REMOTE_URL=redis://redis:6379
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+
+  decode:
+    image: vllm/vllm-openai:latest
+    command: >
+      vllm serve Qwen/Qwen2.5-7B-Instruct
+      --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_consumer"}'
+      --gpu-memory-utilization 0.90 --max-num-batched-tokens 2048
+      --max-num-seqs 64 --port 8200
+    environment:
+      - LMCACHE_REMOTE_URL=redis://redis:6379
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+
+  router:
+    image: nginx:alpine                     # 教学版路由：前缀哈希亲和
+    volumes:
+      - ./router.conf:/etc/nginx/nginx.conf:ro
+    ports: ["8000:8000"]
+```
+
+```nginx
+# router.conf —— 前缀亲和路由（教学版：按 prompt 哈希）
+upstream prefill_pool { server prefill:8100; }
+upstream decode_pool  { server decode:8200; }
+
+server {
+  listen 8000;
+  location /v1/chat/completions {
+    # 生产实现应读取引擎 KV 索引做前缀亲和（AIBrix/llm-d/Dynamo 的做法）；
+    # 教学版用请求体哈希近似，足以观察亲和 vs 轮询的差异
+    proxy_pass http://prefill_pool;
+    proxy_set_header X-Prompt-Hash $request_id;
+    proxy_buffering off;                    # 流式必须关缓冲
+    proxy_read_timeout 300s;
+  }
+}
+```
+
+```bash
+docker compose -f docker-compose.pd.yml up -d
+# 验证：prefill 与 decode 日志中出现 KV 传输相关记录
+docker compose -f docker-compose.pd.yml logs prefill | grep -i kv | head
+```
+
+## 4. 对照实验设计（最关键）
+
+```text
+实验组 A（聚合）：单副本 vLLM，同 SLO 下的最大 budget/并发
+实验组 B（PD 分离）：本栈
+两组必须同口径：
+  - 同一负载（同 trace 回放：固定 QPS、ISL/OSL 分布）
+  - 同一 SLO（TTFT P99 ≤ 2s 且 ITL P90 ≤ 30ms）
+  - 同一 goodput 定义（同时满足两个 SLO 的 rps）
+  - 同一引擎版本与模型
+```
+
+```python
+# bench/compare.py —— goodput 口径对比（接入第 16 章）
+import argparse, json, statistics, time
+import httpx
+
+def load_trace(path):
+    return [json.loads(l) for l in open(path)]
+
+def run(client, requests, slo_ttft, slo_itl, base_url):
+    ok, ttfts, itls = 0, [], []
+    for r in requests:
+        t0 = time.time()
+        try:
+            resp = client.post(f"{base_url}/v1/chat/completions", json={
+                "model": r["model"], "messages": r["messages"],
+                "max_tokens": r["osl"], "temperature": 0}, timeout=60)
+            lat = resp.json().get("_latency", {})
+            ttft = lat.get("ttft_ms", 0) / 1000
+            n_tok = resp.json()["usage"]["completion_tokens"]
+            itl = (time.time() - t0 - ttft) / max(n_tok - 1, 1)
+            if ttft <= slo_ttft and itl <= slo_itl: ok += 1
+            ttfts.append(ttft); itls.append(itl)
+        except Exception:
+            pass
+    return dict(goodput_rps=ok / max(time.time() - t0, 1e-9),
+                ttft_p99=sorted(ttfts)[int(len(ttfts)*0.99)] if ttfts else None,
+                itl_p90=sorted(itls)[int(len(itls)*0.9)] if itls else None)
+
+# 用法：分别对 A（localhost:8000-aggregated）与 B（localhost:8000-pd）跑同一 trace
+```
+
+## 5. 路由亲和实验
+
+```bash
+# 生成带共享系统提示的负载（多轮对话形态）
+python bench/gen_trace.py --pattern multiturn --sessions 20 --turns 5 \
+  --system-prompt-file sys.txt --out trace_multiturn.jsonl
+
+# 分别用"轮询路由"与"前缀亲和路由"跑同一负载，对比：
+#   1) API 侧 usage.prompt_tokens_details.cached_tokens 占比
+#   2) 引擎侧 prefix cache 命中率指标
+#   3) Redis 中 KV 键数量（LMCache 写入量）
+redis-cli dbsize
+redis-cli --scan --pattern 'vllm@*' | head -3
+```
+
+## 6. 传输与重叠验证
+
+```bash
+# 证据 1：Redis 读写吞吐（KV 在流动）
+redis-cli --stat
+
+# 证据 2：网络流量（KV 传输）
+docker stats --no-stream | grep -E 'prefill|decode'
+
+# 证据 3：如果无 RDMA，传输走 TCP——此时 PD 收益可能为负
+#        这正是第 10 章"传输时间 ≪ decode 时长"判据的实践版
+# 记录：单请求 KV 大小 / 实测传输带宽 / 传输时间 / 平均 decode 时长
+```
+
+## 7. 结果记录模板
+
+```markdown
+## 实验 5：PD 分离 vs 聚合（<日期>）
+硬件：<2×GPU 型号> | 引擎：vLLM <版本> | 负载：multiturn trace（ISL P50/OSL P50）
+SLO：TTFT P99 ≤ 2s，ITL P90 ≤ 30ms
+
+| 配置 | goodput(rps) | TTFT P99 | ITL P90 | 缓存命中率 | 备注 |
+|---|---|---|---|---|---|
+| A 聚合 | | | | | |
+| B PD 分离 | | | | | |
+| B + 亲和路由 | | | | | |
+
+传输观测：KV 大小 __ MB/请求，带宽 __ GB/s，传输 __ ms vs decode __ ms
+结论：□ PD 划算（goodput 提升 __%） □ 不划算（传输主导，原因 __）
+口径声明：以上数字仅在本硬件/负载/SLO 下有效（第 4.11 篇）
+```
+
+## 8. 验收清单
+
+```text
+□ P/D 双池 + Redis + 路由四件套跑通
+□ 前缀亲和生效（命中率 > 50%）
+□ 传输指标可见（Redis 吞吐/网络流量）
+□ goodput 口径对比完成（含口径声明）
+□ 结论记录（划算/不划算 + 原因）
+```
+
+## 9. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| PD 更慢 | 无 RDMA / 传输未重叠 | 检查网络；或退回聚合 |
+| 命中率低 | 路由轮询 / 前缀污染 | 亲和路由 + 变量后置 |
+| KV 传输失败 | connector 配置/版本 | 对照官方部署文档核对参数 |
+| decode 池空转 | P:D 配比错误 | 按 ISL/OSL 调整副本比 |
+
+## 小结
+
+PD 分离的价值必须在 goodput 口径下证明——本实验的最大教学意义是让你**亲手做一次口径正确的对比**：多数团队在这里得出错误结论，不是因为数据假，而是因为口径混。
+
+## 参考资料
+
+- [PD 分离与 KVCache 中心化](/part2/pd-disaggregation)｜[KV Cache 基础设施](/part3/kv-cache-infra)｜[KV Connector 接口](/reference/connector-api)

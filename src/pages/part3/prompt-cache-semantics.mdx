@@ -1,0 +1,219 @@
+---
+title: 延伸 · Prompt 缓存语义与计费
+description: 主流 API 的 prompt caching 契约：缓存断点、TTL、命中计量字段，以及自建 MaaS 落地时的路由、隔离与账单归属。
+sidebar_position: 3.25
+---
+
+# 延伸：Prompt 缓存语义与计费
+
+## 定位与边界
+
+这一页讲的是 **API 层的 prompt caching 契约**：厂商把"前缀 KV 复用"这件事对外承诺成了什么样的接口语义、怎么计费、怎么暴露命中信息。
+
+与相邻页面的分工：
+
+| 页面 | 解决什么 | 本页不解决什么 |
+|---|---|---|
+| [第 14 章 · KV Cache 基础设施](/part3/kv-cache-infra) | 集群里怎么存、分层、跨实例复用 KV | 厂商 API 层的缓存契约 |
+| [延伸 · 计量、计费与多租户账本](/part3/metering-billing) | 账本怎么设计、怎么对账 | 单次调用的缓存语义细节 |
+| [第 13 章 · API 网关、智能路由与多租户](/part3/gateway-routing-tenancy) | 路由策略与隔离 | — |
+| **本页** | 缓存断点 / TTL / 计量字段 / 路由与隔离含义 | 具体引擎的 KV 实现 |
+
+**为什么值得单独成篇**：prompt caching 已经从"厂商的实现细节"变成"对外承诺的计费口径"。不懂它，会把"命中率低"误判成"模型慢"，也会把"缓存写入成本"算进成本账而漏掉折扣收益。
+
+## 关键机制
+
+### 1. 缓存的是什么
+
+主流厂商缓存的都是**渲染后的完整上下文**对应的 KV 状态，不只是纯文本。OpenAI 的文档明确：缓存覆盖其提供的隐藏系统指令、开发者消息、工具定义，以及含文本、图片、文档、音频的历史对话。
+
+命中要求**整个渲染前缀完全一致**。这带来一个工程上极容易忽略的结论：
+
+```text
+任何在 prompt 里注入动态内容的设计，都会打断缓存：
+  - 当前时间戳、请求 ID、随机 nonce
+  - 每请求变化的用户画像 / 权限信息
+  - 工具描述里带动态参数
+  - 多租户场景下把租户 ID 拼在 system prompt 最前面
+```
+
+**正确做法**：把易变内容放在前缀之后。OpenAI 文档也是这个建议——静态内容（指令、示例）放前面，变量内容（用户信息）放后面。
+
+### 2. 三个必要条件
+
+一次请求要命中缓存，三个条件必须同时成立：
+
+| 条件 | 含义 | 违反的后果 |
+|---|---|---|
+| 前缀一致 | 渲染后的前缀逐字节相同 | 命中长度为 0 |
+| 长度达标 | 达到模型的最小可缓存 token 数 | 该前缀根本不进缓存 |
+| 缓存存活 | 上次写入后未超过 TTL | 缓存已过期，需重算并重写 |
+
+**长度门槛是硬门槛**。OpenAI 对 GPT-5.6 及以后模型要求至少 1024 token，早期模型各不相同；命中以 128 token 为增量。Anthropic 侧各模型门槛在 1024 到 4096 token 之间（Opus 4.5、Haiku 4.5 为 4096，其余多为 1024）。低于门槛的请求即使带缓存标记也不缓存。
+
+**含义**：一个没有长 system prompt 的短问答应用，prompt caching 的命中率恒为 0。不要在短 prompt 场景投入缓存工程。
+
+### 3. 缓存断点
+
+断点（breakpoint）标记"到哪里为止可以被缓存"。
+
+| 厂商 | 机制 | 数量限制 |
+|---|---|---|
+| OpenAI（GPT-5.6+） | Responses API 的 `prompt_cache_breakpoint`，作用于 `input_text` / `input_image` / `input_file` 块 | 每个请求 4 次缓存写入 |
+| OpenAI（早期模型） | 隐式断点：自动选择可缓存位置，或由调用方显式指定 | 以官方文档为准 |
+| Anthropic | 块级 `cache_control`；顶层 `cache_control` 表示"自动应用到最后一个可缓存块" | 最多 4 个显式断点，超出返回 400 |
+
+Anthropic 的缓存顺序固定为 tools → system → messages，直到 `cache_control` 标注的块为止。
+
+**几条会直接导致 400 的规则**（Anthropic）：
+
+- 最后一个块已有显式 `cache_control` 且 TTL 相同 → 顶层自动缓存是 no-op；
+- 最后一个块已有显式 `cache_control` 但 TTL 不同 → 返回 400；
+- 已有 4 个显式块级断点时再加顶层自动缓存 → 返回 400（没有空位了）。
+
+**工程含义**：断点是**请求级的资源**，不是免费的。多轮对话里断点应该随对话增长往前移动，而不是每轮都新开一个断点。
+
+**与级联路由的交互**：级联策略（简单请求走小模型）会让同一段前缀在不同请求上落到**不同模型**——而缓存键必须包含模型版本。因此"先试小模型、失败再升级大模型"的级联会天然打断缓存，**升级路径上的重算成本要计入级联的经济性**。详见[延伸 · 多模型路由与级联推理](/part3/model-routing-and-cascade)。
+
+### 4. TTL：缓存活多久
+
+TTL 决定"前缀能复用多久"，直接决定命中率。
+
+| 厂商 / 模型 | TTL | 生命周期控制字段 |
+|---|---|---|
+| OpenAI（GPT-5.6+） | 30 分钟 | `prompt_cache_options.ttl`，仅支持 `"30m"`，也是默认 |
+| OpenAI（gpt-5.1 / gpt-5 / gpt-4.1 等） | 最长 24 小时 | `prompt_cache_retention`，支持 `"24h"` |
+| OpenAI（部分模型） | 进程内 + 24 小时 | `prompt_cache_retention`，支持 `"in_memory"` 或 `"24h"` |
+| Anthropic | 默认 5 分钟；可选 1 小时 | `cache_control.ttl`，取值 `"5m"` / `"1h"` |
+| Amazon Bedrock | 5 分钟或 1 小时 | `cachePoint.ttl` / `cache_control.ttl` |
+
+OpenAI 的 24 小时扩展保留的做法是：当显存占满时把 KV 张量溢出到 **GPU 本地存储**，从而扩大可缓存量——这是硬件级行为，不是逻辑缓存。
+
+**选型判断**：会话内多轮 → 5 分钟够用；跨小时的异步任务、长链路 agent → 需要 1 小时或 24 小时，但要为溢价付费。
+
+### 5. 计量字段：怎么知道命中了
+
+命中信息必须能从响应里读出来，否则无法做成本核算与缓存优化。
+
+```json
+{
+  "usage": {
+    "prompt_tokens": 2006,
+    "completion_tokens": 300,
+    "prompt_tokens_details": {
+      "cached_tokens": 1920
+    }
+  }
+}
+```
+
+Anthropic 侧对应 `usage.cache_read_input_tokens`（命中读取）、`usage.cache_creation_input_tokens`（本次写入），并按 TTL 分桶（`ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`）。
+
+Anthropic 还会在响应里返回缓存诊断信息，包含未命中原因（例如 `tools_changed` 之类的分类），可用于定位"为什么没命中"。这类诊断字段是排查缓存问题最快的入口，比翻日志快。
+
+### 6. 三价与写放大
+
+缓存把"一种输入价"变成"三种"：
+
+| 价格档 | 含义 | 相对基准 |
+|---|---|---|
+| 普通输入 | 未命中、需要完整 prefill | 1.0 |
+| 缓存写入 | 本次请求写入缓存的那部分 | OpenAI（GPT-5.6+）1.25×；Anthropic 5 分钟 1.25×、1 小时 2× |
+| 缓存读取 | 本次请求从缓存读到的部分 | 厂商折扣价，OpenAI 文档称最高可省 95%、Anthropic 为基准输入价的 10% |
+
+**写放大是真实的成本**。命中率低时，写入溢价直接吃掉折扣收益。粗判据：
+
+```text
+设命中率 h，写入溢价 w，读取折扣 d（均为相对普通输入价的倍数）
+单次请求的平均输入成本 ≈ (1 − h) × 1 + h × d + h × w
+当 h 很低时，成本 > 1，即缓存让成本变高
+```
+
+所以"开了 prompt caching 就更便宜"是错的说法。**缓存的收益来自命中，不是来自开启**。
+
+### 7. 路由：命中依赖具体副本
+
+OpenAI 文档对自动缓存的描述是：平台把请求路由到**最近处理过同一 prompt 的服务器**上。这句话点明了自建平台的要害——
+
+前缀命中是**实例局部**的事实。想要厂商级命中率，必须实现前缀亲和（或会话亲和）路由，把相同前缀的请求导回持有该前缀 KV 的副本。**没有亲和路由，就只有 TTL 窗口内的随机命中**。
+
+路由策略详见[第 13 章 · API 网关、智能路由与多租户](/part3/gateway-routing-tenancy)。
+
+### 8. 隔离：缓存键里必须有租户
+
+缓存键至少要包含：模型版本 + 渲染后的完整前缀 + 区域 + **租户标识**。
+
+| 风险 | 后果 | 对策 |
+|---|---|---|
+| 不同租户共享同一 system prompt，键里没有租户 | A 租户读到 B 租户的 KV | 键强制带租户命名空间 |
+| 多用户共用一个服务账号 | 同上 | 用户标识进键，或按用户分片 |
+| 工具定义在缓存后被改动 | 静默错命中（Anthropic 的 `tools_changed` 未命中原因） | 工具定义纳入键；变更时主动失效 |
+
+**注意**：KV 命中不必然泄露明文，但它会把一段上下文的注意力状态交给另一个请求使用，效果等价于"在你的请求里塞进了别人的 token"。在多租户平台里这是不可接受的，键里必须有租户维度。
+
+### 9. 账单归属：命中 ≠ 折扣
+
+厂商的 prompt caching 是**厂商对客户的商业承诺**。自建平台里要把两件事分开：
+
+- **技术事实**：`cached_tokens` 是多少（内部成本核算用，来自引擎指标）；
+- **商业承诺**：对外按三价出账时，命中部分是否给折扣、折扣比例多少。
+
+自建平台通常的取舍是：对内用命中事实核算成本账（命中说明这批请求的 prefill 成本确实低），对外仍然按统一单价出账，把收益留在平台侧。这条决策要与[延伸 · 计量、计费与多租户账本](/part3/metering-billing)的"成本账 / 计量账"模型一致。
+
+## 配置与命令参考
+
+> 字段名、默认值与支持的模型列表变化很快，**以官方文档为准**。
+
+| 平台 | 能力 | 入口 |
+|---|---|---|
+| OpenAI | 缓存断点（GPT-5.6+，Responses API） | `prompt_cache_breakpoint`（`input_text` / `input_image` / `input_file` 块） |
+| OpenAI | 缓存生存期（GPT-5.6+） | `prompt_cache_options.ttl` |
+| OpenAI | 缓存生存期（早期模型） | `prompt_cache_retention` |
+| OpenAI | 命中观测 | `usage.prompt_tokens_details.cached_tokens`；Prompt Caching Dashboard / Prompt Cache Diagnostics 工具 |
+| Anthropic | 显式断点 | 消息内容块上的 `cache_control` |
+| Anthropic | 自动断点 | 请求顶层 `cache_control`（含 `ttl`） |
+| Anthropic | 命中观测 | `usage.cache_read_input_tokens`、`usage.cache_creation_input_tokens` |
+| Bedrock | 隐式 / 显式缓存 | `cachePoint`（Converse API）/ `cache_control`（InvokeModel API） |
+| vLLM / SGLang | 引擎侧前缀缓存 | 见[第 3 章](/part1/kv-cache-management)与[第 13 章](/part3/gateway-routing-tenancy) |
+
+```bash
+# Anthropic：顶层自动缓存 + 1 小时 TTL
+curl https://api.anthropic.com/v1/messages \
+  -H "content-type: application/json" \
+  -H "x-api-key: $ANTHROPIC_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "claude-sonnet-4-5",
+    "max_tokens": 1024,
+    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+    "system": "你是一个助手。……",
+    "messages": [{"role": "user", "content": "把这句话分类：今天物流信息更新了"}]
+  }'
+```
+
+## 陷阱与边界
+
+| 陷阱 | 后果 | 处置 |
+|---|---|---|
+| 前缀里放动态内容 | 命中率归零，最常见也最隐蔽的失败 | 先量 `cached_tokens`，不要凭感觉认为"在用缓存" |
+| 命中率低时缓存是净亏损 | 写入溢价（1.25× / 2×）盖过读取折扣 | 先算盈亏平衡命中率，再决定开不开 |
+| 断点数量有限 | 超过上限返回 400；顶层自动缓存与块级断点抢位 | 断点当作请求级资源分配，不要每轮新开 |
+| TTL 与业务节奏不匹配 | 命中率低 | 会话型用 5 分钟；跨小时任务延长 TTL 并接受溢价 |
+| 短 prompt 不进缓存 | 命中恒为 0 | 最小可缓存长度是硬门槛，不为短请求做缓存工程 |
+| 自建平台没有厂商的路由 | 拿不到厂商级命中率 | 前缀亲和路由是自建平台拿到缓存收益的前置条件 |
+| 缓存键不含租户 | 跨租户串味 | 键强制带租户命名空间 |
+| 厂商口径会变 | 引用失效 | TTL 档位、断点机制、折扣随模型与时间变化，以官方文档为准 |
+
+## 小结
+
+Prompt caching 把一个内部优化（前缀 KV 复用）变成了对外承诺的接口语义：断点决定"能缓存到哪"，TTL 决定"能复用多久"，`cached_tokens` 决定"实际命中多少"，三价决定"省下来的钱归谁"。
+
+自建 MaaS 要把它做对，顺序是：① 先保证前缀稳定（把动态内容后置）；② 实现前缀亲和路由；③ 键里带租户；④ 用 `cached_tokens` 做成本核算；⑤ 再按业务节奏选 TTL 与出账口径。
+
+## 参考资料
+
+- [OpenAI · Prompt Caching 指南](https://developers.openai.com/api/docs/guides/prompt-caching)
+- [OpenAI · Prompt caching（可缓存内容与计费细节）](https://platform.openai.com/docs/guides/prompt-caching/what-can-be-cached)
+- [Anthropic · Prompt Caching 文档](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching)
+- [Amazon Bedrock · Prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
+- [延伸 · 计量、计费与多租户账本](/part3/metering-billing)

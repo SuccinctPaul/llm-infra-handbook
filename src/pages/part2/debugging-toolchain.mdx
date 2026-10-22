@@ -1,0 +1,134 @@
+---
+title: 深挖 · 调试与诊断工具链
+description: profiling 工具全景（Nsight/py-spy/torch profiler）、内存诊断、通信调试与火焰图读法。
+sidebar_position: 2.24
+---
+
+# 深挖：调试与诊断工具链
+
+> 定位能力决定优化上限。本篇把散落各篇的工具收拢成一张"按症状选工具"的地图。
+
+## 1. 工具全景
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+| 层 | 工具 | 看什么 |
+|---|---|---|
+| 时间线 | Nsight Systems (`nsys`) | kernel 序列、gap、流重叠、通信 |
+| Kernel | Nsight Compute (`ncu`) | 单 kernel 瓶颈类型（计算/访存/占用率） |
+| Python | `py-spy` | 采样火焰图、阻塞点、GIL 等待 |
+| PyTorch | `torch.profiler` | 算子级耗时与调用栈 |
+| 内存 | `torch.cuda.memory_summary()`、`nvidia-smi` | 分配明细、泄漏、碎片 |
+| 通信 | `NCCL_DEBUG=INFO`、`nccl-tests` | 集合通信选路、带宽 |
+| 网络 | `ib_write_bw`、`ethtool`、`perftest` | RDMA/以太网带宽 |
+| 系统 | `dmesg`、DCGM、`nvidia-smi -q` | Xid、ECC、降频、掉卡 |
+| 服务 | curl / k6 / locust、`vllm bench serve` | 端到端延迟与吞吐 |
+
+## 2. 按症状选工具
+
+| 症状 | 第一工具 | 第二工具 |
+|---|---|---|
+| GPU 利用率低 | `nsys` 看 gap | `py-spy` 看 Python |
+| 吞吐不达预期 | `ncu` 看单 kernel | `nsys` 看 kernel 序列 |
+| 延迟抖动 | `nsys` 时间线 | 引擎抢占指标 |
+| 显存 OOM | `memory_summary` | 分层判定（第 2.17 篇） |
+| 多卡慢/挂死 | `NCCL_DEBUG=INFO` | `nccl-tests` 基准 |
+| 输出错误 | 单测对齐（第 2.23 篇） | batch invariance 判定树 |
+| 冷启动慢 | 分段计时（第 2.11 篇） | `nvidia-smi dmon` 看 PCIe |
+
+## 3. Nsight Systems 读法
+
+```bash
+nsys profile -t cuda,nvtx,osrt -o timeline python -m vllm.entrypoints.openai.api_server --model <m>
+nsys stats timeline.sqlite --report cuda_gpu_trace
+```
+
+关注三类模式：
+
+```text
+1) GPU 空闲 gap：CPU 在准备下一个 launch（调度/输出处理瓶颈）
+   → 对策：CUDA graph、减少 Python 开销（第 2.15 篇）
+2) kernel 密集但吞吐低：kernel 本身低效（访存/占用率问题）
+   → ncu 深入单 kernel
+3) 通信与计算不重叠：NCCL 序列独立成段
+   → overlap 参数/拓扑问题（第 2.16 篇）
+```
+
+## 4. py-spy 读法
+
+```bash
+py-spy record -o profile.svg --pid <pid>     # 生成火焰图
+py-spy top --pid <pid>                       # 实时视图
+```
+
+```text
+火焰图关注：
+  - 宽塔 = 热点函数（采样器/detokenizer/调度）
+  - 等待 GIL 的占比（多线程设计缺陷）
+  - 阻塞在 I/O（存储/网络）的等待塔
+典型发现：V0 引擎在采样与输出处理上烧掉 30%+ CPU（V1 重写主因）
+```
+
+## 5. 内存诊断
+
+```bash
+# 泄漏 vs 峰值 vs 碎片
+nvidia-smi --query-gpu=memory.used --format=csv -l 5   # 趋势
+python -c "import torch; print(torch.cuda.memory_summary())"
+```
+
+```text
+判定：
+  单调增长 → 泄漏（查淘汰/句柄释放）
+  锯齿有界 → 正常（峰值驱动）
+  reserved ≫ allocated → 碎片（形状分桶/expandable_segments）
+```
+
+## 6. 通信调试
+
+```bash
+NCCL_DEBUG=INFO python serve.py 2>&1 | grep -E "NCCL|algo|proto|trees|rings"
+# 关注：选了哪个算法/协议、拓扑检测结果、NVLink 使用情况
+
+# 带宽基准（判断是否达到硬件上限）
+all_reduce_perf -b 1M -e 1G -f 4 -g 8
+ib_write_bw -d mlx5_0 -F --report_gbits
+```
+
+## 7. 诊断流程（标准动作）
+
+```text
+1) 复现：固定负载 + 固定输入（复现不了的问题无法定位）
+2) 分层：先看系统层（GPU 利用率/显存）再进引擎层
+3) 时间线优先于计数器：nsys 一张图胜过十个指标
+4) 对比：改一个变量前后各跑一次（对照是诊断的根基）
+5) 记录：把命令、输出、结论写进 runbook（下次直接用）
+```
+
+## 8. 常见误判
+
+| 误判 | 事实 |
+|---|---|
+| "GPU 利用率 100% 就没问题" | 可能是低效 kernel 或无用功（重算/未命中） |
+| "平均值正常" | 问题在长尾（分位数看） |
+| "换工具试试" | 先复现和分层，工具泛滥浪费时间 |
+| "profile 开销忽略不计" | 高负载下 profiling 本身改变时序（尤其 Nsight） |
+
+## 9. 检查清单
+
+```text
+□ 每类症状都有第一/第二工具（本篇的表）
+□ nsys 时间线是默认第一步（而非先看指标）
+□ py-spy 火焰图定期采集（CPU 热点会随版本变化）
+□ 内存诊断区分泄漏/峰值/碎片
+□ 通信基准在案（机内 + 跨机）
+□ 诊断过程与结论沉淀进 runbook
+```
+
+## 小结
+
+调试工具链的价值不在工具多，而在**按症状直达**。把"GPU 利用率低→nsys 看 gap→py-spy 看 Python"这类路径背下来，定位时间能从小时级压到分钟级。
+
+## 参考资料
+
+- [Nsight Systems 文档](https://developer.nvidia.com/nsight-systems)｜[py-spy](https://github.com/benfred/py-spy)

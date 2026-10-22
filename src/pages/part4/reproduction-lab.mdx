@@ -1,0 +1,143 @@
+---
+title: 实战 · 复现实验手册（8×H100）
+description: 在一台 8×H100 节点上复现全书关键结论的实验矩阵、控制变量清单、数据记录规范与口径对齐方法。
+sidebar_position: 4.11
+---
+
+# 实战 · 复现实验手册（8×H100）
+
+> 目标：让书中每一个关键论断都能在你的硬件上被验证或证伪。所有实验遵循同一纪律：控制变量、goodput 口径、记录留档。
+
+## 1. 硬件与软件基线
+
+```text
+硬件：8×H100 SXM（80GB HBM3，NVLink 全互联，3.35TB/s/卡）
+网络：有 RDMA 则记录（PD 分离实验必需）；无 RDMA 则跳过实验 6 并注明
+软件：固定并记录
+  - GPU 驱动 / CUDA / NCCL 版本
+  - 引擎版本（vLLM / SGLang，记录 git commit）
+  - 模型权重哈希（同一权重才能比较）
+  - Python / PyTorch 版本
+基线规则：整轮实验不升级任何组件；升级即开新一轮
+```
+
+## 2. 实验矩阵
+
+| # | 实验 | 变量 | 固定 | 预期产出 |
+|---|---|---|---|---|
+| 1 | 并发扫描 | 并发数（1→64） | 模型、budget、温度 | goodput-并发曲线与 B* |
+| 2 | 预算扫描 | `max_num_batched_tokens` | 并发、模型 | TTFT/ITL tradeoff 曲线 |
+| 3 | 前缀缓存 | 缓存开/关 × 路由亲和/轮询 | 流量形态 | 命中率 × TTFT 关系 |
+| 4 | 量化 | FP16 / FP8 / AWQ | 并发、budget | 吞吐增益 + 质量验收 |
+| 5 | 投机解码 | 开/关 × k | 并发、温度 | 实测 α 与 S(k) 公式对照 |
+| 6 | PD 分离 | 聚合 vs 分离（P:D 配比） | 同 SLO | goodput 增益（口径！） |
+| 7 | KV 分层 | 无 / CPU / Redis | 命中率可测 | 检索带宽与命中-延迟关系 |
+| 8 | MoE（可选） | EP 度 | batch regime | EP-吞吐曲线与临界点 |
+
+## 3. 控制变量清单（实验前逐项确认）
+
+```text
+□ 模型与权重哈希一致（diff 权重文件）
+□ 并发定义一致（在途请求数 = running + waiting？二选一并全程统一）
+□ 流量形态一致（用同一 trace 回放；记录 QPS、ISL/OSL 分布）
+□ 温度与采样参数一致（影响缓存命中与 α）
+□ 预热窗口一致（丢弃前 N 分钟/前 N 个请求）
+□  repetitions ≥ 3（取中位数与分位数，不取单次）
+□ 每次只改一个变量
+```
+
+## 4. 数据记录规范
+
+```csv
+exp_id,date,engine,engine_commit,model,weight_sha,gpu_type,num_gpu,
+variable_name,variable_value,concurrency,max_batched_tokens,cache_enabled,router_policy,
+quantization,spec_enabled,spec_k,pd_mode,pd_ratio,kv_offload,
+qps,ttft_p50_ms,ttft_p99_ms,itl_p50_ms,itl_p90_ms,
+tokens_per_s,goodput_rps,prefix_hit_rate,preemption_rate,gpu_util_pct,notes
+```
+
+字段要点：
+
+- `concurrency` 与 `qps` 分开记（开环/闭环负载结论不同）；
+- `goodput_rps` 必须记录 SLO 定义（哪两个阈值）；
+- `prefix_hit_rate` 按 token 计（命中 token / 总 prompt token），不是按请求；
+- `notes` 记录任何异常（抢占、报错、机器其他任务）。
+
+## 5. 实验脚本骨架
+
+```python
+# 单实验跑批：并发扫描 → 记录 goodput
+import subprocess, json, time, statistics
+
+def run_bench(engine, model, concurrency, budget, extra=()):
+    cmd = [
+        "vllm", "bench", "serve", "--model", model,
+        "--max-concurrency", str(concurrency),
+        "--max-num-batched-tokens", str(budget), *extra,
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    return parse_bench_output(out)          # 提取 TTFT/ITL/吞吐分位数
+
+def goodput(result, ttft_slo_s, itl_slo_ms):
+    ok = result.ttft_p99 <= ttft_slo_s and result.itl_p90 <= itl_slo_ms
+    return result.rps if ok else 0.0
+
+results = []
+for c in (1, 4, 8, 16, 32, 48, 64):
+    r = run_bench("vllm", "Qwen/Qwen2.5-7B-Instruct", c, 8192)
+    gp = goodput(r, ttft_slo_s=2.0, itl_slo_ms=30)
+    results.append(dict(concurrency=c, rps=r.rps, ttft_p99=r.ttft_p99, goodput=gp))
+    print(f"并发 {c:>2}: RPS {r.rps:6.1f}  TTFT_P99 {r.ttft_p99:6.0f}ms  goodput {gp:6.1f}")
+
+best = max(results, key=lambda r: r["goodput"])
+print(f"最优并发（goodput 口径）: {best['concurrency']}")
+```
+
+```bash
+# 路由亲和实验（实验 3）：同一前缀流量在两种路由下的命中率
+# 亲和：按 session 键一致哈希；轮询：默认
+# 观测：/metrics 的 prefix cache hits/queries + API 侧 cached_tokens
+```
+
+## 6. 与公开数字对齐的方法
+
+```text
+公开数字不可直接对比，除非口径一致。对齐四步：
+1) 确认指标定义：goodput（SLO 约束）还是 raw throughput
+2) 确认负载：ISL/OSL 分布、并发定义（开环 QPS vs 闭环并发）
+3) 确认硬件与并行：卡型、TP/EP 度、互联
+4) 确认软件：引擎版本、特性开关（chunked prefill、缓存、投机）
+任何一项不同，结论只能定性参考，不能定量对比。
+```
+
+常见口径陷阱：把"单请求加速比"当集群收益；把无约束 token/s 当 SLO 下吞吐；忽略并发定义差异（这是复现失败的头号原因）。
+
+## 7. 复现失败自查
+
+| 现象 | 可能原因 |
+|---|---|
+| 吞吐远低于公开值 | 并发定义不同 / 未开 chunked prefill / 机器有其他负载 |
+| 缓存无收益 | 流量无前缀重叠 / 路由轮询 / 前缀污染 |
+| 投机解码无收益 | α 低（高温/难任务）/ 并发过高 / 与 chunked prefill 冲突 |
+| PD 分离更慢 | 无 RDMA / 传输未与计算重叠 / P:D 配比错误 |
+| 量化掉点超预期 | 只量化了 dense 层但模型对某层敏感 / 缺校准集 |
+
+## 8. 产出物
+
+```text
+每轮实验结束产出：
+1) CSV 数据（按第 4 节 schema）
+2) 一页结论：哪些论断被证实、哪些被证伪、偏差多少
+3) 偏差归因：硬件/版本/口径哪一项导致差异
+4) 归档：配置快照 + 命令脚本 + 环境信息（可重跑）
+```
+
+> 把这些数据沉淀为你的私有 benchmark 档案（附录 D 的"自测数据"区），而不是引用别人的数字。
+
+## 小结
+
+复现是 handbook 与博客的分水岭：前者给你可验证的实验规程，后者只给结论。按本手册跑完 8 个实验，你会得到一套**属于你自己集群的**优化基线——那才是调优的真正起点。
+
+## 参考资料
+
+- [附录 D · 基准测试数据表](/appendix/benchmarks)｜[端到端性能调优手册](/part4/performance-playbook)

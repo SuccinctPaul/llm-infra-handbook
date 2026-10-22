@@ -1,0 +1,97 @@
+---
+title: 深挖 · Tokenizer 与输入处理
+description: BPE/SentencePiece/Unigram 机制、词表大小的推理代价、chat template 渲染、多语言与特殊 token 的工程影响。
+sidebar_position: 1.16
+---
+
+# 深挖：Tokenizer 与输入处理
+
+> 推理从 tokenize 开始，但 tokenizer 的成本与陷阱长期被忽视：它影响 TTFT、缓存命中、计费甚至正确性。
+
+## 1. 三种主流算法
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+| 算法 | 思想 | 代表 |
+|---|---|---|
+| BPE（Byte-Pair Encoding） | 从字节/字符开始迭代合并最高频相邻对 | GPT/Llama/Qwen |
+| SentencePiece（Unigram） | 语言模型式：从大词表出发逐步删除概率最低的 token | Llama(旧)/ALBERT/Mistral 部分 |
+| WordPiece | 类似 BPE，按似然合并 | BERT 系 |
+
+现代趋势：**字节级 BPE**（无 UNK、任意字节可编码）成为默认，多语言词表统一到 32k–256k。
+
+## 2. 词表大小的推理代价
+
+```text
+词表 V 增大 →
+  Embedding 参数量增大（V × d_model）——权重显存与首 token 前的读取量
+  LM Head（输出投影）增大——若不做权重共享，解码每步都要读全表
+  softmax/采样成本上升（V 次指数）
+  但：同文本的 token 数下降（压缩率上升）→ prefill 计算下降
+```
+
+权衡：
+
+| 词表大小 | 收益 | 代价 |
+|---|---|---|
+| 小（32k） | LM Head 小、采样快 | 同文本 token 数多，长上下文更早触顶 |
+| 大（128k–256k） | 压缩率高（中文/代码尤甚）、长文本更省 | 权重/显存/采样成本上升 |
+
+工程含义：**跨模型比较 TTFT 必须换算成同 token 数**——词表不同，"同一句话"的 prefill 成本没有可比性。
+
+## 3. Chat Template 渲染
+
+```text
+messages → 模板渲染（system/user/assistant 包装 + BOS/EOS + 角色标记）
+→ tokenize → prompt token ids
+```
+
+陷阱：
+
+1. **模板必须与训练一致**：用错模板（如漏加 BOS、系统提示位置错误）质量断崖；
+2. **模板是前缀稳定性的敌人**：把时间戳/随机 ID 渲染进模板开头 → 前缀缓存全废（第 14 篇）；
+3. **渲染开销**：模板拼接在网关/引擎的 Python 侧，高 QPS 下是可见的 CPU 成本（见[网关性能](/part3/gateway-traffic-control)）；
+4. **多模态占位符**：图像 token 的插入位置与数量由模板决定，改模板会改变视觉 token 布局。
+
+## 4. 多语言与非对称成本
+
+- 同一语义在不同语言的 token 数可差 2–4 倍（中文压缩率通常优于英文，小语种最差）；
+- 后果：**按请求计费的系统在语言间存在隐性不公平**；容量规划应按语言分布加权估算 ISL；
+- 缓解：多语言统一词表（Qwen/Llama3 路线）；监控分语言的 token 分布。
+
+## 5. 特殊 token 与停止条件
+
+```text
+BOS/EOS/PAD：缺失或错位会导致生成不停止或开头异常
+stop sequences：在 detokenizer 侧匹配（增量解码的 UTF-8 边界问题，见请求生命周期篇）
+chat 模板的结束标记：决定了"模型认为自己说完了"的边界
+```
+
+## 6. 引擎侧优化点
+
+| 优化 | 说明 |
+|---|---|
+| tokenize 缓存 | 相同 prompt 字符串 → token ids 的哈希缓存（Ray Serve 的 in-process tokenization） |
+| 异步/独立进程 | 避免阻塞调度主循环 |
+| Rust/C++ 实现 | tokenizers 库的 Rust binding 是标配；Python 实现在高 QPS 下成为瓶颈 |
+| 与路由协同 | 网关先 tokenize 再做缓存感知路由（需要 token 数而非字符数） |
+
+## 7. 检查清单
+
+```text
+□ chat template 与训练配置一致（diff apply_chat_template 的输出）
+□ 变量内容（时间/ID）置于模板尾部，保护前缀缓存
+□ 词表差异纳入跨模型基准对比（按 token 归一）
+□ 停止条件覆盖 stop/EOS/长度三重兜底
+□ tokenize 吞吐纳入网关容量规划（字符/秒）
+□ 多语言流量的 ISL 分布监控
+```
+
+## 小结
+
+Tokenizer 是推理系统的"第一公里"：它决定计费单位、缓存粒度、TTFT 起点与跨模型可比性。把它当一等公民，很多"玄学"问题（缓存不命中、延迟对不上）就有了答案。
+
+## 参考资料
+
+- [SentencePiece](https://github.com/google/sentencepiece)｜[HuggingFace tokenizers](https://github.com/huggingface/tokenizers)
+- [第 13 章 · 网关与路由](/part3/gateway-routing-tenancy)

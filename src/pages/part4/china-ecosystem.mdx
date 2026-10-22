@@ -1,0 +1,128 @@
+---
+title: 中国开源推理生态专题
+description: 昇腾 MindIE/vLLM-Ascend、国产 GPU 软件栈、GPUStack/dInfer/FlexKV 与国产化部署的工程现实。
+sidebar_position: 4.15
+---
+
+# 中国开源推理生态专题
+
+> 国产化不是"换个硬件"，而是换一整套软件栈。本篇梳理国产推理生态的现状、路径与工程现实（信息截至 2026-Q4，以各项目官方为准）。
+
+## 1. 生态全景
+
+```text
+硬件层：昇腾（Ascend）、寒武纪、海光、摩尔线程（MUSA）、沐曦（MXMACA）、
+        天数智芯（Iluvatar）、昆仑芯、燧原
+软件栈：
+  - 昇腾：CANN（异构计算架构）+ MindIE（原生推理引擎）+ torch_npu
+  - 通用适配：vLLM-Ascend / SGLang Ascend 插件、ROCm 类兼容层
+  - 平台层：GPUStack（异构算力统一管理）、Volcano/HAMi（调度与虚拟化）
+  - KV 生态：FlexKV（腾讯 × NVIDIA 社区项目，支持 Mooncake 传输引擎）
+```
+
+## 2. 昇腾路线（生态最完整）
+
+```text
+MindIE LLM：昇腾原生推理引擎
+  - 协议兼容主流推理框架（原 vLLM/TGI 业务可平迁，改动小）
+  - 生产特性：故障隔离、自动扩缩、负载感知调度、实例级主备
+  - 新模型适配快（公开信息：DeepSeek V4 系列开源当日完成适配）
+vLLM-Ascend / SGLang Ascend：插件路线
+  - vLLM-Ascend：以硬件插件形式接入 vLLM 生态，复用社区能力
+  - SGLang Ascend：融合昇腾异构加速能力
+选择：信创/全栈可控优先 MindIE；社区生态复用优先 vLLM-Ascend
+```
+
+```bash
+# vLLM-Ascend 典型流程（概念，以官方文档为准）
+# 1) 官方 Docker 镜像（CANN + torch_npu + vLLM + 插件）
+# 2) 权重转换（部分模型需转换格式）
+# 3) 启动（NPU 设备由插件自动识别）
+vllm serve Qwen/Qwen2.5-7B-Instruct
+```
+
+## 3. 国产 GPU 的通用路径
+
+```text
+四步走（各厂商大同小异）：
+  1) 装驱动与固件（厂商 HDK）
+  2) 配工具链（CANN/MUSA/MXMACA 类，"相当于 CUDA 的角色"）
+  3) 装框架适配层（torch_npu / torch_musa 类）+ 推理引擎
+  4) 拉模型权重，引擎启动
+
+兼容性分层：
+  - CUDA 生态兼容型（摩尔线程/天数智星）：迁移成本低
+  - 自研架构型（昇腾/寒武纪）：需要算子与通信栈适配
+```
+
+## 4. 平台层工具
+
+| 工具 | 定位 |
+|---|---|
+| GPUStack | 异构算力统一管理：多厂商 GPU 纳管 + 模型一键部署 + 统一 API |
+| Volcano / HAMi | 调度与 GPU 虚拟化（vNPU 切分，第 11 篇） |
+| dInfer | 扩散语言模型推理引擎（与 [dLLM 篇](/part1/diffusion-llm-inference)对应） |
+| FlexKV | 分布式 KV 存储与缓存（社区协作，支持 Mooncake 传输引擎） |
+
+## 5. 国产化部署的工程现实
+
+```text
+现实 1：版本矩阵是头号坑
+  引擎版本 × CANN/驱动版本 × 模型架构，任一错位性能断崖或直接失败
+  → 对策：官方镜像优先；版本锁定进 ADR
+现实 2：性能可预期性弱于 NVIDIA
+  同模型在不同卡型/版本上的 goodput 差异可能很大
+  → 对策：金丝雀实测（第 11 篇流程），不假设"对标 A100"
+现实 3：通信损耗
+  跨卡/跨机互联带宽与生态成熟度影响并行效率
+  → 对策：TP 优先域内；EP/PD 分离前先测传输基准（第 2.16 篇）
+现实 4：新模型 day-0 支持分化
+  昇腾系快（MindIE 当日适配）；其他厂商依赖社区跟进
+  → 对策：选型时把"模型支持节奏"纳入评估
+现实 5：生态碎片化（开放问题，第 11 篇）
+  统一抽象与标准化仍在演进
+```
+
+## 6. 选型决策
+
+```text
+需求是信创/全栈可控？
+  ├─ 是 → 昇腾生态（MindIE 原生 或 vLLM-Ascend）
+  └─ 否 → 但想用国产卡降本？
+         ├─ 有 CUDA 经验 → 摩尔线程/天数智星类（迁移快）
+         └─ 大规模集群 → GPUStack 统一纳管 + 金丝雀验证
+混合集群（NVIDIA + 国产）？
+  → 第 11 章异构四层次 + GPUStack/HAMi + SLO 分层
+```
+
+## 7. 迁移清单（从 NVIDIA 到国产卡）
+
+```text
+□ 模型支持确认（官方适配列表/社区 issue）
+□ 工具链版本锁定（镜像 + CANN/驱动 + 引擎）
+□ 权重格式与量化支持核对（部分量化方案需转换）
+□ 精度验收（golden set，国产卡上的 FP16 行为可能与 NVIDIA 有差异）
+□ 性能基线重测（不可平移 NVIDIA 数据）
+□ 通信基准（HCCL/NCCL 兼容层的带宽测试）
+□ 故障与运维差异（日志位置、工具链、故障码）
+□ 降级路径（SLO 不满足时切回哪类资源）
+```
+
+## 8. 检查清单
+
+```text
+□ 硬件-引擎-模型的支持矩阵已核对
+□ 版本锁定并进 ADR（含回退版本）
+□ 金丝雀实测完成（goodput + 质量）
+□ 通信基准在案
+□ 迁移清单逐项完成
+□ 团队能力评估（CANN/算子调试经验）
+```
+
+## 小结
+
+国产化推理的成败不在"能不能跑"，而在**版本管理、性能预期与运维体系的提前建设**。昇腾生态（MindIE + vLLM-Ascend）当前最完整；混合集群与统一平台（GPUStack/HAMi）是现实的最优解；而生态碎片化的收敛仍是开放问题。
+
+## 参考资料
+
+- [异构算力：问题、方案与开放问题](/part2/heterogeneous-compute)｜[GPUStack](https://github.com/gpustack/gpustack)｜[vLLM-Ascend](https://gitcode.com/ascend/vllm-ascend)

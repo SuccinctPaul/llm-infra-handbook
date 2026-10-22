@@ -1,0 +1,135 @@
+---
+title: 深挖 · 引擎源码地图
+description: vLLM 与 SGLang 的代码结构导览：目录职责、核心数据流、读码路线与新人上手路径。
+sidebar_position: 2.21
+---
+
+# 深挖：引擎源码地图
+
+> 读码是最高效的学习方式，但两个引擎都是十万行级仓库。本篇给出地图与路线，避免迷失。
+
+## 1. vLLM 代码地图
+
+```text
+vllm/
+├── entrypoints/
+│   ├── openai/api_server.py      # OpenAI 兼容服务（HTTP/SSE/协议）
+│   └── llm.py                    # 离线 LLM API
+├── v1/                           # V1 引擎（当前主线）
+│   ├── engine/
+│   │   ├── core.py               # EngineCore 主循环（独立进程）
+│   │   └── output_processor.py   # detokenize/停止条件/输出处理
+│   ├── core/
+│   │   ├── scheduler.py          # 调度器：每步决策（token 预算/优先级/抢占）
+│   │   ├── kv_cache_manager.py   # KV 分配/前缀匹配/释放
+│   │   ├── kv_cache_utils.py     # 哈希与请求结构
+│   │   └── block_pool.py         # 物理块池与引用计数
+│   ├── worker/
+│   │   ├── gpu_model_runner.py   # GPU 执行：KV 张量形状/bind/capture
+│   │   └── gpu/                  # CUDA graph、sampler、attention backend
+│   ├── spec_decode/              # 投机解码（ngram/eagle 等）
+│   └── sample/                   # 采样器
+├── model_executor/
+│   ├── models/                   # 各模型架构实现（llama/qwen/deepseek...）
+│   └── layers/                   # 通用层：attention/linear/activation/quant
+├── platforms/                    # 硬件平台插件（CUDA/ROCm/TPU/CPU）
+└── vllm_flash_attn/ attention/   # 算子后端
+```
+
+## 2. 一次请求在 vLLM 中的旅程
+
+```text
+api_server（HTTP 解析/tokenize）
+  → AsyncLLM（ZeroMQ 送到 EngineCore 进程）
+    → scheduler.schedule()          # 决策：哪些请求、多少 token
+    → kv_cache_manager.allocate()   # KV 块分配/前缀命中
+    → gpu_model_runner.execute()    # prefill 或 decode 前向
+    → sampler.sample()              # 采样
+    → output_processor              # detokenize/停止判断
+  ← ZeroMQ 回传
+api_server 组装 SSE 流式响应
+```
+
+## 3. SGLang 代码地图
+
+```text
+python/sglang/
+├── srt/
+│   ├── entrypoints/
+│   │   ├── http_server.py          # OpenAI 兼容服务
+│   │   └── engine.py               # 引擎封装
+│   ├── managers/
+│   │   ├── scheduler.py            # 调度器（与缓存耦合）
+│   │   ├── tokenizer_manager.py    # tokenize/detokenize
+│   │   └── detokenizer_manager.py  # 增量解码（Rust 后端可选）
+│   ├── mem_cache/
+│   │   ├── radix_cache.py          # RadixAttention 核心（前缀树）
+│   │   ├── memory_pool.py          # KV 显存池
+│   │   └── allocator.py            # 分配器
+│   ├── layers/
+│   │   ├── attention/              # FA/FlashInfer 后端
+│   │   └── moe/                    # MoE 层与 fused kernel
+│   ├── constrained/                # xgrammar 集成
+│   └── spec_decode/                # 投机解码
+└── lang/                           # 前端 DSL（ir/interpreter）
+```
+
+## 4. 读码路线（新人）
+
+```text
+路线 A（内存管理，2 周）：
+  block_pool.py → kv_cache_manager.py → scheduler.py 的 KV 交互
+  → 对照[源码走读篇](/part1/paged-attention-source-tour)
+
+路线 B（调度，1 周）：
+  scheduler.py → schedule_policy（lpm/fcfs）→ 抢占逻辑
+  → 对照[调度器深挖](/part2/scheduler-deep-dive)
+
+路线 C（执行，2 周）：
+  gpu_model_runner.py 的 execute_model → attention backend 选择
+  → CUDA graph 捕获 → 对照[kernel 深挖](/part2/kernel-deep-dive)
+
+路线 D（服务，3 天）：
+  api_server.py 的路由 → SSE 生成 → 输出处理
+  → 对照[请求生命周期](/part3/request-lifecycle)
+
+SGLang 对应：radix_cache.py + scheduler.py + managers/ 三件套
+```
+
+## 5. 定位问题的高频入口
+
+| 症状 | 第一现场 |
+|---|---|
+| 显存/命中率异常 | `block_pool` / `radix_cache` / `kv_cache_manager` |
+| 延迟抖动 | `scheduler` 的 budget 与优先级；`output_processor` |
+| 吞吐瓶颈 | `gpu_model_runner` 的 batch 组装与 graph |
+| 输出错误（乱码/重复） | `detokenizer`（增量解码边界） |
+| 多模态异常 | `image_processor` + 模型的 vision tower |
+| 模型不支持 | `model_executor/models/<arch>.py` |
+
+## 6. 读码纪律
+
+```text
+1) 先跑起来再读：本地起一个 1B 模型，打断点看调用栈
+2) 带着问题读：每次只追一条链路（一次请求/一次分配/一次抢占）
+3) 版本对齐：读 master 还是 release tag 要明确（V0/V1 差异巨大）
+4) 善用测试：tests/v1/ 下的单测是最好的"行为文档"
+5) 记笔记：把类关系画成图（比文字留存率高）
+```
+
+## 7. 常见困惑
+
+| 困惑 | 答案 |
+|---|---|
+| V0 和 V1 代码并存 | V0 已在新版本移除；只读 v1/ |
+| Python 热点在采样/输出处理 | V1 重写的主因；Rust 化是趋势 |
+| 同一逻辑多个 backend | attention/quant/platform 都是插件式选择 |
+| 模型文件在哪加 | `model_executor/models/` + registry 注册 |
+
+## 小结
+
+源码地图的价值是**把"读引擎"从探险变成导航**。建议从路线 A（内存管理）入手——它是理解一切调度与性能现象的地基，也与本书第 3 章的原理一一对应。
+
+## 参考资料
+
+- [vLLM 仓库](https://github.com/vllm-project/vllm)｜[SGLang 仓库](https://github.com/sgl-project/sglang)

@@ -1,0 +1,120 @@
+---
+title: 深挖 · KV 压缩与驱逐
+description: 驱逐（StreamingLLM/H2O/SnapKV）与压缩（KIVI/低秩）的机制对比，以及驱逐与前缀缓存、PD 传输的一致性陷阱。
+sidebar_position: 1.15
+---
+
+# 深挖：KV 压缩与驱逐
+
+> 当 KV 装不下时，业界给出的答案是"少存一些"。本篇按机制分类梳理，并重点标注三个会引发**静默质量事故**的一致性陷阱。
+
+## 1. 三类手段
+
+| 类别 | 机制 | 时机 | 成本 |
+|---|---|---|---|
+| 驱逐（eviction） | 丢弃部分 token 的 KV | 生成中/后 | 需 attention score（有计算成本） |
+| 压缩（compression） | 低秩/合并表示 | 训练时（MLA）或事后 | 事后压缩有质量损失 |
+| 量化（quantization） | 降低 KV 数值精度 | 任意 | 最小（FP8 KV 已是默认选项） |
+
+优先级建议：**先量化（FP8 KV），再考虑驱逐，事后压缩最后**——代价递增、风险递增。
+
+## 2. 驱逐类方法谱系
+
+| 方法 | 选择依据 | 特点 | 局限 |
+|---|---|---|---|
+| **StreamingLLM** | 位置（前 4 个 sink + 滑动窗口） | 零额外计算、恒定显存 | 丢失窗口外信息 |
+| **H2O** | 累积注意力分数（heavy hitter） | 动态保留重要 token | 需维护分数，开销随长度增长 |
+| **SnapKV** | 聚类选择代表性 token | prefill 末一次选择，decode 零开销 | 依赖聚类假设 |
+| **PyramidKV / TOVA** | 层级/阈值策略 | 按层差异化预算 | 实现复杂 |
+
+关键认知：**所有驱逐方法都必须保留 attention sink**（序列前几个 token）——这是 StreamingLLM 的核心发现，也是 NSA 等稀疏方案强制纳入首块的原因（见[深挖 · 注意力](/part1/attention-and-rope-deep-dive)）。
+
+## 3. 压缩与量化
+
+```text
+KIVI（量化）：Key 按通道量化、Value 按 token 量化 —— 匹配两者的分布特性
+低秩（事后）：对 KV 矩阵做 SVD/学习式低秩 —— 质量损失大，多被 MLA 式训练时方案取代
+MLA（训练时）：从源头只存潜向量 —— 唯一"无损且省"的路线（见深挖 · MLA）
+```
+
+## 4. 一致性陷阱（生产重点）
+
+### 陷阱一：被驱逐的 KV 传给 decode
+
+```text
+PD 分离下：prefill 实例做了驱逐 → 传给 decode 的是不完整 KV
+decode 实例不知道 KV 被驱逐过 → 用它做完整注意力 → 质量静默下降
+```
+
+对策：KV 传输必须携带**元数据**（驱逐策略、保留比例、策略版本）；decode 侧按元数据调整注意力掩码——或更简单：**PD 分离链路禁用驱逐**（驱逐只用于单机聚合部署）。
+
+### 陷阱二：驱逐策略变化使前缀缓存失效
+
+```text
+同一前缀在策略 A 下缓存了部分 KV；策略升级为 B 后，这些缓存与新策略语义不一致
+→ 必须让缓存键绑定驱逐策略版本（与模型版本同理）
+```
+
+### 陷阱三：跨层/跨后端的不一致
+
+分层缓存（HBM→DRAM→SSD）与跨引擎复用（LMCache/Mooncake）都假设 KV 是"完整且语义一致"的。驱逐过的 KV 进入这些通路，会把局部决策扩散成全局不一致。
+
+**总原则：驱逐是 engine-local 的决策，绝不允许悄悄穿过 KV 连接器。**
+
+## 5. 决策树
+
+```text
+KV 超限？
+├─ 先试 FP8 KV（一行配置，质量影响最小）
+├─ 仍超限 → 模型原生支持 MLA/稀疏注意力？→ 用（架构级方案）
+├─ 场景是"长系统提示 + 多轮"？→ 前缀缓存 + 分层卸载（不驱逐）
+├─ 场景是"超长单序列且只需近期内容"？→ StreamingLLM 式窗口
+├─ 需要尽量保全信息？→ SnapKV 类（prefill 末选择）
+└─ 都不要 → 限制 max_model_len + 分层路由（长请求专用池）
+```
+
+## 6. 仿真：预算-质量曲线
+
+```python
+import numpy as np
+
+def simulate_eviction(attention_accum, keep_ratio, keep_sink=4):
+    """给定每 token 的累积注意力分数与保留预算，估计保留集合的信息保有率"""
+    n = len(attention_accum)
+    budget = max(int(n * keep_ratio), keep_sink + 8)
+    sink = set(range(keep_sink))                      # 强制保留 sink
+    rest = np.argsort(-attention_accum[keep_sink:])[: budget - keep_sink]
+    kept = sink | set(rest + keep_sink)
+    info_kept = attention_accum[list(kept)].sum() / attention_accum.sum()
+    return info_kept, len(kept)
+
+# 合成注意力分布（重尾：少数 token 占多数分数）
+rng = np.random.default_rng(0)
+attn = rng.lognormal(0, 1.2, 8192)
+for ratio in (0.1, 0.3, 0.5, 0.8):
+    info, size = simulate_eviction(attn, ratio)
+    print(f"保留 {ratio:.0%} token（{size} 个）→ 覆盖 {info:.1%} 的注意力质量")
+```
+
+结论形态：重尾分布下保留 30–50% 的 token 通常能覆盖 80%+ 的注意力质量——但这是**注意力空间的估计**，不等于下游任务质量，必须用 golden set 实测（见[评测闭环](/part4/eval-quality-loop)）。
+
+## 7. 验收清单
+
+```text
+□ 驱逐策略与版本写入缓存键与 KV 传输元数据
+□ PD 分离链路默认禁用驱逐（除非 decode 侧消费元数据）
+□ 分层缓存入口拒绝"被驱逐过"的 KV（或显式标记）
+□ 质量验收：golden set 上对比无驱逐基线（任务指标，不是困惑度）
+□ 监控：驱逐触发率、保留比例分布、质量指标漂移
+□ 文档：向使用者声明"该部署启用了 KV 驱逐"（质量语义变化）
+```
+
+## 小结
+
+KV 驱逐是显存与质量的直接交易，交易本身不可怕，可怕的是**交易记录没有随 KV 一起流动**。让驱逐决策"可观测、可传播、可失效"，是它在生产系统中可用的前提。
+
+## 参考资料
+
+- [Efficient Streaming Language Models with Attention Sinks](https://arxiv.org/abs/2309.17453)
+- [H2O: Heavy-Hitter Oracle](https://arxiv.org/abs/2306.14048)｜[SnapKV](https://arxiv.org/abs/2404.14469)
+- [KIVI](https://arxiv.org/abs/2402.03150)

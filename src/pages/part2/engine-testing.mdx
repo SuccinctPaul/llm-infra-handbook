@@ -1,0 +1,143 @@
+---
+title: 深挖 · 推理引擎测试体系
+description: 正确性/精度/性能三层测试的设计：数值对齐、形状组合矩阵、回归基准与 CI 集成。
+sidebar_position: 2.23
+---
+
+# 深挖：推理引擎测试体系
+
+> 推理引擎的 bug 不会崩溃，只会**安静地给出错误答案**。测试体系是唯一的防线。
+
+## 1. 三层测试金字塔
+
+```text
+        ┌─────────────────┐
+        │  集成测试（少量） │  起服务 → 请求 → 比对输出
+        ├─────────────────┤
+        │  性能回归（中量） │  benchmark 流水线 + 阈值
+        ├─────────────────┤
+        │  正确性/精度（大量）│ 数值对齐 + 形状组合矩阵
+        └─────────────────┘
+```
+
+## 2. 正确性测试：数值对齐
+
+```python
+# 参考实现对照：引擎输出 vs PyTorch eager
+def assert_allclose(out_engine, out_ref, atol=1e-2, rtol=1e-2):
+    diff = (out_engine - out_ref).abs()
+    tol = atol + rtol * out_ref.abs()
+    assert (diff <= tol).float().mean() > 0.999, "数值对齐失败"
+
+# 关键：容差要分层级设定
+TOLERANCES = {
+    "fp16":  dict(atol=1e-2, rtol=1e-2),
+    "fp8":   dict(atol=5e-2, rtol=5e-2),   # 量化后放宽
+    "int4":  dict(atol=1e-1, rtol=1e-1),
+}
+```
+
+```text
+测试对象分层：
+  L0 单算子：attention/linear/norm/sampler 各自对齐
+  L1 单层：一个 decoder layer（含残差/RoPE/量化）
+  L2 全模型：端到端 logits 对齐（容忍累积误差）
+  L3 生成：贪心解码的前 N 个 token 完全一致（最强正确性信号）
+```
+
+## 3. 形状组合矩阵
+
+```text
+维度：batch × 序列长度 × KV 布局（paged/连续） × 精度 × backend × 投机开/关
+必测组合（最小集）：
+  - batch=1 与 batch=8（batch invariance 边界）
+  - q_len=1（decode）与 q_len>1（prefill）与 chunked 切片
+  - paged 与非 paged（布局契约）
+  - 每种启用的量化配置
+  - 每种启用的 attention backend
+```
+
+经验：**形状组合是 bug 的最高发区**——大多数引擎 bug 在特定 batch × 长度 × 布局组合下才暴露。
+
+## 4. 精度测试（质量回归）
+
+```text
+目的：防止"数值上对、语义上错"——尤其是量化与 kernel 变更
+方法：
+  1) 固定 golden set + 贪心解码 → 任务指标（准确率/EM/合法率）
+  2) 与上一版本的指标差超过阈值 → 阻断发布
+  3) 量化版本必须与 FP16 基线对比（第 6 章验收）
+  4) 长输出场景加测（错误累积）
+```
+
+```bash
+# 最小可复现的精度回归（概念）
+python eval.py --model <engine-serving> --dataset golden.jsonl \
+  --baseline prev_release.json --max-drop 0.02
+```
+
+## 5. 性能回归
+
+```text
+基准集：固定模型/硬件/负载（trace 回放）
+指标：TTFT/ITL 分位数、吞吐、goodput、显存占用、启动时间
+阈值：任一指标劣化超过 X% → 失败（X 按指标设定，ITL 通常 3–5%）
+纪律：
+  - 基准必须与代码同仓库（同 commit 可复现）
+  - 硬件固定（换硬件 = 换基线，不可跨硬件比）
+  - 跑多次取中位数（噪声控制）
+```
+
+```yaml
+# CI 中的性能门禁（概念）
+performance_gate:
+  metrics: [ttft_p99, itl_p90, tokens_per_s]
+  max_regression_pct: 5
+  runs: 3
+  hardware: "8xH100-fixed-pool"     # 专用基准机，避免邻居干扰
+```
+
+## 6. CI 集成
+
+```yaml
+# 分层执行策略
+on: [push, pull_request]
+jobs:
+  correctness:      # 每次 push：L0–L2 快速对齐（分钟级）
+  integration:      # PR：起服务端到端（十分钟级）
+  performance:      # main/nightly：完整基准（小时级）
+  accuracy:         # release：golden set 质量回归
+```
+
+原则：**快的测试每次跑，慢的测试定时跑**——性能与精度进 nightly/release 门禁，正确性进 PR 门禁。
+
+## 7. 常见测试盲区
+
+| 盲区 | 后果 | 补测 |
+|---|---|---|
+| 只测 batch=1 | 批处理路径 bug 漏网 | batch 组合矩阵 |
+| 只测 FP16 | 量化路径未验证 | 每种量化配置 |
+| 只测英文 | 多字节字符边界 bug | 中文/emoji/混合文本 |
+| 只测短序列 | chunk/paged 边界 bug | 长序列 + 切片 |
+| 不比对上版本 | 静默劣化 | 基准 diff |
+| 不测故障路径 | 降级逻辑从未执行 | 故障注入（第 3.19 篇） |
+
+## 8. 检查清单
+
+```text
+□ 三层测试金字塔在位（正确性/性能/集成）
+□ 数值对齐有分层容差（按精度）
+□ 形状组合矩阵覆盖 batch/长度/布局/量化/backend
+□ 精度回归用 golden set + 基线 diff
+□ 性能基准与代码同仓库、硬件固定、多次取中位
+□ CI 分层执行（PR 快测 + nightly/release 慢测）
+□ 盲区清单逐项确认覆盖
+```
+
+## 小结
+
+推理引擎的测试哲学：**正确性证明"没错"，精度证明"没变笨"，性能证明"没变慢"**。三者缺一，发布就是在赌博——而赌注是生产环境里那些安静的错误输出。
+
+## 参考资料
+
+- [vLLM 测试组织](https://github.com/vllm-project/vllm/tree/main/tests)｜[引擎扩展开发](/part2/engine-plugin-development)

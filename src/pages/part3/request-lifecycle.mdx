@@ -1,0 +1,135 @@
+---
+title: 深挖 · 请求生命周期与超时预算
+description: 从 TCP 连接到最后一个 SSE chunk 的端到端时序走读、分段耗时分解、超时预算反推与背压点。
+sidebar_position: 3.17
+---
+
+# 深挖：请求生命周期与超时预算
+
+> 排查延迟问题最容易犯的错误是"只看引擎指标"。本篇把一次请求拆成可观测的若干段，让每一段都有归属与预算。
+
+## 1. 全链路时序
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+```text
+客户端
+  │ ① DNS + TCP + TLS（连接复用则摊薄）
+  ▼
+网关（API Gateway）
+  │ ② 鉴权 / 限流 / 配额扣减
+  │ ③ 路由决策（prefix/PD/load 感知）
+  ▼
+引擎 API Server
+  │ ④ 请求解析 / tokenize / 模板渲染
+  │ ⑤ 入队（waiting）
+  │ ⑥ 调度决策（scheduler step）
+  ▼
+Model Runner
+  │ ⑦ prefill（含 chunked 切片，可分多步）
+  │ ⑧ decode（每 token 一步；含投机解码验证）
+  ▼
+Detokenizer / Sampler
+  │ ⑨ 增量解码 / 停止条件判断
+  ▼
+响应通道
+  │ ⑩ SSE 分片下发（受慢客户端背压约束）
+  ▼
+客户端收齐
+```
+
+## 2. 分段耗时分解
+
+| 段 | 典型量级 | 主要影响因素 | 优化手段 |
+|---|---|---|---|
+| ① 连接建立 | 冷连接 10–100ms，复用 ≈ 0 | TLS 握手、连接池 | keep-alive、连接预热、HTTP/2 或 h3 |
+| ② 鉴权限流 | 亚毫秒–毫秒 | 令牌校验、配额查询 | 本地缓存配额、异步计量 |
+| ③ 路由决策 | 亚毫秒 | 索引查询、打分 | 索引常驻内存、批量同步 |
+| ④ 解析与 tokenize | 0.1–数 ms | 文本长度、多模态解码 | tokenizer 预热、Rust/C++ 实现 |
+| ⑤–⑥ 排队与调度 | SLO 敏感的主体 | 并发、预算、优先级 | 见调度器深挖 |
+| ⑦ prefill | 与 prompt 长度相关（可被缓存命中削减） | 命中率、chunk 大小 | 前缀缓存、PD 分离 |
+| ⑧ decode | 每 token 一步（带宽受限） | batch、量化、投机 | 见第 1.10 / 2.7 篇 |
+| ⑨ detokenize | 微秒–毫秒 | 增量解码效率、多字节字符 | 见下文陷阱 |
+| ⑩ SSE 下发 | 取决于客户端 | 慢客户端、分片大小 | 背压与写缓冲治理 |
+
+## 3. 超时预算反推
+
+```text
+给定 E2E SLO（如 P99 ≤ 3s）：
+  预算 = SLO − 各段固定开销
+  ⑦ prefill 预算 = SLO − ①~⑥ − ⑧×期望token数 − ⑨⑩
+  ⑧ 每 token 预算 = (SLO − 其余) / 期望 OSL
+```
+
+实践含义：
+
+- **排队预算必须显式分配**：若给排队 500ms，则引擎的准入控制要按排队深度而非 QPS 决策（第 15 章）；
+- **超时要分层设置**：网关超时 > E2E SLO，引擎的 prefill 超时按输入长度动态（`f(ISL)`），decode 超时按 ITL 预算 × OSL；
+- **级联超时的陷阱**：内层超时触发外层重试会把负载放大（重试风暴）——重试必须带退避与请求 ID 幂等（第 3.18 篇）。
+
+## 4. 背压点
+
+```text
+位置 1：客户端消费慢 → SSE 写缓冲堆积 → 引擎内存膨胀
+  处置：写缓冲上限 + 超时断开（长连接必须有 idle timeout）
+  指标：写缓冲字节数、活跃 SSE 连接数、被断开的流式连接数
+
+位置 2：引擎输出速率 > 网卡或网关转发能力 → 队列堆积
+  处置：分片大小调优、网关并发上限
+
+位置 3：多模态/长上下文请求集中到达 → 队列快速堆积
+  处置：按输入规模的准入控制（大请求单独池或排队上限）
+```
+
+## 5. Trace 埋点规范
+
+| Span | 属性 |
+|---|---|
+| `gateway.receive` | tenant, route, request_id |
+| `gateway.route` | chosen_instance, cache_hit_estimate |
+| `engine.queue` | wait_ms |
+| `engine.prefill` | prompt_tokens, cached_tokens, chunk_count |
+| `engine.decode` | generated_tokens, itl_p99, spec_accepted |
+| `engine.detokenize` | bytes, stalls |
+| `response.stream` | first_byte_ms, chunks, backpressure_events |
+
+原则：**span 间不重叠、合计等于 E2E**——这样任何一段劣化都能从 trace 聚合中直接归因。
+
+## 6. 常见陷阱
+
+| 陷阱 | 现象 | 处置 |
+|---|---|---|
+| Nagle + delayed ACK 交互 | 小分片延迟数十毫秒 | `TCP_NODELAY` |
+| HTTP/1.1 队头阻塞 | 并发流式请求互相拖累 | HTTP/2 或独立连接池 |
+| 连接池耗尽 | 偶发数百毫秒毛刺 | 连接预热 + 池容量监控 |
+| tokenize 阻塞事件循环 | 并发上升后延迟非线性恶化 | 异步/独立线程池 tokenize |
+| 增量解码边界错误 | 多字节字符（emoji/中文）出现乱码或重复 | 见下文 |
+| SSE 无心跳 | 中间设备静默断开连接 | 周期性 `: ping` 注释行 |
+
+### 增量解码边界
+
+```text
+token → bytes 的映射不是 1:1（一个汉字可能跨 2–3 个 token；
+UTF-8 多字节字符可能被 tokenizer 切断）。
+工程规则：只有"已确定是完整 UTF-8 序列"的字节才允许下发；
+边界字节暂存，等后续 token 补齐。流式乱码问题几乎都源于此。
+```
+
+## 7. 优化清单
+
+```text
+□ 连接：keep-alive + 预热 + TCP_NODELAY
+□ 预算：E2E SLO 反推到每段，超时分层的（网关/排队/prefill/decode）
+□ 观测：span 不重叠、合计=E2E；慢客户端背压指标入看板
+□ 治理：写缓冲上限、idle timeout、心跳
+□ 归因：任何 TTFT/ITL 劣化先看分段耗时，再决定动哪一层
+```
+
+## 小结
+
+延迟是**分段函数**，不是单一数字。把一次请求拆成 10 段并给每段预算与 owner，是从"引擎调参"走向"系统级延迟工程"的关键一步。
+
+## 参考资料
+
+- [网关性能、限流与背压](/part3/gateway-traffic-control)
+- [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)

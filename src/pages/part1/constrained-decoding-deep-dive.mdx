@@ -1,0 +1,137 @@
+---
+title: 深挖 · 约束解码（结构化输出）
+description: CFG 到 DFA 的形式化、logit mask 开销模型、压缩 FSM 的单步多 token 加速、与采样和批处理的交互。
+sidebar_position: 1.13
+---
+
+# 深挖：约束解码（结构化输出）
+
+> 约束解码把"生成合法的 JSON"从提示词工程变成数学保证。代价是每步的 logit mask——本篇算清这笔账。
+
+## 1. 形式化：从 Schema 到 FSM
+
+```text
+JSON Schema / 正则 / EBNF
+   → 解析为下推自动机（CFG，处理嵌套结构）
+   → 对多数场景可转换为 DFA（词法级约束，如 JSON 的键名枚举）
+   → 每步生成时：FSM 状态 s + 下一个 token t → 新状态 s'
+      若 (s, t) 无转移，则 mask 掉 token t（logit = −inf）
+```
+
+关键性质：**约束的正确性由构造保证**——只要每步都 mask 非法 token，输出必然落在语法内。这比"提示词 + 事后校验"强得多（后者依赖模型服从性）。
+
+## 2. 压缩 FSM：单步多 token
+
+标准 FSM 每步只允许一个 token。压缩 FSM 的优化：
+
+```text
+若状态 s 下只有一个合法后继 token 序列（如固定键 "queue"），
+则这些 token 可以在一步内全部输出（mask 后仅剩一个候选）。
+```
+
+- 收益来源：结构化输出中大量位置是**确定性前缀**（键名、引号、冒号、枚举值）；
+- 公开实践：xgrammar 用压缩 FSM 把这类位置从"多步串行"变成"一步直达"；
+- 代价：mask 计算与状态转移的预处理更重，需要编译缓存。
+
+## 3. 开销模型
+
+```text
+每步成本 = 前向计算 + mask 应用
+mask 应用成本 ≈ O(词表大小 × 状态查询)
+总开销 ≈ Σ_步 (mask 成本) + schema 编译（一次性，可缓存）
+```
+
+三项工程结论：
+
+1. **编译必须缓存**：按 schema 哈希缓存 FSM；每次请求重新编译是常见的隐性延迟源；
+2. **mask 要批处理**：同一批内不同请求可能持有不同 FSM——实现上要么按 schema 分组批处理，要么用位图并行 mask（xgrammar 的核心优化）；
+3. **确定性位置省的是步数**：压缩 FSM 让一步出多个 token，等价于免费的"结构化投机解码"。
+
+## 4. 与采样的交互
+
+```text
+temperature > 0：mask 后的分布仍是合法子集内的概率分布 —— 合法且多样
+temperature = 0：取 mask 后 argmax —— 合法且确定（推荐用于抽取/分类）
+top-k / top-p：在 mask 之后应用，否则可能把唯一合法 token 截掉（错误顺序）
+```
+
+顺序规则：**logits → mask（约束）→ temperature/top-k/top-p → softmax → 采样**。顺序错了会出现"合法 token 被 top-k 截断"的诡异失败。
+
+## 5. 与批处理和引擎的交互
+
+| 交互点 | 影响 | 处置 |
+|---|---|---|
+| 同批不同 schema | mask 分组批处理复杂度 | 按 schema 哈希分组；热点 schema 优先 |
+| 投机解码 | 草稿 token 可能违反约束 → 验证阶段全部拒绝 | 约束场景关闭投机或让 draft 感知约束 |
+| chunked prefill | prefill 阶段无约束（约束只作用于生成） | 无需特殊处理 |
+| KV 前缀缓存 | 相同 schema + 相同前缀 → 可正常命中 | 无冲突 |
+| 停止条件 | 约束完成即自然停止（`finish_reason=stop`） | 兜底 `max_tokens` 仍必须设置 |
+
+## 6. 后端对比
+
+| 后端 | 特点 | 适用 |
+|---|---|---|
+| **xgrammar** | token 级 DFA + 压缩 FSM + 位图批 mask；vLLM/SGLang 默认 | 生产首选 |
+| outlines | 较早的约束解码实现，覆盖面广 | 通用/研究 |
+| llguidance | Rust 实现，强调低延迟 mask | 延迟敏感 |
+
+## 7. 实现骨架（伪码）
+
+```python
+class ConstrainedSampler:
+    def __init__(self, backend="xgrammar"):
+        self.compiled = {}                 # schema_hash -> FSM（编译缓存）
+
+    def get_fsm(self, schema):
+        h = hash(schema)
+        if h not in self.compiled:
+            self.compiled[h] = compile_to_fsm(schema)   # 一次性成本
+        return self.compiled[h]
+
+    def step(self, logits, fsm):
+        # 1) 取当前状态的合法 token 位图
+        mask = fsm.acceptable_tokens()      # bitset over vocab
+        # 2) 应用 mask（非法位置 -inf）
+        logits = logits.masked_fill(~mask, float("-inf"))
+        # 3) 正常采样管线（temperature/top-k/top-p/softmax）
+        token = sample(logits)
+        # 4) 状态转移（若 schema 完成，状态进入 accept）
+        fsm.advance(token)
+        return token, fsm.is_finished()
+```
+
+## 8. 生产 Checklist
+
+```text
+□ schema 按哈希缓存编译结果（避免每请求编译）
+□ mask 顺序在 temperature/top-k 之前
+□ 热点 schema 监控：编译耗时、mask 耗时占比
+□ 失败降级：约束无法满足时放宽 schema 或转普通生成 + 解析校验
+□ 字段顺序：自由文本推理字段放在结构化决策字段之前
+□ max_tokens 兜底（约束死循环的保险丝）
+□ 与投机解码的兼容性实测（部分组合不兼容）
+```
+
+## 9. 评测：怎么证明约束没掉点
+
+```python
+# 约束场景的三项验收指标
+def evaluate(schema, requests):
+    validity = [is_valid(generate(r), schema) for r in requests]   # 合法率应 = 100%
+    quality  = [score(generate(r), ref) for r in requests]        # 与无约束对比
+    latency  = [generate(r).latency for r in requests]            # mask 开销
+    return dict(validity=mean(validity), quality_delta=mean(quality) - baseline,
+                latency_overhead=mean(latency) / baseline_latency)
+
+# 通过标准：validity = 100%，quality_delta 在阈值内，latency_overhead 可接受
+```
+
+## 小结
+
+约束解码的本质是**用每步的 mask 成本换取输出的确定性**。工程上三件事决定成败：编译缓存、批处理 mask、以及正确的 mask-采样顺序。做好这三点，结构化输出就是免费的正确性保证。
+
+## 参考资料
+
+- [XGrammar](https://github.com/mlc-ai/xgrammar)
+- [Guiding LLMs withconstrained decoding（outlines）](https://github.com/dottxt-ai/outlines)
+- [第 4 章 · 解码、采样与结构化输出](/part1/decoding-and-sampling)

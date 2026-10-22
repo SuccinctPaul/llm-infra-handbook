@@ -1,0 +1,145 @@
+---
+title: 深挖 · 集合通信算法与拓扑
+description: all-reduce/all-gather/all-to-all 的算法家族（ring/tree/hierarchical）、NCCL 拓扑感知、EP 通信模式与调参。
+sidebar_position: 2.16
+---
+
+# 深挖：集合通信算法与拓扑
+
+> 多卡系统的性能上限往往由通信决定。理解集合通信的算法与拓扑，才能解释"为什么同样卡数性能差一倍"。
+
+## 1. 通信原语的算法家族
+
+
+> **版本**：文中涉及的引擎 flag、配置字段与默认行为随版本变化，以官方文档为准（引用快照：2026-10）。
+### all-reduce（TP 的主力）
+
+| 算法 | 通信量 | 延迟 | 适用 |
+|---|---|---|---|
+| Ring | 2(N−1)/N × 数据 | 随 N 线性 | 大消息（带宽最优） |
+| Tree / Double binary tree | 2 × 数据（log N 步） | log N | 小消息（延迟最优） |
+| **Hierarchical（NVLS）** | 机内 NVLink 聚合 + 机间 | 混合 | 多机大 TP |
+| CollNet / NVLink SHARP | 交换机内归约 | 最低 | NVSwitch 域 |
+
+```text
+NCCL 自动选择算法（可 NCCL_ALGO 观察/指定）
+关键点：小消息用 tree（延迟），大消息用 ring（带宽），多机注意 hierarchical
+```
+
+### all-gather / reduce-scatter
+
+- 常见于 DP、序列并行、ZeRO 类切分；
+- 通常由 ring 变体实现，通信量与 all-reduce 同阶。
+
+### all-to-all（MoE EP 的命门）
+
+```text
+MoE 每层两次 all-to-all：dispatch（token → 专家所在卡）+ combine（结果回收）
+消息数 = batch × top_k，消息小、频次高 → 延迟敏感
+优化谱系：
+  - 朴素 NCCL all-to-all
+  - DeepEP high-throughput：大批量、批处理消息（prefill 友好）
+  - DeepEP low-latency：纯 RDMA、小消息专用（decode 友好）
+  - 两种模式不能共存于同一通信组 → PD 分离在 MoE 下的必然性
+```
+
+## 2. 带宽-延迟-消息量模型
+
+```text
+通信时间 ≈ α（延迟）+ 消息量 / 带宽
+判定 regime：
+  - 小 batch decode：α 主导 → 低延迟算法（tree/纯 RDMA）
+  - 大 batch prefill：带宽主导 → 高吞吐算法（ring/批量）
+同一优化在不同 regime 下符号相反（第 2.8 篇的相变）
+```
+
+## 3. 拓扑感知
+
+```text
+机器内：NVLink/NVSwitch 域（高带宽、低延迟）——TP/EP 应尽量在域内
+机器间：IB/RoCE（带宽较低）——PP/跨机 EP
+NUMA：网卡与 GPU 的亲和影响 RDMA 效率（Mooncake 的拓扑感知选路）
+检测：
+  nvidia-smi topo -m          # NVLink 矩阵
+  nvidia-smi -M               # NVLink 拓扑
+  ibstatus / ibdiagnet        # IB 状态
+```
+
+配置原则：
+
+1. **TP 不跨机**（除非 NVLink 域不足且模型允许）；
+2. EP 可跨机，但优先在同一高速域；
+3. PD 分离的 KV 传输走 RDMA，避开 NVLink 域内的 CPU 中转（GPUDirect）。
+
+## 4. 关键环境变量（NCCL）
+
+| 变量 | 作用 |
+|---|---|
+| `NCCL_ALGO` | 强制算法（Ring/Tree/NVLS/CollNet） |
+| `NCCL_PROTO` | 协议（Simple/LL/LL128） |
+| `NCCL_IB_HCA` | 指定 RDMA 网卡 |
+| `NCCL_SOCKET_IFNAME` | 控制面网卡 |
+| `NCCL_P2P_DISABLE` | 禁用 P2P（调试） |
+| `NCCL_DEBUG=INFO` | 诊断日志 |
+
+原则：**默认值优先，只在定位到具体瓶颈后调**；盲目调参常把可用配置改坏。
+
+## 5. 通信-计算重叠
+
+```text
+技术：
+  1) 梯度/激活分块：算一块、传一块（ring 天然重叠）
+  2) 双 batch overlap：一批通信、另一批计算（SGLang，batch>64 才有净收益）
+  3) 异步 all-to-all + 计算流水（DeepEP）
+  4) ping-pong pipeline（MegaScale-Infer 的注意力/FFN 分解）
+判定：overlap 是否生效，看 Nsight 中通信与计算的时间线重叠度
+```
+
+## 6. 通信基准测试
+
+```bash
+# all-reduce 带宽（同机多卡）
+all_reduce_perf -b 8 -e 512M -f 4 -g 8
+
+# RDMA 带宽（跨机）
+ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
+
+# 记录：达到峰值带宽的消息大小（小消息远达不到峰值 → 延迟主导）
+```
+
+```text
+健康基准（量级参考，以实测为准）：
+  NVLink 机内 all-reduce：应接近标称带宽（如 NVLink 4.0 域）
+  IB 200Gbps 单流：约 24–26 GB/s（协议开销）
+  结论：小消息永远到不了峰值——算法选择比堆带宽更重要
+```
+
+## 7. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| TP 跨机性能断崖 | 机间带宽不足 | TP 限制在 NVLink 域内 |
+| EP 加大反而变慢 | 小 batch + all-to-all 延迟主导 | 降 EP 度或换低延迟模式 |
+| NCCL 超时/挂死 | 网卡/交换机/版本不匹配 | 固定版本矩阵、查 `NCCL_DEBUG` |
+| 双 batch overlap 变慢 | batch < 64–128，无可重叠 | 按 regime 开关 |
+| 带宽利用率低 | 小消息 + 高延迟算法 | 换 tree/低延迟路径 |
+
+## 8. 检查清单
+
+```text
+□ 拓扑已测绘（NVLink 域 / RDMA 网卡 / NUMA 亲和）
+□ TP 在域内；EP/PP 的跨机路径明确
+□ 通信 regime 已判定（小 batch 延迟 vs 大 batch 带宽）
+□ 基准测试在案（机内 all-reduce + 跨机 RDMA 的带宽-消息曲线）
+□ NCCL 版本纳入升级回归矩阵
+□ overlap 行为按 batch regime 配置（而非全局开关）
+```
+
+## 小结
+
+多卡性能的差距很少来自"卡不够快"，而来自**通信算法与拓扑的错配**。先测绘拓扑、再判定 regime、最后选算法——这个顺序颠倒不得。
+
+## 参考资料
+
+- [NCCL 文档](https://docs.nvidia.com/deeplearning/nccl/)｜[DeepEP](https://github.com/deepseek-ai/DeepEP)
+- [第 9 章 · 多卡协同](/part2/multi-gpu-parallelism)

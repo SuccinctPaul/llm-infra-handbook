@@ -1,0 +1,138 @@
+---
+title: 深挖 · 引擎扩展开发指南
+description: 自定义模型注册、attention backend 插件、platform 硬件插件与 KV connector 的开发路径、接口契约与测试要求。
+sidebar_position: 2.22
+---
+
+# 深挖：引擎扩展开发指南
+
+> 当你的需求超出引擎配置项时，就需要扩展。本篇给出四类扩展的开发路径与接口契约。
+
+## 1. 扩展类型总览
+
+
+> **版本**：文中涉及的引擎 flag、配置字段与默认行为随版本变化，以官方文档为准（引用快照：2026-10）。
+| 类型 | 解决什么 | 难度 | 入口 |
+|---|---|---|---|
+| 自定义模型注册 | 新架构/私有模型 | 中 | `model_executor/models/` + registry |
+| Attention backend 插件 | 新 kernel/新硬件注意力 | 高 | attention backend 注册表 |
+| Platform 硬件插件 | 新加速器（国产卡/NPU） | 很高 | `platforms/` + 设备抽象 |
+| KV connector | 新缓存/传输后端 | 中 | KVConnector 接口（[参考](/reference/connector-api)） |
+
+## 2. 自定义模型注册
+
+```python
+# 最小模型实现契约（以 vLLM 为例，接口随版本演进）
+class MyModel(nn.Module):
+    def __init__(self, config, ...):
+        # 1) 权重结构：与 checkpoint 键名一一对应
+        # 2) 层定义：attention + mlp（MoE 则注册专家）
+        ...
+    def forward(self, input_ids, positions, kv_caches, attn_metadata, ...):
+        # 3) 前向：返回 logits/hidden_states
+        # 4) KV 写入：按引擎的布局契约（HND/NHD）写 kv_caches
+        ...
+
+# 注册（放入 models/ 目录后在 registry 中登记架构名）
+```
+
+关键约束：
+
+1. **KV 布局契约**：必须按引擎约定的布局写 KV（paged 时按 block table），否则 attention 读出垃圾；
+2. **权重加载映射**：checkpoint 键名与实现键名的转换表要显式且可测试；
+3. **RoPE/位置编码**：按训练配置实现（含解耦 RoPE 的特殊分支，MLA 类模型）；
+4. **量化支持**：至少支持 FP16/BF16；FP8/INT4 按需。
+
+## 3. Attention backend 插件
+
+```text
+接口契约（概念）：
+  - forward(query, key, value, kv_cache, attn_metadata) -> output
+  - 支持：paged KV（block table）、GQA/MQA、causal mask、
+          chunked prefill（q_len > 1 与 q_len = 1 两条路径）
+选择机制：引擎按 (模型架构, 硬件, dtype, 序列长度) 自动选 backend
+测试要求：
+  - 与参考实现（PyTorch eager）的数值对齐（atol/rtol 阈值）
+  - paged/非 paged、prefill/decode、长短序列全覆盖
+  - 性能回归（不与 baseline 差超过阈值）
+```
+
+经验：**先复用 FlashAttention 的接口，再换实现**——接口稳定，实现可换（FlashInfer、自研 kernel）。
+
+## 4. Platform 硬件插件
+
+```text
+职责：屏蔽设备差异，向上提供统一原语
+  设备管理（可见性/拓扑）、内存分配（HBM 等价物）、
+  通信（集合通信的设备实现）、kernel 加载
+实现要点：
+  1) 实现引擎的 worker 接口（模型执行 + KV 管理）
+  2) 通信：对接厂商集合通信库（HCCL 等）或实现 NCCL 兼容层
+  3) 算子：对接厂商算子库（CANN/ROCm 类）或走 Triton 路径
+现实：这是最高门槛的扩展——昇腾走 vLLM-Ascend 插件（社区协作），
+      自研芯片需要芯片厂 + 引擎社区联合投入（第 11 章开放问题）
+```
+
+## 5. KV connector 开发
+
+见 [KV Connector 接口参考](/reference/connector-api) 的实现骨架。补充测试要求：
+
+```text
+□ 存取往返正确性（store → retrieve → 与直接计算对齐）
+□ 逐层流水线生效（profile 看传输与计算重叠）
+□ 故障路径：存储不可用时降级为重算（不报错）
+□ 驱逐/量化元数据正确传播（第 1.15 篇的一致性陷阱）
+```
+
+## 6. 测试体系（扩展的生命线）
+
+```text
+正确性：
+  - 数值对齐测试（vs eager 参考，明确容差）
+  - 形状覆盖测试（batch/序列/KV 布局/量化的组合矩阵）
+性能：
+  - 回归基准（不与上一版本差超阈值）
+  - 特性开关对比（enforce-eager vs graph 等）
+集成：
+  - 端到端服务测试（起服务 → 请求 → 比对输出）
+  - 与调度器/缓存的交互测试（抢占、前缀命中）
+```
+
+## 7. 上游贡献流程
+
+```text
+1) 在 issue 中讨论设计（避免闭门造车）
+2) 小步 PR：一个 PR 一件事
+3) CI 必须全绿（正确性 + 性能回归 + lint）
+4) 文档与测试随代码提交
+5) 大特性先走 RFC/设计文档（引擎社区对大改动的惯例）
+详见[开源贡献指南](/part4/opensource-contribution)
+```
+
+## 8. 决策：自建扩展 vs 上游贡献 vs 绕过
+
+| 情况 | 建议 |
+|---|---|
+| 通用能力（新模型/新硬件） | 上游贡献（长期维护成本最低） |
+| 业务特定（私有结构） | 自建 + 保持接口兼容（便于日后上游化） |
+| 配置可解决 | 不要写代码（第 4.8 篇顺序） |
+| 内核级性能 | 先 profile 确认瓶颈再动手 |
+
+## 9. 检查清单
+
+```text
+□ 扩展类型明确，接口契约读过（不是猜的）
+□ 正确性测试覆盖形状/量化/布局组合
+□ 性能回归进 CI
+□ 故障降级路径定义并测试
+□ 版本兼容策略（引擎升级时扩展怎么办）
+□ 文档：接口、限制、已知问题
+```
+
+## 小结
+
+引擎扩展的竞争力不在代码量，而在**接口遵循度与测试完备度**。遵循契约（KV 布局、backend 接口、connector 语义）+ 三层测试（正确性/性能/集成），扩展才能活过引擎的下一次升级。
+
+## 参考资料
+
+- [vLLM 贡献指南](https://docs.vllm.ai/en/latest/contributing/)｜[SGLang 贡献指南](https://docs.sglang.ai/)

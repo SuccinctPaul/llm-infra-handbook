@@ -1,0 +1,119 @@
+---
+title: 深挖 · Decode 优化专题
+description: decode 的带宽本质、专用 kernel（FlashDecoding/split-KV）、批处理与量化杠杆、ITL 工程与投机解码组合。
+sidebar_position: 2.14
+---
+
+# 深挖：Decode 优化专题
+
+> 用户感知的"快"几乎全部由 decode 决定（生成 200 token 时，prefill 只占开始的一瞬）。本篇汇总 decode 的全部杠杆。
+
+## 1. 成本结构与物理下限
+
+```text
+每步必须读取：全部激活权重（按 TP 切分后为 1/TP）+ 全部 KV
+每步时间 ≥ (权重字节 + KV 字节) / 有效带宽        ← 物理下限
+ITL = max(物理下限, 调度开销, 竞争干扰)
+```
+
+三条推论：
+
+1. **任何 decode 优化最终都落在"减少每步读取"或"提高有效带宽"**；
+2. 量化（权重/KV）直接缩小分子，收益近似线性；
+3. 增大 batch 摊薄权重读取——这是吞吐的第一杠杆，但有延迟代价（见下）。
+
+## 2. 杠杆一：batch（吞吐 vs ITL 的交易）
+
+```text
+batch ↑ → 权重读取被更多请求摊薄 → 单 token 成本 ↓
+        → 但每步计算量 ↑ → ITL ↑ → 排队延迟 ↑
+工程：在 SLO（ITL/TPOT）约束下取最大 batch（调度器预算 + goodput 曲线）
+```
+
+## 3. 杠杆二：decode 专用 kernel
+
+| 技术 | 思想 | 效果 |
+|---|---|---|
+| **FlashDecoding / split-KV** | 单请求的 KV 切给多 SM 并行，部分和归约 | 小 batch 下 decode 提速（否则 SM 利用率低） |
+| **GQA/MQA 感知 kernel** | 同一 KV 头服务多个 Q 头，一次加载多次使用 | 算术强度提升 |
+| **paged decode kernel** | 按 block table gather KV，合并访存 | 分页下不损失带宽 |
+| **MLA 吸收 kernel** | q 与潜向量直接交互 | 每步计算与读取双降 |
+| **融合采样** | top-k/top-p/softmax 单 kernel 完成 | 省 launch 与往返 |
+
+选型经验：小 batch（延迟敏感）优先 split-KV 类；大 batch（吞吐优先）标准 FA 即可。
+
+## 4. 杠杆三：量化
+
+```text
+权重 FP8/INT4 → 每步读取字节下降 → ITL 近似线性下降
+KV FP8 → 同上，且释放显存提高并发上限
+代价：精度验收（第 6 章）；kernel 覆盖需确认（第 2.9 篇）
+```
+
+## 5. 杠杆四：投机解码
+
+```text
+把 k 次串行前向合并为 1 次并行验证 → 每步产出 >1 token
+收益 = S(k)（见投机解码数学）：α 与 c 决定，低 batch/低温收益最大
+```
+
+## 6. 杠杆五：PD 分离（系统级）
+
+decode 池专用带宽型硬件、不被 prefill 干扰、独立扩缩——大规模下的终极杠杆（第 10 章），代价是 KV 传输与运维复杂度。
+
+## 7. ITL 工程：抖动治理
+
+```text
+抖动来源排查顺序：
+1) 抢占/重算（KV 不足）→ 查抢占率
+2) 长 prefill 混批 → chunked prefill 是否生效
+3) 调度 CPU 开销 → py-spy / Nsight gap
+4) KV 检索抖动（分层缓存）→ 检索 P99 与带宽
+5) 同节点其他租户干扰 → 隔离/MIG（第 2.10 篇）
+6) 硬件降频/ECC → DCGM 指标
+```
+
+## 8. 实测方法
+
+```bash
+# ITL vs batch 曲线（固定 ISL=512，OSL=512）
+vllm bench serve --model <m> --dataset-name random \
+  --random-input-len 512 --random-output-len 512 --max-concurrency <B>
+
+# 观测：ITL P50/P90/P99、吞吐、GPU 利用率、KV 占用
+```
+
+```text
+报告口径：ITL 分位数（不看均值）；同时报 goodput（SLO 约束吞吐）
+物理下限对照：权重字节/带宽 = 理论最快 ITL，实测差距即优化空间
+```
+
+## 9. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 加 batch 后 ITL 超标 | 超出 SLO 约束的最优 batch | 回到 goodput 曲线最优 |
+| 小 batch 下 GPU 利用率低 | SM 并行度不足 | split-KV / 增大 batch |
+| 量化后 ITL 没降 | kernel 未走低精度路径 | 确认 backend 与覆盖 |
+| 投机解码开了更慢 | α 低 / batch 已饱和 | 测 α 后关闭（第 1.10 篇） |
+| ITL 周期性毛刺 | 抢占/回收/日志 | 查抢占率与后台任务 |
+
+## 10. 检查清单
+
+```text
+□ 物理下限已知（权重+KV 字节 / 带宽），优化空间可量化
+□ batch/budget 在 SLO 约束下取最大（goodput 曲线）
+□ decode kernel 与 batch regime 匹配（split-KV vs 标准）
+□ 权重与 KV 量化路径确认生效
+□ 投机解码按 α 决策（而非默认开启）
+□ ITL 分位数入看板 + 抖动归因流程
+```
+
+## 小结
+
+Decode 优化的本质是**与带宽的物理下限谈判**：batch 摊薄读取、量化缩小分子、kernel 提高利用率、投机合并前向、PD 分离消除干扰——五件事按成本从低到高排列，也应按此顺序实施。
+
+## 参考资料
+
+- [Flash-Decoding](https://arxiv.org/abs/2305.13285)｜[EAGLE-3](https://arxiv.org/abs/2503.01840)
+- [深挖 · 投机解码的数学](/part1/spec-decoding-math)｜[PD 分离](/part2/pd-disaggregation)

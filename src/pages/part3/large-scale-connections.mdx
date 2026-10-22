@@ -1,0 +1,229 @@
+---
+title: 深挖 · 大规模连接工程
+description: LLM 长连接服务的 C10K/C100K 问题：fd 与端口耗尽、conntrack、LB 建连优化、网关并发模型与背压治理。
+sidebar_position: 3.30
+---
+
+# 深挖：大规模连接工程
+
+> LLM 服务是**长连接密集 + 响应无界**的负载——它同时踩中传统 Web 的 C10K 问题与流式服务的背压问题。本篇系统处理"十万级并发连接怎么撑住"。
+
+## 1. LLM 连接负载的特殊性
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+| 维度 | 传统 API | LLM 流式服务 |
+|---|---|---|
+| 连接时长 | 毫秒–秒 | **秒–分钟**（整个生成过程） |
+| 并发连接 | 与 QPS 同量级 | **QPS × 平均生成时长**（可能 10–100 倍） |
+| 响应大小 | 有界（KB） | 无界（MB，多模态更大） |
+| 客户端行为 | 等待后断开 | 可能中途停止/切后台/弱网 |
+| 服务端资源 | 短时占用 | 每连接持有：fd + 缓冲 + 引擎请求槽 |
+
+核心公式：
+
+```text
+并发连接数 ≈ QPS × 平均响应时长
+例：100 QPS × 30s 平均生成 = 3000 并发连接
+    1000 QPS × 60s（长输出/agent）= 60000 并发连接 ← C100K 场景
+```
+
+## 2. 问题一：文件描述符（fd）耗尽
+
+```text
+症状：Too many open files；新连接被拒
+限制链：进程级（ulimit -n）→ 用户级 → 系统级（fs.file-max）
+```
+
+```bash
+# 诊断
+ulimit -n                          # 当前进程限制（默认常为 1024/256k 视环境）
+cat /proc/sys/fs/file-nr           # 已分配/空闲/最大
+ss -s                              # socket 汇总
+
+# 修复（按层级）
+# 1) systemd 服务（生产正确做法）
+#    [Service] LimitNOFILE=1048576
+# 2) 容器（K8s）
+#    securityContext: sysctls: 或 startup 脚本 ulimit -n
+# 3) 系统级
+sysctl -w fs.file-max=2097152
+
+# 验证：单进程可持有 fd 数 × 每进程连接 = 集群连接上限
+```
+
+**容量公式**：`集群最大连接 = 网关进程数 × 每进程 fd 上限 × (1 − 其他 fd 占比)`。按目标连接数反推 fd 限制，留 30% 余量。
+
+## 3. 问题二：端口耗尽与 TIME_WAIT
+
+```text
+场景：网关（作为客户端）→ 引擎（作为服务端）的**东向连接**
+  短连接高频重建 → 本地端口耗尽（默认 ip_local_port_range 约 2.8 万）
+  TIME_WAIT 堆积（每个关闭连接占用 60s）
+```
+
+```bash
+# 诊断
+ss -tan state time-wait | wc -l
+cat /proc/sys/net/ipv4/ip_local_port_range
+cat /proc/sys/net/ipv4/tcp_tw_reuse
+
+# 修复
+sysctl -w net.ipv4.tcp_tw_reuse=1        # 复用 TIME_WAIT（出向连接安全）
+sysctl -w net.ipv4.ip_local_port_range="10240 65535"
+# 根本解法：连接池化 + keep-alive（不要让东向连接频繁重建）
+```
+
+**东向连接设计原则**：网关到引擎必须长连接池（复用），池大小 = 引擎并发能力 × 冗余；禁止每请求新建连接。
+
+## 4. 问题三：conntrack 表打满
+
+```text
+症状：nf_conntrack: table full, dropping packet——新连接被静默丢弃（最隐蔽的故障）
+场景：L4 LB/NAT 环境下，每条连接一条 conntrack 记录
+```
+
+```bash
+# 诊断
+dmesg | grep conntrack
+cat /proc/sys/net/netfilter/nf_conntrack_count
+cat /proc/sys/net/netfilter/nf_conntrack_max
+
+# 修复
+sysctl -w net.netfilter.nf_conntrack_max=1048576
+# 或：对已 established 的连接设置更短超时
+sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=600
+# 架构层：让流量尽量绕过 NAT（直通 Pod IP / DSR / X-Forwarded-For 透传）
+```
+
+## 5. 问题四：LB 与建连路径
+
+```text
+建连成本分解（冷连接）：
+  TCP 握手（1 RTT）+ TLS 握手（1–2 RTT）+ 首请求 ≈ 2–4 RTT
+  跨 Region 场景 RTT 50ms → 冷连接首字延迟 100–200ms（被误记为"服务慢"）
+```
+
+| 优化 | 做法 | 收益 |
+|---|---|---|
+| keep-alive | 客户端/网关/引擎全链路长连接 | 消除握手 |
+| 连接预热 | 启动时预建池 | 消除首批冷连接 |
+| TLS 会话复用 | session ticket/PSK | 省 1 RTT |
+| TCP_NODELAY | 禁用 Nagle | 消除小包 40ms 延迟 |
+| 就近接入 | 多 Region + GSLB | 降 RTT |
+| 连接级 LB | L4 保持连接，L7 只做首包路由 | 减少 L7 建连开销 |
+
+```nginx
+# Nginx/Envoy 侧关键配置
+upstream engine { server vllm:8000; keepalive 256; keepalive_timeout 60s; }
+server {
+  listen 443 ssl http2;
+  ssl_session_cache shared:SSL:10m;      # TLS 会话复用
+  ssl_session_timeout 1h;
+  location / {
+    proxy_pass http://engine;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";      # 启用 upstream keep-alive
+    proxy_buffering off;                 # 流式必须
+    tcp_nodelay on;
+  }
+}
+```
+
+## 6. 问题五：网关并发模型
+
+```text
+瓶颈：每个 SSE 连接在网关侧占用一个协程/线程 + 缓冲
+选型：
+  - 异步 I/O（asyncio/Go/Rust）——SSE 连接数万级无压力
+  - 每 worker 进程模型：连接数 = workers × 每 worker 上限
+  - 线程/进程 per connection 模型：万级即崩（不要用）
+```
+
+```text
+容量规划（网关层）：
+  目标并发连接 C，单 worker 支持 c，需要 worker 数 = C / c × 1.5（冗余）
+  监控：活跃连接数（gauge）、每 worker 连接分布（不均=问题）、
+        写缓冲字节、慢客户端断开速率
+```
+
+## 7. 问题六：背压与慢客户端
+
+```text
+链条：引擎产出 → 网关缓冲 → 客户端消费
+  客户端慢 → 网关缓冲涨 → 内存膨胀 → 最终拖垮网关
+```
+
+```text
+三级治理：
+  1) 有界写缓冲：超过阈值（如 1MB/连接）暂停该连接的引擎读取
+  2) 慢客户端断开：写延迟超阈值（如 5s）主动断开并取消引擎请求
+  3) 全局背压：总缓冲超阈值时降低接受新连接（入口限流）
+关键：断开必须传播到引擎——否则请求跑完、KV 不释放（第 3.25 篇）
+```
+
+## 8. 连接数压测方法
+
+```python
+# conn_bench.py —— 专用连接数压测（不是 QPS 压测！）
+import asyncio, httpx, time
+
+async def hold_connection(client, url, hold_s=30):
+    """建立 SSE 连接并保持 hold_s 秒（模拟真实流式消费）"""
+    t0 = time.time()
+    try:
+        async with client.stream("POST", url, json={"stream": True, "max_tokens": 2000},
+                                 timeout=hold_s + 30) as resp:
+            async for line in resp.aiter_lines():
+                if time.time() - t0 > hold_s: break      # 模拟用户提前停止
+    except Exception:
+        pass
+    return time.time() - t0
+
+async def main(target_conns, url, model):
+    limits = httpx.Limits(max_connections=target_conns + 100)
+    async with httpx.AsyncClient(limits=limits) as client:
+        tasks = [hold_connection(client, url, 30) for _ in range(target_conns)]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        ok = sum(1 for r in results if not isinstance(r, Exception))
+        print(f"目标 {target_conns} 连接：成功保持 {ok}，失败 {target_conns - ok}")
+
+# asyncio.run(main(20000, "http://gateway:8000/v1/chat/completions", "qwen2.5-7b"))
+```
+
+```text
+观测（压测期间）：
+  服务端：ss -s（socket 数）/ 网关活跃连接 gauge / fd 使用 / 内存
+  内核：dmesg（conntrack/端口错误）/ netstat -s | grep -i listen（accept 队列溢出）
+  应用：错误率（连接被拒 = 容量到顶）
+验收：目标连接数下错误率 ≈ 0，且 QPS 不因连接数下降而劣化
+```
+
+## 9. 容量参考表（量级）
+
+| 目标并发连接 | 网关 fd | LB 连接表 | 引擎并发（max_num_seqs） | 备注 |
+|---|---|---|---|---|
+| 1 万 | 3 万 | 3 万 | 32–64/副本 × N | 单 Region 常规 |
+| 10 万 | 30 万 | 30 万+ | 同上 + 多副本 | 需内核调优 + 多网关 |
+| 100 万 | 300 万 | 需 DSR/直通 | 多 Region 分摊 | GSLB + 连接级 LB |
+
+## 10. 检查清单
+
+```text
+□ 连接容量公式已算（QPS × 平均时长 × 冗余）
+□ fd 限制按容量反推（服务/systemd/容器三层）
+□ 东向连接池化（禁止每请求新建）
+□ conntrack 容量核实（NAT 环境重点）
+□ keep-alive + TLS 复用 + TCP_NODELAY 全链路
+□ 背压三级治理 + 断开传播到引擎
+□ 连接数压测（独立于 QPS 压测）通过
+□ 连接指标入看板（活跃连接/缓冲/慢客户端断开）
+```
+
+## 小结
+
+大规模连接是 LLM 服务特有的"隐形容量"：QPS 看起来不大，连接数却能高出一个量级。把它当成与 GPU 容量并列的**第二容量维度**来规划——fd、端口、conntrack、背压四件事提前算，线上就不会出现"GPU 闲着但请求进不来"的怪事。
+
+## 参考资料
+
+- [流式生成的服务端实现](/part3/streaming-implementation)｜[服务网格与推理流量治理](/part3/service-mesh-llm)｜[生产级 MaaS 架构](/part3/production-maas-architecture)

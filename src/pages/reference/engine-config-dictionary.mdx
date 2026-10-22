@@ -1,0 +1,100 @@
+---
+title: 引擎配置参数词典
+description: vLLM / SGLang 生产关键参数的分类速查：显存、批处理、调度、缓存、并行、量化与常见误区。
+sidebar_position: 6.4
+---
+
+# 引擎配置参数词典
+
+> 参数随版本演进，**以官方文档为准**；本篇按"决策意图"组织，而非按字母序——先想清楚要解决什么，再查参数。
+
+## 1. 显存与容量
+
+| 参数 | 引擎 | 作用 | 调大/调小的后果 |
+|---|---|---|---|
+| `--gpu-memory-utilization` | vLLM | KV 池占显存比例（默认约 0.9） | 大：并发↑、OOM 风险↑ |
+| `--mem-fraction-static` | SGLang | 权重 + KV 池占比 | 同上 |
+| `--max-model-len` | vLLM | 上下文上限 | 大：单请求 KV 峰值↑ |
+| `--max-num-seqs` | vLLM | 最大并发序列 | 大：并发↑、抢占风险↑ |
+| `--kv-cache-dtype` | vLLM | KV 精度（fp8 等） | fp8：KV 减半、需精度验收 |
+| `--max-total-tokens` | SGLang | KV 池 token 总量 | 直接决定并发上限 |
+
+## 2. 批处理与调度
+
+| 参数 | 引擎 | 作用 | 权衡 |
+|---|---|---|---|
+| `--max-num-batched-tokens` | vLLM | 每步 token 预算 | 大：TTFT↓、ITL↑ |
+| `--chunked-prefill-size` | SGLang | 分块预填充大小 | 同上 |
+| `--enable-chunked-prefill` | vLLM | 分块开关（V1 默认开） | 关闭：长 prompt 独占 step |
+| `--schedule-policy` | SGLang | `lpm`（最长前缀优先）/ `fcfs` | lpm：命中率↑、饥饿风险 |
+| `--schedule-conservativeness` | SGLang | 调度保守度 | 影响批处理激进程度 |
+
+## 3. 缓存
+
+| 参数 | 引擎 | 作用 |
+|---|---|---|
+| prefix caching | vLLM | V1 默认开启（无需配置） |
+| `--enable-hierarchical-cache` | SGLang | 淘汰 KV 溢写主机内存 |
+| `--page-size` / `--block-size` | SGLang / vLLM | KV 页大小（小：命中率高、开销大） |
+| `--kv-transfer-config` | vLLM | KV connector 配置（LMCache/Mooncake/NIXL） |
+
+## 4. 并行
+
+| 参数 | 引擎 | 作用 |
+|---|---|---|
+| `--tensor-parallel-size` | vLLM | TP 度（应在 NVLink 域内） |
+| `--pipeline-parallel-size` | vLLM | PP 度（跨机） |
+| `--enable-expert-parallel` | vLLM | MoE 专家并行 |
+| `--tp-size` / `--ep` | SGLang | 同上 |
+| `--moe-a2a-backend` / `--deepep-mode` | SGLang | all-to-all 后端与模式（normal/low_latency） |
+| `--context-parallel-size` | vLLM | 上下文并行 |
+
+## 5. 量化与采样
+
+| 参数 | 作用 |
+|---|---|
+| `--quantization` | 推理量化方法（awq/gptq/fp8/nvfp4，以支持列表为准） |
+| `--dtype` | 计算精度（auto/bfloat16/float16） |
+| `--speculative-config` | 投机解码配置（方法、草稿 token 数） |
+| `--structured-outputs-config` / `--grammar-backend` | 结构化输出后端 |
+
+## 6. 运维与启动
+
+| 参数 | 作用 |
+|---|---|
+| `--served-model-name` | 对外模型名（路由与缓存键的基础） |
+| `--enable-prefix-caching` | 老版本显式开启（V1 默认） |
+| `--enforce-eager` | 禁用 CUDA Graph（调试/对比用） |
+| `--disable-log-requests` | 关闭请求日志（隐私/性能） |
+| `--api-key` / 网关鉴权 | 鉴权配置 |
+
+## 7. 常见误区
+
+| 误区 | 事实 |
+|---|---|
+| "utilization 调到 1.0 一定更好" | 激活峰值与 NCCL 缓冲会 OOM |
+| "budget 越大吞吐一定越高" | ITL 超 SLO 后 goodput 反而降 |
+| "投机解码开着总没坏处" | α 低时白验证；高 batch 下可能负收益 |
+| "缓存开着总没坏处" | 前缀污染 + 权重更新未 flush 会造成错误/劣化 |
+| "EP 越大越快" | 小 batch 下通信主导，反而更慢（相变） |
+| "关掉 chunked prefill 延迟更低" | TTFT 可能降，但 ITL 抖动与吞吐恶化 |
+
+## 8. 参数决策流程
+
+```text
+1) 先定 SLO（TTFT/ITL/并发）→ 2) 按第 4.8 篇调优手册从 P0 开始
+3) 每次只改一个参数，按 goodput 回归（第 4.11 篇实验方法）
+4) 记录生效配置（含引擎版本）进 ADR——参数是部署契约的一部分
+```
+
+## 9. 版本敏感声明
+
+```text
+本篇参数基于 2026 年主流版本（vLLM V1 系、SGLang v0.5.x）整理；
+V0→V1 的迁移中部分参数已移除或改名（如 swap 相关）；
+每次引擎升级前对照官方 release notes 核对参数变更。
+```
+
+## 参考资料
+
+- [vLLM 参数文档](https://docs.vllm.ai/en/latest/configuration/)｜[SGLang 参数文档](https://docs.sglang.ai/)

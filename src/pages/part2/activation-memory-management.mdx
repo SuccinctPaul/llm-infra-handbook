@@ -1,0 +1,108 @@
+---
+title: 深挖 · 激活显存与 Workspace 管理
+description: prefill 激活峰值的来源、chunk 大小与并发的关系、workspace 预留、OOM 的分层定位与显存账本的完整版。
+sidebar_position: 2.17
+---
+
+# 深挖：激活显存与 Workspace 管理
+
+> KV Cache 有成熟的账本，激活显存却是"隐形杀手"：它不可预测、与 batch 和序列长度耦合，是 OOM 排查中最容易被误判的一层。
+
+## 1. 显存的四层账本（完整版）
+
+```text
+总显存 = ① 权重
+        + ② KV Cache（可精确计算）
+        + ③ 激活/Workspace（峰值随 batch × 序列长度变化）
+        + ④ 框架与碎片（CUDA context、通信缓冲、graph、临时分配）
+
+引擎职责：先 profiling 出 ③④ 的峰值，再把剩余给 ②
+→ --gpu-memory-utilization 控制的是"可用于 KV 的比例"而非总量
+```
+
+## 2. 激活峰值从哪来
+
+```text
+prefill 阶段：
+  线性层激活 ≈ batch × S × d × 中间维度 × bytes（FFN 中间层是 3–4 倍 d）
+  注意力中间量 ≈ batch × 头数 × S × S（若不使用 FlashAttention 的分块！）
+  → 长 prompt 的激活峰值可达数 GiB/请求
+decode 阶段：
+  激活小（每步每请求 1 token）→ 峰值主要来自 batch 维的累加
+```
+
+关键结论：**激活峰值由 prefill 主导，KV 由长度×并发主导**——两者优化手段不同（前者控 chunk，后者控并发）。
+
+## 3. 控制手段
+
+| 手段 | 机制 | 代价 |
+|---|---|---|
+| chunked prefill | 限制单步 token 数 → 激活峰值有上界 | TTFT 略升 |
+| `max_num_batched_tokens` 预算 | 同上，统一预算 | 调度灵活性下降 |
+| activation checkpointing | 重算替代存储（训练向，推理少用） | 计算增加 |
+| workspace 预留 | 按 profiling 峰值静态预留，避免动态分配抖动 | 显存"浪费"但可预期 |
+| FP8/BF16 激活 | 直接减半 | 精度验收 |
+
+```text
+实践公式（估算 chunk 上限）：
+  chunk_tokens ≤ (激活预算 GiB) / (每 token 激活字节 × batch)
+引擎通常已内置该约束；手动调小 budget 是 OOM 的第一止血手段
+```
+
+## 4. OOM 的分层定位
+
+```text
+OOM 报错时，先判断是哪一层爆了：
+1) 权重 + KV 超限 → 计算 KV 账本（第 1.8/1.19 篇）→ 降并发/量化/扩卡
+2) 激活峰值 → 查是否长 prompt 未分块 → 调小 budget/chunk
+3) 框架/碎片 → 降 utilization、关 graph 复现、查是否有内存泄漏（长时间运行后增长）
+4) 通信缓冲（EP/TP）→ 大规模并行下 NCCL buffer 是显存消耗项
+5) CUDA graph → 每张 graph 也占显存，多桶时要计入
+```
+
+```bash
+# 定位工具
+nvidia-smi --query-gpu=memory.used --format=csv -l 1     # 观察增长形态（泄漏 vs 峰值）
+torch.cuda.memory_summary()                              # PyTorch 分配明细
+# 复现：--enforce-eager 排除 graph；小 budget 排除激活；batch=1 排除 KV
+```
+
+## 5. 内存泄漏与长稳
+
+```text
+推理服务的显存应随时间平稳（有界波动）。持续单调增长 = 泄漏：
+  常见来源：缓存未淘汰（TTL 失效）、句柄未释放（多模态/流式连接）、
+            分配器碎片（大量变长分配）
+  监控：显存占用 24h 趋势 + 分配器统计（reserved vs allocated 差距扩大 = 碎片）
+  处置：定期重启（兜底）、修复淘汰/释放路径、分配器配置（PYTORCH_CUDA_ALLOC_CONF）
+```
+
+## 6. 碎片与分配器
+
+```text
+动态 shape 的大量分配/释放 → 分配器碎片（reserved 远大于 allocated）
+缓解：
+  1) 形状分桶（与 CUDA Graph 分桶协同，见第 2.15 篇）
+  2) PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True（减少碎片）
+  3) 预分配 workspace（推理引擎的默认做法）
+```
+
+## 7. 检查清单
+
+```text
+□ KV 账本按 P90 长度计算（非峰值）
+□ 激活预算通过 profiling 得出（而非猜）
+□ chunk/budget 有明确上界（OOM 止血第一手段）
+□ workspace 静态预留，行为可预期
+□ OOM 定位流程文档化（分层判定）
+□ 长稳监控：显存 24h 趋势 + reserved/allocated 差距
+□ graph 显存计入总量（多桶场景）
+```
+
+## 小结
+
+KV Cache 是"可计算的显存"，激活是"有界的显存"，碎片是"渐变的显存"。三者用不同手段管理：账本控 KV、预算控激活、分桶与分配器控碎片——OOM 排查时先分层，再动手。
+
+## 参考资料
+
+- [PyTorch CUDA 内存管理](https://pytorch.org/docs/stable/notes/cuda.html)｜[深挖 · 推理定量工具箱](/part1/inference-math-toolkit)

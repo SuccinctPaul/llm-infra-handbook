@@ -1,0 +1,138 @@
+---
+title: 深挖 · 流式生成的服务端实现
+description: SSE 的服务端机制、增量解码与 UTF-8 边界、背压与慢客户端治理、连接生命周期与超时设计。
+sidebar_position: 3.25
+---
+
+# 深挖：流式生成的服务端实现
+
+> 流式（SSE）是 LLM 服务的默认交互形态。服务端实现的质量直接决定用户感知的流畅度与系统稳定性。
+
+## 1. 服务端 SSE 机制
+
+```text
+HTTP/1.1 200 + Content-Type: text/event-stream
+每个事件：data: <json>\n\n
+结束：data: [DONE]\n\n
+心跳：: ping\n\n（注释行，防止中间设备静默断开）
+```
+
+```python
+# 服务端流式骨架（FastAPI 风格，概念）
+async def stream_response(request):
+    async def gen():
+        async for chunk in engine.generate_stream(request):
+            yield f"data: {chunk.model_dump_json()}\n\n"
+            if chunk.finish_reason:
+                yield f"data: {chunk.model_dump_json(include={'usage'})}\n\n"
+        yield "data: [DONE]\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})   # 禁用代理缓冲
+```
+
+关键细节：
+
+- `X-Accel-Buffering: no`——**必须设置**，否则 Nginx 类代理会缓冲整个响应，流式变"伪流式"；
+- 每个 chunk 立即 flush（框架默认行为需确认）；
+- 连接层用 HTTP/1.1 或 HTTP/2（流式场景 HTTP/1.1 的队头阻塞影响有限）。
+
+## 2. 增量解码与 UTF-8 边界
+
+```text
+问题：token → bytes 不是 1:1，多字节字符（中文/emoji）可能被切断
+规则：只下发"已确定的完整 UTF-8 序列"，边界字节暂存到下一个 token
+实现：detokenizer 维护 pending_bytes 缓冲，每次用增量解码器处理
+```
+
+```python
+# 概念实现
+class IncrementalDecoder:
+    def __init__(self):
+        self.buffer = b""
+    def feed(self, token_bytes: bytes) -> str:
+        self.buffer += token_bytes
+        # 只解码到"最后一个完整字符边界"之前
+        text = self.buffer.decode("utf-8", errors="ignore")
+        # 计算被完整解码的字节数，剩余留在 buffer
+        consumed = len(text.encode("utf-8"))
+        self.buffer = self.buffer[consumed:]
+        return text
+```
+
+乱码与重复输出的线上 bug，十有八九出在这里。
+
+## 3. 背压与慢客户端
+
+```text
+场景：客户端消费慢（手机弱网/前端卡顿）→ 服务端写缓冲堆积 → 内存膨胀
+机制：
+  1) 有界写缓冲（超过阈值暂停生成或断开）
+  2) 慢客户端检测（写延迟超过阈值 → 断开并释放引擎资源）
+  3) idle timeout（无数据传输的连接定期清理）
+指标：活跃 SSE 连接数、写缓冲字节、被断开的流式连接数
+```
+
+## 4. 连接生命周期
+
+```text
+建立 → 鉴权 → 生成（N 个 chunk）→ 完成/中断 → 清理
+中断来源：
+  - 客户端主动断开（用户停止生成）→ 引擎应立即取消该请求（释放 KV！）
+  - 网络中断 → 引擎靠写失败检测
+  - 超时 → 分层超时（见请求生命周期篇）
+关键：客户端断开必须传播到引擎——否则请求继续跑完，浪费算力且 KV 不释放
+```
+
+## 5. 停止条件的多样性
+
+```text
+停止源：
+  1) 模型生成 EOS / stop sequences
+  2) 达到 max_tokens
+  3) 约束解码完成（结构化输出的自然终点）
+  4) 客户端取消
+  5) 服务端超时/过载中断
+每种都应有明确的 finish_reason，客户端才能正确处置
+```
+
+## 6. 计费与 usage 的流式语义
+
+```text
+usage 在最后一个 chunk 返回（需 stream_options.include_usage）
+注意：客户端中途断开时 usage 如何计量？
+  实践：按引擎实际生成的 token 计量（幂等键去重，第 3.14 篇）
+  ——不能按"客户端收到多少"计（会漏计），也不能按"请求发起多少"计（会多计）
+```
+
+## 7. 压测要点
+
+```text
+流式压测与普通压测的差异：
+  1) 负载生成器必须真实消费流（否则测不到背压）
+  2) 关注首字节时间（TTFB）而非仅 TTFT
+  3) 连接数指标（并发连接 ≠ 并发请求）
+  4) 中断率（客户端取消的占比与处理正确性）
+工具：k6（JS 脚本可消费流）/ locust / 自研负载器
+```
+
+## 8. 检查清单
+
+```text
+□ X-Accel-Buffering: no 已设置（代理不缓冲）
+□ 增量解码处理 UTF-8 边界（无乱码/重复）
+□ 写缓冲有界 + 慢客户端断开策略
+□ 客户端断开传播到引擎（取消请求、释放 KV）
+□ 心跳与 idle timeout 配置
+□ finish_reason 覆盖所有停止源
+□ usage 计量口径明确（含中断场景）
+□ 压测包含流式消费与中断场景
+```
+
+## 小结
+
+流式实现是"最后一公里"工程：它不改变模型能力，却决定用户体验的上限。三个最容易翻车的地方——**代理缓冲、UTF-8 边界、断开传播**——都应成为代码评审的固定检查项。
+
+## 参考资料
+
+- [请求生命周期与超时预算](/part3/request-lifecycle)｜[网关性能与背压](/part3/gateway-traffic-control)

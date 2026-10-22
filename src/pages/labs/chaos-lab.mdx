@@ -1,0 +1,185 @@
+---
+title: 实验 7 · 故障注入实验
+description: 在受控环境中注入实例故障、网络分区、存储故障与过载，验证检测、恢复与降级路径。
+sidebar_position: 7.7
+---
+
+# 实验 7：故障注入实验
+
+> 目标：把第 3.19 篇的故障模型变成肌肉记忆——**在你自己搭的栈上制造故障，观察系统是否按设计响应**。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 注入实例故障（kill/卡死）验证检测与恢复
+  2) 注入网络故障（延迟/丢包/分区）验证超时与降级
+  3) 注入存储故障（Redis 停）验证缓存降级路径
+  4) 注入过载（流量 ×5）验证早拒绝与排队
+  5) 验证优雅停机（drain）
+
+验收标准：
+  □ 每类故障有"检测信号 → 自动/手动动作 → 恢复确认"记录
+  □ 恢复后 SLO 回到基线（记录恢复时长 = MTTR 实践）
+  □ 至少发现一个"设计之外的行为"（这是实验的最大价值）
+```
+
+## 2. 前置：观测基线
+
+```bash
+# 实验前先确认监控可见（实验 4 的栈）
+# 需要的信号：
+#   - 请求成功率 / 错误码分布（网关侧）
+#   - 引擎健康（up / readiness）
+#   - 队列深度与抢占率
+#   - Redis 可用性（存储探测）
+docker compose -f deploy/single-node/docker-compose.yml up -d
+python labs/../bench/bench.py --model qwen2.5-7b --concurrency 8 --prompts 100   # 基线
+```
+
+## 3. 故障一：实例被杀（kill -9）
+
+```bash
+# 注入：压测进行中杀掉 decode/引擎容器
+docker compose restart vllm --no-deps 2>/dev/null || docker kill <container>
+# 或更真实：kill -9 主进程
+docker exec vllm kill -9 1
+
+# 观察清单：
+# 1) 探测：up 指标何时变 0？（目标 < scrape_interval + 判定时长）
+# 2) 动作：编排层是否自动重建？（compose restart policy / K8s Deployment）
+# 3) 请求侧：错误率曲线（期望：短暂 5xx，随后恢复）
+# 4) 恢复：新容器 ready 的时间（= 冷启动，第 2.11 篇的数据）
+docker compose ps   # 确认自动重建
+```
+
+```text
+记录：
+  检测时长：__s | 恢复时长：__s | 错误请求数：__ | 恢复后 SLO：__
+设计验证：readiness 未 ready 前是否被切走流量？（不应被打入——否则用户承受冷启动）
+```
+
+## 4. 故障二：假死（进程在但不响应）
+
+```bash
+# 注入：用 SIGSTOP 挂起进程（比 kill 更危险——探测不到"进程死了"）
+docker exec vllm kill -STOP 1
+# 等待 60s 观察：
+#   - liveness 探针是否触发重启？（compose healthcheck 无重启能力——
+#     生产 K8s 中 livenessProbe 会重启；这正是探针分层的意义）
+#   - 请求是否全部超时？
+docker exec vllm kill -CONT 1     # 恢复
+
+# 改进项：确认你的部署有 liveness（假死检测），而非只有 readiness
+```
+
+## 5. 故障三：网络延迟与丢包
+
+```bash
+# 注入：给引擎容器加 200ms 延迟 + 10% 丢包（需 NET_ADMIN）
+docker exec vllm tc qdisc add dev eth0 root netem delay 200ms loss 10%
+
+# 观察：
+#  1) TTFT/ITL 曲线（期望：ITL 尾延迟显著恶化）
+#  2) 网关超时行为（是否按预算分层超时，而非一刀切）
+#  3) 重试是否放大（错误率上升的速率）
+docker exec vllm tc qdisc del dev eth0 root    # 恢复
+
+# 分区实验（更严重）：模拟 P/D 链路中断（实验 5 的栈）
+docker network disconnect pd_default decode     # 断开 decode 的网络
+# 观察：prefill 的 KV 传输是否失败/重试？请求是否优雅失败而非悬挂？
+docker network connect pd_default decode
+```
+
+## 6. 故障四：存储故障（Redis 停）
+
+```bash
+# 注入：停掉 Redis（KV 缓存后端）
+docker stop redis
+
+# 观察（关键）：
+#  1) 请求是否继续成功？（期望：是——缓存是优化不是依赖，fail-open 降级为重算）
+#  2) TTFT 是否上升？（期望：是——命中率降为 0）
+#  3) 引擎日志是否出现连接错误风暴？（日志限流是否生效）
+docker start redis
+# 恢复后：命中率是否自动恢复？（还是需要 flush？）
+```
+
+```text
+设计验证点：缓存层不可用时必须"降级"而非"报错"。
+若请求失败 → 说明缓存依赖被误设计为强依赖（第 6.3 篇的故障路径未实现）
+```
+
+## 7. 故障五：过载（流量 ×5）
+
+```bash
+# 注入：5 倍流量冲击（无扩容）
+python bench/bench.py --model qwen2.5-7b --concurrency 64 --prompts 1000 --qps 100
+
+# 观察：
+#  1) 队列深度增长曲线（排队何时开始）
+#  2) TTFT 长尾（排队延迟的体现）
+#  3) 抢占率（KV 不足时重算放大——正反馈恶性循环）
+#  4) 是否触发限流/早拒绝（若配置了）
+# 对比：扩容前后的恢复时间（第 3.10 篇容量规划的实际验证）
+```
+
+## 8. 故障六：优雅停机验证
+
+```bash
+# 注入：滚动重启（生产中最高频的"故障"）
+docker compose up -d --scale vllm=2 --no-recreate    # 先扩到 2 副本（如有 LB）
+# 然后：
+docker stop vllm_old    # 非 kill，发 SIGTERM
+
+# 观察：
+#  1) 在途流式请求是否被允许完成？（drain 生效 = 无中断的流）
+#  2) 新流量是否被切走？（readiness 先失败）
+#  3) 停止耗时是否与最长生成时间匹配（drain 超时配置）
+```
+
+## 9. 实验记录模板
+
+```markdown
+## 实验 7：故障注入（<日期>）
+| # | 故障 | 检测时长 | 恢复时长(MTTR) | 请求影响 | 设计符合度 | 发现的问题 |
+|---|---|---|---|---|---|---|
+| 1 | kill -9 | | | | | |
+| 2 | 假死 SIGSTOP | | | | | |
+| 3 | 网络延迟/丢包 | | | | | |
+| 4 | P/D 网络分区 | | | | | |
+| 5 | Redis 停止 | | | | | |
+| 6 | 5× 过载 | | | | | |
+| 7 | 优雅停机 | — | | | | |
+
+行动项（进 backlog）：
+  1) __（如：补 liveness 探针 / 缓存降级路径 / 重试退避）
+```
+
+## 10. 验收清单
+
+```text
+□ 七类故障全部注入并有记录
+□ 每类有"检测 → 动作 → 恢复"三段观察
+□ MTTR 数据在案（按故障类型）
+□ 至少一个"设计外行为"被发现并转成行动项
+□ 缓存降级（fail-open）行为被验证
+□ 优雅停机的 drain 行为被验证
+```
+
+## 11. 从实验到生产
+
+```text
+把本实验的注入项转为：
+  1) K8s 环境的 chaos 配置（Chaos Mesh / Litmus 类工具）
+  2) 季度"游戏日"剧本（第 3.21 篇）
+  3) 新架构上线前的必跑项（PD 分离/新缓存层/新引擎版本）
+```
+
+## 小结
+
+故障注入的价值不在"证明系统能坏"，而在**证明系统坏了之后按设计恢复**。每一次注入都是一次对容错设计的验收测试——而大多数系统的容错设计，从未被真正测试过。
+
+## 参考资料
+
+- [可靠性与容灾设计](/part3/reliability-and-failover)｜[故障排查案例库](/part3/troubleshooting)｜[事故管理](/part3/incident-management)

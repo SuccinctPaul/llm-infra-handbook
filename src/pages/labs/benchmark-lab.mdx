@@ -1,0 +1,251 @@
+---
+title: 实验 6 · 压测实验室
+description: 负载生成器、trace 回放、goodput 计算与报告生成的完整压测工具链，输出可复现的基准报告。
+sidebar_position: 7.6
+---
+
+# 实验 6：压测实验室
+
+> 目标：建立一套**可复现、有口径、出报告**的压测流水线。第 16 章讲方法论，本实验给你代码。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 实现开环/闭环负载生成器（固定 QPS / 固定并发）
+  2) 实现真实 trace 回放（ISL/OSL 分布 + 前缀重叠）
+  3) 计算分位数与 goodput（SLO 约束吞吐）
+  4) 生成基准报告（Markdown + CSV）
+
+验收标准：
+  □ 负载形态可配置（QPS/并发/ISL/OSL/前缀重叠）
+  □ 输出含 P50/P90/P99 的 TTFT 与 ITL（不报均值）
+  □ goodput 按显式 SLO 计算并在报告中声明
+  □ 报告可复现（同配置重跑数字稳定在噪声内）
+```
+
+## 2. 负载生成器
+
+```python
+# bench/bench.py —— 开环/闭环负载 + 指标采集
+import argparse, asyncio, json, random, statistics, time
+from dataclasses import dataclass
+import httpx
+
+@dataclass
+class Config:
+    url: str
+    model: str
+    concurrency: int = 8            # 闭环并发
+    qps: float | None = None        # 开环速率（None = 闭环）
+    isl: int = 512                  # 输入长度（token 近似）
+    osl: int = 256
+    prompts: int = 200
+    ttft_slo: float = 2.0
+    itl_slo: float = 0.030
+    system_prompt_ratio: float = 0.8   # 80% 请求共享同一系统提示（模拟多轮/agent）
+
+SYS = "你是企业客服助手，请根据用户问题给出准确、简洁的回答。" * 8
+
+def make_prompt(i: int, cfg: Config) -> list[dict]:
+    if random.random() < cfg.system_prompt_ratio:
+        sys_content = SYS                                   # 共享前缀
+    else:
+        sys_content = SYS + f" [session {i}]"               # 前缀污染对照组
+    return [{"role": "system", "content": sys_content},
+            {"role": "user", "content": f"问题 {i}：" + "请详细说明。" * (cfg.isl // 16)}]
+
+async def one(client, cfg, i, results):
+    msgs = make_prompt(i, cfg)
+    t0 = time.time()
+    try:
+        r = await client.post(f"{cfg.url}/v1/chat/completions", json={
+            "model": cfg.model, "messages": msgs,
+            "max_tokens": cfg.osl, "temperature": 0,
+            "stream_options": {"include_usage": True}}, timeout=120)
+        j = r.json()
+        usage = j.get("usage", {})
+        ttft = time.time() - t0                              # 简化：非流式则用总时长近似
+        n = max(usage.get("completion_tokens", 1), 1)
+        itl = (time.time() - t0 - ttft) / max(n - 1, 1)
+        results.append(dict(i=i, ttft=ttft, itl=itl, ok=True,
+                            cached=usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
+                            prompt=usage.get("prompt_tokens", 0)))
+    except Exception as e:
+        results.append(dict(i=i, ok=False, err=str(e)[:80]))
+
+async def main_async(cfg: Config):
+    results = []
+    limits = httpx.Limits(max_connections=cfg.concurrency * 2)
+    async with httpx.AsyncClient(limits=limits) as client:
+        if cfg.qps:                                          # 开环
+            interval = 1.0 / cfg.qps
+            for i in range(cfg.prompts):
+                asyncio.create_task(one(client, cfg, i, results))
+                await asyncio.sleep(interval)
+        else:                                                # 闭环
+            sem = asyncio.Semaphore(cfg.concurrency)
+            async def guarded(i):
+                async with sem: await one(client, cfg, i, results)
+            await asyncio.gather(*[guarded(i) for i in range(cfg.prompts)])
+    return results
+
+def pctl(xs, q): return sorted(xs)[min(int(len(xs) * q), len(xs) - 1)] if xs else None
+
+def report(results, cfg, path="report.md"):
+    ok = [r for r in results if r.get("ok")]
+    ttfts = [r["ttft"] for r in ok]; itls = [r["itl"] for r in ok]
+    goodput = sum(1 for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo)
+    cache_ratio = (sum(r.get("cached", 0) for r in ok) /
+                   max(sum(r.get("prompt", 0) for r in ok), 1))
+    lines = [
+        f"# 压测报告（{time.strftime('%F %T')}）",
+        f"\n配置：url={cfg.url} model={cfg.model} 并发={cfg.concurrency} QPS={cfg.qps} "
+        f"ISL={cfg.isl} OSL={cfg.osl} 请求数={cfg.prompts}",
+        f"SLO：TTFT P99 ≤ {cfg.ttft_slo}s，ITL P90 ≤ {cfg.itl_slo}s",
+        "\n| 指标 | 值 |", "|---|---|",
+        f"| 成功率 | {len(ok)/len(results):.1%} |",
+        f"| TTFT P50 | {pctl(ttfts,0.5)*1000:.0f} ms |",
+        f"| TTFT P99 | {pctl(ttfts,0.99)*1000:.0f} ms |",
+        f"| ITL P50 | {pctl(itls,0.5)*1000:.1f} ms |",
+        f"| ITL P90 | {pctl(itls,0.9)*1000:.1f} ms |",
+        f"| goodput | {goodput/len(results):.1%}（{goodput}/{len(results)} 达标） |",
+        f"| 缓存命中率 | {cache_ratio:.0%} |",
+        "\n口径声明：以上数字仅在本配置与硬件下有效；对比必须同口径（第 4.11 篇）。",
+    ]
+    open(path, "w").write("\n".join(lines))
+    with open("raw.csv", "w") as f:
+        f.write("i,ok,ttft,itl,cached,prompt\n")
+        for r in results:
+            f.write(f"{r['i']},{r.get('ok')},{r.get('ttft','')},{r.get('itl','')},"
+                    f"{r.get('cached','')},{r.get('prompt','')}\n")
+    print("\n".join(lines))
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--url", default="http://localhost:8000")
+    p.add_argument("--model", required=True)
+    p.add_argument("--concurrency", type=int, default=8)
+    p.add_argument("--qps", type=float, default=None)
+    p.add_argument("--isl", type=int, default=512)
+    p.add_argument("--osl", type=int, default=256)
+    p.add_argument("--prompts", type=int, default=200)
+    p.add_argument("--ttft-slo", type=float, default=2.0)
+    p.add_argument("--itl-slo", type=float, default=0.030)
+    p.add_argument("--system-prompt-ratio", type=float, default=0.8)
+    cfg = Config(**vars(p.parse_args()))
+    asyncio.run(main_async(cfg)) if False else None
+    results = asyncio.get_event_loop().run_until_complete(main_async(cfg))
+    report(results, cfg)
+```
+
+```bash
+# 闭环：并发扫描（找 goodput 最优点）
+for c in 1 4 8 16 32; do
+  python bench.py --model qwen2.5-7b --concurrency $c --prompts 200 \
+    --system-prompt-ratio 0.8 --isl 512 --osl 256
+  mv report.md "report_c${c}.md"
+done
+
+# 开环：固定 QPS（模拟真实到达）
+python bench.py --model qwen2.5-7b --qps 20 --prompts 400
+```
+
+## 3. trace 回放（真实负载）
+
+```python
+# bench/replay.py —— 用生产 trace 回放（ISL/OSL 从 trace 读，而非固定值）
+import json, asyncio, time, httpx
+
+def load_trace(path):
+    return [json.loads(l) for l in open(path)]
+
+async def replay(trace_path, url, model, speed=1.0):
+    trace = load_trace(trace_path)
+    t0 = time.time()
+    async with httpx.AsyncClient() as client:
+        for i, row in enumerate(trace):
+            target = t0 + row["ts"] / speed
+            delay = target - time.time()
+            if delay > 0: await asyncio.sleep(delay)
+            asyncio.create_task(client.post(f"{url}/v1/chat/completions", json={
+                "model": model, "messages": row["messages"],
+                "max_tokens": row["osl"], "temperature": 0}))
+    print(f"回放完成：{len(trace)} 请求，用时 {time.time()-t0:.1f}s")
+
+# 生产 trace 格式（脱敏后）：{"ts": 0.0, "isl": 1200, "osl": 300, "messages": [...]}
+```
+
+## 4. goodput 曲线
+
+```python
+# bench/goodput.py —— 画出 goodput-并发曲线（找最优点）
+from bench import Config, main_async
+import asyncio
+
+async def sweep(cfg_base):
+    rows = []
+    for c in (1, 2, 4, 8, 16, 32, 64):
+        cfg = Config(**{**vars(cfg_base), "concurrency": c})
+        results = await main_async(cfg)
+        ok = [r for r in results if r.get("ok")]
+        gp = sum(1 for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo) / len(results)
+        rows.append((c, gp))
+        print(f"并发 {c:>3}: goodput {gp:.3f}")
+    best = max(rows, key=lambda r: r[1])
+    print(f"最优并发（goodput 口径）: {best[0]}")
+    return rows
+
+# 用法：sweep(Config(url="http://localhost:8000", model="qwen2.5-7b"))
+```
+
+```text
+曲线形态预期：
+  并发小 → goodput 低（资源闲置）
+  并发中 → goodput 峰值（最优工作点）
+  并发大 → goodput 下降（SLO 违约增多）
+→ 这个最优点就是该模型的"生产并发"（写入 ADR）
+```
+
+## 5. 报告与归档
+
+```text
+每轮压测产出三件套：
+  1) report_c*.md（人读）
+  2) raw.csv（机器读，供回归对比）
+  3) 配置快照（引擎参数 + 负载参数，供复现）
+
+回归对比（第 2.23 篇）：
+  python bench/regress.py --baseline raw_base.csv --current raw_new.csv \
+    --max-regression 0.05
+```
+
+## 6. 验收清单
+
+```text
+□ 闭环/开环两种负载模式可用
+□ 输出含分位数（无均值-only 报告）
+□ goodput 按显式 SLO 计算并在报告声明
+□ goodput-并发曲线画出并找到最优点
+□ trace 回放路径可用（真实负载）
+□ 三件套归档（报告/CSV/配置快照）
+□ 同配置重跑两次，数字波动 < 10%（可复现性）
+```
+
+## 7. 常见陷阱
+
+| 陷阱 | 后果 |
+|---|---|
+| 负载生成器自己成为瓶颈 | 并发上不去，误判服务上限——监控客户端 CPU |
+| 非流式测 TTFT | 用总时长近似会高估——用流式或引擎指标 |
+| 不记 SLO 就报 goodput | 数字无意义——goodput 必须绑定 SLO |
+| 固定 prompt 压测 | 缓存命中虚高/前缀污染——用 trace 或分布采样 |
+| 单次运行 | 噪声大——三次取中位 |
+
+## 小结
+
+压测实验室产出两个东西：**最优工作点（并发/budget）**与**回归基线**。前者决定生产配置，后者守护每次变更——没有这两样，调优就是反复试错。
+
+## 参考资料
+
+- [可观测性与 SLO](/part3/observability-slo)｜[复现实验手册](/part4/reproduction-lab)｜[引擎测试体系](/part2/engine-testing)

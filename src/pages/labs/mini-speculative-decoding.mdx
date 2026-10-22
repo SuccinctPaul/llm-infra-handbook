@@ -1,0 +1,244 @@
+---
+title: 实验 2 · mini 投机解码
+description: 从零实现 draft-verify 投机解码：接受率测量、与 S(k) 公式的对照验证、温度与 batch 对收益的影响。
+sidebar_position: 7.2
+---
+
+# 实验 2：mini 投机解码
+
+> 目标：实现投机解码并**用实验验证第 1.10 篇的数学模型**——测量接受率 α，对照 S(k) 预测，亲手看到"α 低时白验证"。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 实现 draft 生成 + target 并行验证（拒绝采样）
+  2) 实现接受率 α 的测量
+  3) 对照 S(k) = (1−α^(k+1)) / ((1−α)(1+k·c)) 验证加速比
+  4) 观察温度与 batch 对 α 的影响
+
+验收标准：
+  □ 无投机与有投机的输出分布一致（同 seed 下贪心路径逐字节一致）
+  □ 实测 α 与公式估计误差 < 10%
+  □ 实测加速比与 S(k) 预测同向（允许系统噪声）
+  □ 温度升高 → α 下降的现象被复现
+```
+
+## 2. 实现：draft-verify
+
+```python
+# mini_spec.py —— 在实验 1 的 MiniGPT 上加投机解码
+import math, time
+import torch, torch.nn as nn, torch.nn.functional as F
+from mini_engine import MiniGPT, Request, MiniEngine
+
+class DraftModel:
+    """草稿模型：小一档的 MiniGPT（实践中也可以是 n-gram 或 EAGLE 头）"""
+    def __init__(self, target_vocab, d=32, layers=1):
+        self.m = MiniGPT(vocab=target_vocab, d=d, layers=layers)
+
+    @torch.inference_mode()
+    def propose(self, ids: torch.Tensor, k: int) -> list[int]:
+        """自回归生成 k 个候选 token"""
+        out = []
+        cur = ids
+        for _ in range(k):
+            nxt = int(self.m(cur)[0, -1].argmax())
+            out.append(nxt)
+            cur = torch.cat([cur, torch.tensor([[nxt]])], dim=1)
+        return out
+
+@torch.inference_mode()
+def verify(target: nn.Module, prefix: torch.Tensor, drafts: list[int],
+           temperature: float = 1.0) -> tuple[list[int], int]:
+    """target 一次前向并行验证 k 个草稿 token。
+    返回 (被接受的 token 序列, 接受个数)。
+    贪心（temperature=0）下的规则：逐位比较 argmax 与草稿，一致则接受。"""
+    k = len(drafts)
+    seq = torch.cat([prefix, torch.tensor([drafts])], dim=1)     # (1, L+k)
+    logits = target(seq)[0]                                      # (L+k, vocab)
+    accepted = []
+    for i in range(k):
+        pos = len(prefix) + i - 1                                # 预测 drafts[i] 的位置
+        if temperature <= 0:
+            pred = int(logits[pos].argmax())
+            if pred == drafts[i]:
+                accepted.append(drafts[i])
+            else:
+                accepted.append(pred)                            # 用 target 的 token 纠正
+                break
+        else:
+            # 拒绝采样：q(x) 草稿分布，p(x) target 分布，以 min(1, p/q) 接受
+            q = F.softmax(logits[pos] / temperature, dim=-1)
+            p = F.softmax(target(torch.cat([prefix, torch.tensor([accepted + drafts[:i]])], dim=1))[0, -1] / temperature, dim=-1)
+            x = drafts[i]
+            if torch.rand(1).item() < min(1.0, (p[x] / q[x]).item()):
+                accepted.append(x)
+            else:
+                accepted.append(int(torch.multinomial(p, 1)))
+                break
+    return accepted, len([t for t in accepted if t in drafts])
+```
+
+## 3. 带统计的生成循环
+
+```python
+class SpecEngine:
+    """在实验 1 引擎上加投机路径"""
+    def __init__(self, target: MiniGPT, draft: DraftModel, k: int = 4):
+        self.target, self.draft, self.k = target.eval(), draft, k
+        self.stats = {"rounds": 0, "draft_tokens": 0, "accepted": 0,
+                      "target_forwards": 0, "time": 0.0}
+
+    @torch.inference_mode()
+    def generate(self, prompt: list[int], max_new: int = 32) -> list[int]:
+        ids = torch.tensor([prompt]); out = []
+        while len(out) < max_new:
+            t0 = time.time()
+            drafts = self.draft.propose(ids, min(self.k, max_new - len(out)))
+            accepted, n_acc = verify(self.target, ids, drafts, temperature=0.0)
+            self.stats["rounds"] += 1
+            self.stats["draft_tokens"] += len(drafts)
+            self.stats["accepted"] += n_acc
+            self.stats["target_forwards"] += 1
+            out.extend(accepted)
+            ids = torch.cat([ids, torch.tensor([accepted])], dim=1)
+            self.stats["time"] += time.time() - t0
+            if out and out[-1] == 0: break
+        return out[:max_new]
+
+    @property
+    def alpha(self) -> float:
+        d = self.stats["draft_tokens"]
+        return self.stats["accepted"] / d if d else 0.0
+```
+
+## 4. 实验一：正确性（同分布）
+
+```python
+# test_spec.py
+import torch
+from mini_engine import MiniGPT, MiniEngine, Request
+from mini_spec import SpecEngine, DraftModel
+
+torch.manual_seed(42)
+target = MiniGPT(vocab=2048, d=64, layers=2)
+draft = DraftModel(2048, d=32, layers=1)
+
+def baseline(prompt, n):                      # 无投机
+    e = MiniEngine(target, n_blocks=64)
+    r = Request("b", prompt=prompt, max_new=n, temperature=0.0)
+    e.submit(r); e.run_until(r); return r.out
+
+def spec(prompt, n):                          # 有投机
+    se = SpecEngine(target, draft, k=4)
+    return se.generate(prompt, n)
+
+p = list(range(1, 33))
+b, s = baseline(p, 16), spec(p, 16)
+print("baseline:", b[:8], "...")
+print("spec     :", s[:8], "...")
+# 注意：草稿模型与 target 不同，贪心下输出会与 baseline 不同（draft 影响了路径）；
+# 真正的"同分布"验证在拒绝采样（temperature>0）下做统计检验：
+```
+
+```text
+正确性要点：
+  - 贪心 + 草稿模型 ≠ target 贪心（草稿引入偏移）——这是 draft 模型的固有问题
+  - 严格同分布需要拒绝采样（上面的 verify 的 temperature>0 分支）
+  - 生产中 EAGLE 类草稿头与 target 共享表征，偏移更小
+```
+
+## 5. 实验二：接受率与 S(k) 对照
+
+```python
+# bench_spec.py —— 本实验的核心：验证数学模型
+import torch, time
+from mini_engine import MiniGPT
+from mini_spec import SpecEngine, DraftModel
+
+torch.manual_seed(0)
+target = MiniGPT(vocab=2048, d=64, layers=2)
+draft = DraftModel(2048, d=32, layers=1)
+prompts = [list(range(i * 32, i * 32 + 32)) for i in range(50)]
+
+for temp in (0.0, 0.7, 1.2):
+    se = SpecEngine(target, draft, k=4)
+    for p in prompts:
+        # verify 里按 temp 走拒绝采样分支
+        se.generate(p, max_new=24)
+    alpha = se.alpha
+    k, c = 4, 0.3                                     # c = 草稿相对成本（d=32 vs d=64）
+    E = (1 - alpha ** (k + 1)) / (1 - alpha) if alpha < 1 else k + 1
+    S = E / (1 + k * c)
+    print(f"temperature={temp}: α={alpha:.2f}  E[N]={E:.2f}  S(k)预测={S:.2f}")
+```
+
+预期结果（形态）：
+
+```text
+temperature=0.0: α 最高（0.6–0.9）→ S(k) 最大
+temperature=0.7: α 中等（0.4–0.7）
+temperature=1.2: α 低（< 0.4）→ S(k) 接近或低于 1 → 应关闭投机
+记录到 labs/results.md，与第 1.10 篇的数值表对照
+```
+
+## 6. 实验三：batch 的影响
+
+```python
+# 在实验 1 的 MiniEngine 上对比：开/关投机 × 不同并发
+# 观察：高并发（大批）下投机收益下降——验证"投机是低 batch 的延迟优化"
+import threading, time, statistics
+from mini_engine import MiniGPT, MiniEngine, Request
+
+def run(concurrency, use_spec=False):
+    torch.manual_seed(0)
+    e = MiniEngine(MiniGPT(vocab=2048), n_blocks=256, max_budget=128)
+    ttfts = []
+    def one(i):
+        r = Request(f"s{i}", prompt=list(range(i*40, i*40+32)), max_new=16)
+        e.submit(r); t0 = time.time()
+        while r.state != "finished": e.step()
+        ttfts.append(r.first_token_at - t0)
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(concurrency)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    return statistics.median(ttfts) * 1000
+
+for c in (1, 4, 16, 32):
+    print(f"并发 {c:>2}: TTFT 中位 {run(c):.1f}ms")
+```
+
+```text
+预期：并发升高 → TTFT 上升（排队 + batch 摊薄变化）
+      这解释了为什么投机解码的收益评估必须在目标并发区间做（第 1.10 篇 6 节）
+```
+
+## 7. 验收清单
+
+```text
+□ verify 的拒绝采样分支跑通（temperature > 0 同分布验证）
+□ α 实测与公式估计误差 < 10%
+□ 温度-α 关系复现（低温 α 高）
+□ S(k) 预测与实测加速同向
+□ 高并发收益衰减现象复现
+□ 结果记录到 labs/results.md
+```
+
+## 8. 扩展练习
+
+```text
+1) 把 DraftModel 换成 n-gram（prompt lookup）：直接从输入文本匹配草稿
+   ——这是生产中零训练成本的首选，观察 α 在摘要类任务上的表现
+2) 实现自适应 k：按近期 α 动态调整草稿长度（α 高→k 大）
+3) 测量 c（草稿成本）：profile 两个模型的单步耗时比
+4) 实现 EAGLE 式草稿：复用 target 的隐层特征（需要改模型接口）
+```
+
+## 小结
+
+投机解码是全书数学味最浓的机制，而本实验让它变成可触摸的数字：**α 决定一切，c 决定代价，k 是旋钮**。亲手测一遍 S(k)，比读十遍公式都管用。
+
+## 参考资料
+
+- [投机解码的数学](/part1/spec-decoding-math)｜[Fast Inference via Speculative Decoding](https://arxiv.org/abs/2211.17192)

@@ -1,0 +1,118 @@
+---
+title: 延伸 · 多租户调度公平性算法
+description: 从 FIFO 到 DRF/加权公平/租户级 SLO 的调度算法谱系、饥饿防护、配额与抢占的交互。
+sidebar_position: 3.20
+---
+
+# 延伸：多租户调度公平性算法
+
+> 单租户优化是性能问题，多租户优化是公平性问题——而公平性最终也是性能问题（饥饿会以尾延迟的形式报复所有人）。
+
+## 1. 问题形式化
+
+
+> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+```text
+资源：token 预算、KV 块、并发槽、P/D 池容量
+租户：各有配额、优先级、SLO
+目标：在满足各租户 SLO 的前提下最大化整体 goodput
+约束：防饥饿、可预期、可解释
+```
+
+## 2. 算法谱系
+
+| 算法 | 机制 | 优点 | 缺陷 |
+|---|---|---|---|
+| FIFO | 先到先服务 | 简单、无状态 | 大租户饿死小租户 |
+| 优先级队列 | 按租户等级 | 满足分级 SLO | 低优先级饥饿 |
+| **加权公平队列（WFQ）** | 按配额权重分配预算份额 | 无饥饿、可预期 | 需维护每租户状态 |
+| **DRF（主导资源公平）** | 多维资源（token/显存/并发）按份额 | 多资源场景公平 | 实现复杂 |
+| 租户级 SLO 调度 | 以达标为目标动态分配 | 直接优化业务指标 | 需 SLO 度量闭环 |
+| 最大-最小公平 | 先满足所有人下限，再分剩余 | 保障底线 | 保守 |
+
+## 3. 预算分配的实现
+
+```text
+引擎内（step 级）：
+  每步预算 T 按租户权重切分：T_i = T × w_i / Σw
+  各租户内部再按 FIFO/lpm 排序
+  未用尽的份额可回收给公共池（提高利用率）或不可回收（保证隔离）
+网关层（准入）：
+  每租户独立的并发上限 + 队列（隔离故障域）
+  token 预算按 TPM 配额 + 突发容忍
+```
+
+```python
+def allocate_budget(total, weights, min_share=0.05):
+    """加权预算分配 + 底线保障（防小租户被零封）"""
+    n = len(weights)
+    base = {t: total * min_share for t in weights}          # 每租户底线
+    remaining = total - sum(base.values())
+    wsum = sum(weights.values())
+    for t, w in weights.items():
+        base[t] += remaining * w / wsum
+    return base
+
+print(allocate_budget(8192, {"tenant-a": 3, "tenant-b": 1}))
+# → 每租户至少 5% 预算，其余按 3:1 分配
+```
+
+## 4. 饥饿防护
+
+```text
+1) 老化（aging）：等待超时的请求提升优先级
+2) 底线份额：每租户最低预算/并发（上面代码的 min_share）
+3) lpm 的陷阱：最长前缀优先会让"无缓存命中"的请求长期排队
+   → 对策：lpm 只在大租户内部使用，或按租户分组后组内 lpm
+4) 监控：每租户的排队时间 P99（而非均值）——均值会掩盖饥饿
+```
+
+## 5. 配额与抢占的交互
+
+```text
+抢占选择受害者时的公平性考量：
+  - 优先抢占"最近加入的、低优先级的、配额使用率低的"请求
+  - 不可抢占正在服务的"高优先级交互请求"（会造成其 TTFT 违约）
+  - 抢占记录按租户归因（谁的流量导致了谁的重算）
+```
+
+## 6. 与计费和 SLO 的联动
+
+```text
+- 配额即商品：计费档位 → 配额/SLO 等级（第 3.14 篇）
+- 公平性指标进 SLA 报告：每租户的达标率、排队分位
+- 超售决策依赖公平性数据：超售比例 = f(租户错峰程度)
+```
+
+## 7. 观测指标
+
+```text
+# 每租户排队深度（饥饿的直接信号）
+sum by (tenant) (num_requests_waiting)
+
+# 每租户 goodput 占比 vs 配额占比（公平性的核心指标）
+sum by (tenant) (rate(request_success_total[5m]))
+/ ignoring(tenant) group_left sum(rate(request_success_total[5m]))
+
+# 每租户 TTFT P99（SLO 维度）
+histogram_quantile(0.99, sum by (tenant, le) (rate(time_to_first_token_seconds_bucket[5m])))
+```
+
+## 8. 检查清单
+
+```text
+□ 每租户有独立队列/并发上限（故障隔离）
+□ 预算分配有底线份额（防零封）
+□ 饥饿监控：排队 P99 按租户分桶 + 告警
+□ 抢占策略考虑优先级与公平性（非纯 FIFO）
+□ 公平性指标（实际份额 vs 配额）进看板
+□ 超售比例有数据依据（错峰统计）
+```
+
+## 小结
+
+多租户公平性不是"对每个人一样好"，而是"**按承诺分配、防饥饿、可解释**"。加权预算 + 底线份额 + 老化，是覆盖 90% 场景的最小集合；再往上才是 DRF 与 SLO 驱动的精细调度。
+
+## 参考资料
+
+- [DRF 论文](https://cs.stanford.edu/~matei/papers/2011/nsdi_drf.pdf)｜[第 13 章 多租户](/part3/gateway-routing-tenancy)｜[调度器深挖](/part2/scheduler-deep-dive)

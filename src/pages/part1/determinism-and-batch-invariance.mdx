@@ -1,0 +1,102 @@
+---
+title: 深挖 · 数值确定性与 Batch Invariance
+description: 为什么同一 prompt 输出会变：batch 组成、chunked prefill、归约顺序与 kernel 选择带来的非确定性，以及评测与回归的应对。
+sidebar_position: 1.18
+---
+
+# 深挖：数值确定性与 Batch Invariance
+
+> 生产中最常见的"诡异问题"之一：同一个 prompt、同一个 seed，两次结果不一样。这不是 bug，是浮点与调度的必然。
+
+## 1. 非确定性的四个来源
+
+| 来源 | 机制 | 影响 |
+|---|---|---|
+| **batch 组成** | 同请求在不同 batch 大小下，GEMM 的 tile/归约路径不同 | 输出分布漂移 |
+| **chunked prefill** | 长 prompt 被切块，注意力的部分和按块累加顺序不同 | TTFT 后的首个 token 即可不同 |
+| **kernel 选择** | 引擎按 shape 选不同 kernel/backend（FA、paged、split-KV） | 同输入不同路径 |
+| **原子操作与归约顺序** | GPU 原子加、树形归约的顺序不固定 | 末位比特差异，累积后放大 |
+
+## 2. 为什么 batch invariance 难
+
+```text
+理想：f(x; batch) = f(x) —— 结果与 batch 无关
+现实：GEMM 的数值结果依赖 M 维（batch/序列维）的 tile 划分；
+      split-K 归约顺序随并行度变化；FlashAttention 的分块随 query 长度变化。
+```
+
+后果分层：
+
+- **同一次服务内**：同 prompt 重放结果不同 → 用户感知"模型不稳定"；
+- **评测时**：同 prompt 两次评测分数不同 → 归因错误（把噪声当差异）；
+- **A/B 时**：两组的 batch 分布不同 → 组间差异里混入了数值噪声（见[评测闭环](/part4/eval-quality-loop)）。
+
+## 3. 调试方法
+
+```bash
+# 1) 固定 batch=1 复现：若 batch=1 下结果稳定，问题在批处理路径
+curl -s localhost:8000/v1/chat/completions -d '{"model":"m","messages":[...],"temperature":0,"seed":42}' 
+# 连续 10 次，比较输出是否逐字节一致
+
+# 2) 关闭 chunked prefill 复现：确认是否由切块累加顺序引起
+vllm serve <m> --enable-chunked-prefill=false   # 或调大 budget 使 prompt 不被切
+
+# 3) 固定 backend 复现：排除 kernel 自动选择
+#    （引擎提供指定 attention backend 的参数，以官方文档为准）
+
+# 4) 对比 FP32 累加路径：确认是否为 FP16/FP8 归约误差
+```
+
+```text
+判定树：
+batch=1 稳定 + batch>1 不稳定   → batch invariance 问题（预期内，非 bug）
+batch=1 也不稳定               → kernel/驱动/硬件问题（排查 Xid、ECC、版本）
+关 chunk 后稳定               → 切块累加顺序（可接受，需文档化）
+```
+
+## 4. 缓解与工程约定
+
+| 手段 | 代价 | 适用 |
+|---|---|---|
+| 固定 `seed` + `temperature=0` | 无 | 基线（但不保证跨 batch） |
+| 引擎确定性模式 | 吞吐略降 | 评测、回归、审计场景 |
+| 固定 batch 组成（同 ISA 同时评测） | 工程约束 | 评测流水线 |
+| 记录请求的 batch 上下文 | 存储成本 | 线上问题复现 |
+| 接受并文档化非确定性 | 无 | 大多数交互场景（用户本就重问） |
+
+**务实结论**：对交互式产品，非确定性通常无害甚至有益（重问得到新答案）；对**评测、回归、合规审计**，必须建立确定性流水线（固定 batch、固定 backend、或确定性模式）。
+
+## 5. 对缓存与投机的牵连
+
+- 前缀缓存命中 vs 重算：两条路径的数值可能不同 → **相同 prompt 命中缓存与未命中的输出可不同**（缓存键绑定策略版本后仍存在）；
+- 投机解码：draft 与 target 的 logits 比较必须在同一精度下；接受/拒绝的边界样本对数值极敏感（α 在边界附近波动属正常）；
+- 量化：不同精度路径（FP8 vs FP16）的差异会被上述效应放大。
+
+## 6. 评测流水线的确定性约定
+
+```text
+1) 评测容器固定引擎版本 + 驱动 + kernel 路径
+2) 固定 batch 组成（同 ISA 同时进同批，或 batch=1 逐条）
+3) temperature=0 + seed；记录实际使用的 backend 与是否命中缓存
+4) 同一 golden set 跑两遍，差异超过阈值即判定流水线不稳定（而非模型变化）
+5) 每次回归记录"非确定性预算"：两次运行的指标差应远小于待检测的变更效应
+```
+
+## 7. 检查清单
+
+```text
+□ 线上问题复现时记录 batch 上下文（并发、同批邻居）
+□ 评测流水线有确定性约定与自检（两遍差异阈值）
+□ A/B 设计的样本量计算考虑数值噪声（见评测闭环篇）
+□ 缓存命中与否的输出差异被量化（而非假设为零）
+□ 文档向使用者声明非确定性边界（SLA 不含"逐字节可复现"）
+```
+
+## 小结
+
+"同样输入同样输出"在推理系统里是**需要专门工程才能获得的属性**，不是默认属性。把非确定性当作一等公民管理——评测要确定性、线上可接受、文档要声明——比追求全局可复现更现实。
+
+## 参考资料
+
+- [Mind the Gap: Deterministic Inference 相关讨论（vLLM 文档）](https://docs.vllm.ai/)
+- [推理评测与质量闭环](/part4/eval-quality-loop)

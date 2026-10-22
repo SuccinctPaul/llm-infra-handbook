@@ -1,0 +1,115 @@
+---
+title: 模型部署规格速查表
+description: 从 1B 到 1T 模型的显存需求、卡型组合、并行策略与量化策略速查，附计算脚本。
+sidebar_position: 6.5
+---
+
+# 模型部署规格速查表
+
+> 回答最高频的工程问题："这个模型要几张卡？" 所有数字为 FP16/BF16 基线估算，量化后按比例缩放；精确值以模型卡与实测为准。
+
+## 1. 权重显存速查
+
+```text
+权重显存 = 参数量 × 每参数字节
+FP16/BF16 = 2 B/参数；FP8 = 1 B；INT4/AWQ ≈ 0.5 B；NVFP4 ≈ 0.5 B
+另需：KV Cache（见下）+ 激活峰值（第 2.17 篇）+ 框架开销（约 1–2GB）
+```
+
+| 模型规模 | FP16 权重 | FP8 | INT4 | 最小可行卡数（80GB） |
+|---|---|---|---|---|
+| 1B–3B | 2–6 GB | 1–3 GB | 0.5–1.5 GB | 1 |
+| 7B–8B | 14–16 GB | 7–8 GB | 3.5–4 GB | 1 |
+| 14B | 28 GB | 14 GB | 7 GB | 1（KV 受限） |
+| 32B | 64 GB | 32 GB | 16 GB | 1（紧张） |
+| 70B–72B | 140–144 GB | 70–72 GB | 35–36 GB | 2（FP16）/ 1（INT4，KV 紧张） |
+| 110B–120B | 220–240 GB | 110–120 GB | 55–60 GB | 4（FP8） |
+| 235B–256B（MoE） | 470–512 GB | 235–256 GB | 117–128 GB | 8（FP8） |
+| 405B（Dense） | 810 GB | 405 GB | 202 GB | 16（FP8）/ 8（INT4） |
+| 671B（MoE） | 1.34 TB | 671 GB | 335 GB | 16（FP8，含 KV 预算） |
+| 1T（MoE） | 2 TB | 1 TB | 500 GB | 32（FP8） |
+
+## 2. KV Cache 预算（决定并发）
+
+```text
+每 token KV = 2 × 层数 × KV头数 × 头维度 × 字节数
+查模型卡拿三个数：layers / num_key_value_heads / head_dim
+```
+
+| 模型 | 每 token KV（FP16） | 8k 上下文 × 32 并发 |
+|---|---|---|
+| Llama-3-8B（GQA，8 KV 头） | 约 128 KB | 约 32 GB |
+| Llama-3-70B（GQA） | 约 128 KB | 约 32 GB |
+| Qwen2.5-72B（GQA） | 约 128 KB | 约 32 GB |
+| DeepSeek-V3（MLA） | 约 70 KB（潜向量级） | 约 17 GB |
+| 70B + FP8 KV | 约 64 KB | 约 16 GB |
+
+规则：**KV 按 P90 上下文长度 × 目标并发估算**；峰值长度用于保护（超限拒绝/截断）。
+
+## 3. 卡型参考（2026 主流）
+
+| 卡型 | 显存 | 带宽 | 定位 |
+|---|---|---|---|
+| L40S / A10 | 48 / 24 GB | 中等 | 推理入门、小模型多副本 |
+| A100 | 80 GB | 2.0 TB/s | 上一代主力 |
+| H100 / H800 | 80 GB | 3.35 TB/s | 当前通用主力 |
+| H200 | 141 GB | 4.8 TB/s | 长上下文/KV 敏感 |
+| B200 / GB200 | 192 GB | 8 TB/s | 新一代、NVFP4、机架级 |
+| MI300X | 192 GB | 5.3 TB/s | AMD 路线 |
+| 昇腾 910B | 64 GB | 约 1.6 TB/s（口径以官方为准） | 国产化场景 |
+
+## 4. 并行策略速查
+
+| 场景 | 策略 |
+|---|---|
+| 权重 ≤ 单卡 80% | 单卡 + DP 副本 |
+| 权重 1–8 卡 | TP=2/4/8（NVLink 域内） |
+| Dense > 8 卡 | TP（域内）+ PP（跨机） |
+| MoE | DP-Attention + EP（专家分布） |
+| 超长序列 | + CP + FP8 KV |
+| 大规模混合流量 | + PD 分离 |
+
+## 5. 计算脚本
+
+```python
+def plan(params_b, dtype_bytes=2, kv_bytes_per_tok=128 * 1024,
+         avg_ctx=4096, concurrency=32, gpu_gib=80, kv_share=0.85):
+    """返回 (权重 GiB, 每副本 KV GiB, 最小卡数, 建议卡数)"""
+    weights_gib = params_b * 1e9 * dtype_bytes / 1024**3
+    kv_gib = kv_bytes_per_tok * avg_ctx * concurrency / 1024**3
+    # 卡数 = max(权重约束, 权重+KV 约束)
+    n_weight = -(-weights_gib // gpu_gib)              # 向上取整
+    n_total = -(-(weights_gib + kv_gib * kv_share) // gpu_gib)
+    n = max(int(n_weight), int(n_total))
+    return round(weights_gib), round(kv_gib), n
+
+for name, p, dt in [("7B-FP16", 7, 2), ("7B-INT4", 7, 0.5),
+                    ("72B-FP16", 72, 2), ("72B-FP8", 72, 1),
+                    ("671B-FP8", 671, 1)]:
+    w, kv, n = plan(p, dt)
+    print(f"{name:>10}: 权重 {w:>4} GiB, KV {kv:>4} GiB → {n} 卡")
+```
+
+## 6. 常见错误
+
+| 错误 | 后果 |
+|---|---|
+| 只算权重不算 KV | 上线即 OOM |
+| 按峰值上下文估 KV | 严重低估容量（应用 P90） |
+| 忽略激活峰值 | 长 prompt 场景 OOM（第 2.17 篇） |
+| MoE 按激活参数估显存 | 低估 10×+（显存由总参数决定） |
+| 忘记框架/通信缓冲开销 | 边界场景 OOM |
+
+## 7. 检查清单
+
+```text
+□ 从模型卡取三个数：总参数、层数、KV 头 × 头维度
+□ 权重按目标精度算；KV 按 P90 长度 × 目标并发算
+□ 激活与框架开销留 10–15% 余量
+□ MoE 单独确认专家放置（EP 度）
+□ 用第 4.11 篇方法压测验证（纸面是上限，实测是真值）
+```
+
+## 小结
+
+部署规格的本质是三笔账：**权重（按参数量×精度）、KV（按架构×长度×并发）、激活（按 chunk×batch）**。三笔账算清，卡数、并行策略与量化路线就自然浮现——剩下的只是压测确认。

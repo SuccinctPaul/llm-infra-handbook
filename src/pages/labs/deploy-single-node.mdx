@@ -1,0 +1,194 @@
+---
+title: 实验 4 · 单机部署实验
+description: 用 Docker Compose 一键部署 vLLM + Prometheus + Grafana，建立压测基线与四指标看板。
+sidebar_position: 7.4
+---
+
+# 实验 4：单机部署实验
+
+> 目标：半小时内把"模型 → 服务 → 监控 → 压测"的完整链路跑起来，得到第一份属于自己的基准数据。
+
+## 1. 环境与前置
+
+```bash
+# 前置：Docker + nvidia-container-toolkit + 至少一张 24GB+ GPU
+docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi
+
+# 目录
+mkdir -p deploy/single-node && cd deploy/single-node
+```
+
+## 2. Compose 栈（模型 + 监控）
+
+```yaml
+# docker-compose.yml
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    command: >
+      vllm serve Qwen/Qwen2.5-7B-Instruct
+      --gpu-memory-utilization 0.90
+      --max-num-seqs 32
+      --max-num-batched-tokens 8192
+      --served-model-name qwen2.5-7b
+    ports: ["8000:8000"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - grafana_data:/var/lib/grafana
+    ports: ["3000:3000"]
+
+volumes:
+  prom_data:
+  grafana_data:
+```
+
+```yaml
+# prometheus.yml
+global: {scrape_interval: 5s}
+scrape_configs:
+  - job_name: vllm
+    metrics_path: /metrics
+    static_configs: [{targets: ["vllm:8000"]}]
+  - job_name: prometheus
+    static_configs: [{targets: ["localhost:9090"]}]
+```
+
+```yaml
+# grafana/datasources/ds.yml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+```
+
+```bash
+docker compose up -d
+# 等待 healthy（首次拉镜像 + 下载权重，冷启动数分钟——正好观察第 2.11 篇）
+docker compose ps
+curl localhost:8000/v1/models
+```
+
+## 3. 看板（四指标最小集）
+
+```json
+{
+  "title": "推理服务最小看板",
+  "panels": [
+    {"title": "QPS / 在途 / 排队", "type": "timeseries",
+     "targets": [{"expr": "rate(vllm:request_success_total[1m])"},
+                 {"expr": "vllm:num_requests_running"},
+                 {"expr": "vllm:num_requests_waiting"}]},
+    {"title": "TTFT P50/P99", "type": "timeseries",
+     "targets": [{"expr": "histogram_quantile(0.5, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"},
+                 {"expr": "histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"}]},
+    {"title": "ITL P50/P99", "type": "timeseries",
+     "targets": [{"expr": "histogram_quantile(0.9, sum(rate(vllm:time_per_output_token_seconds_bucket[5m])) by (le))"}]},
+    {"title": "KV 使用率 / 抢占率", "type": "timeseries",
+     "targets": [{"expr": "vllm:gpu_cache_usage_perc"},
+                 {"expr": "rate(vllm:num_preemptions_total[5m])"}]}
+  ]
+}
+```
+
+```bash
+# 放入 grafana/dashboards/ 后重启 grafana；或直接在 UI 导入
+docker compose restart grafana
+# 访问 localhost:3000（admin/admin），确认四个面板有数据
+```
+
+## 4. 冒烟测试与基线
+
+```bash
+# 冒烟：单请求 + 流式 + 结构化输出
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5-7b","messages":[{"role":"user","content":"用一句话解释 PD 分离"}],"max_tokens":64}'
+
+curl -N localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5-7b","stream":true,"messages":[{"role":"user","content":"你好"}]}'
+
+# 基线压测（接入第 16 章口径：分位数 + 负载形态）
+python ../../bench/bench.py --url http://localhost:8000 \
+  --model qwen2.5-7b --concurrency 1 4 8 16 --isl 512 --osl 256 --prompts 200
+```
+
+## 5. 记录基线（labs/results.md）
+
+```markdown
+## 实验 4 基线（<日期>）
+硬件：<GPU 型号 × 数量> | 引擎：vLLM <版本> | 模型：Qwen2.5-7B-Instruct FP16
+配置：gpu-mem-util 0.90 / max-seqs 32 / budget 8192
+
+| 并发 | TTFT P50 | TTFT P99 | ITL P90 | 吞吐 tok/s | goodput(rps) | 抢占 |
+|---|---|---|---|---|---|---|
+| 1 | | | | | | |
+| 4 | | | | | | |
+| 8 | | | | | | |
+| 16 | | | | | | |
+
+观察：____（冷启动时长 / 首请求尖峰 / 其他）
+```
+
+## 6. 调优对照（可选，连接第 2.25 篇）
+
+```bash
+# A/B：budget 对 TTFT/ITL 的影响（一次只改一个变量）
+docker compose down
+# 改 command 中 --max-num-batched-tokens 2048 → up → 重跑压测 → 记录
+# 对比 2048 / 8192 两组的 TTFT P99 与 ITL P90
+```
+
+## 7. 验收清单
+
+```text
+□ docker compose up -d 一键起栈（模型 + Prometheus + Grafana）
+□ 冒烟三件套通过（普通/流式/结构化）
+□ 四个看板面板有数据
+□ 基线表填完（分位数 + goodput + 抢占）
+□ 冷启动时长记录（对接第 2.11 篇）
+□ （可选）完成 budget A/B 对照
+```
+
+## 8. 常见问题
+
+| 现象 | 处置 |
+|---|---|
+| 容器起不来 | `docker compose logs vllm`；常见是 GPU 驱动/toolkit 版本 |
+| 模型下载慢 | 预下载到本地卷挂载；或换镜像源 |
+| 看板无数据 | 检查 `vllm:8000/metrics` 可达；指标名随版本变化（以实际为准） |
+| 首请求特别慢 | 正常（JIT/graph 捕获）——这正是 warmup 存在的原因 |
+
+## 小结
+
+这个实验的价值不在"跑起来"，而在建立**属于你的硬件与版本的基线**。此后所有优化（第 4.8 篇的 P0→P3）都以这份基线为对照——没有基线的优化都是感觉。
+
+## 参考资料
+
+- [第 22 章 从零搭建](/part4/build-from-scratch)｜[可观测性](/part3/observability-slo)｜[单卡调优](/part2/single-gpu-tuning)

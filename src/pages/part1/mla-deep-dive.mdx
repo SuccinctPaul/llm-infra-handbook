@@ -1,0 +1,119 @@
+---
+title: 深挖 · MLA 与矩阵吸收
+description: MLA 的潜向量结构、解耦 RoPE、推理时的矩阵吸收（matrix absorption）数学、与 GQA 的计算-显存对比。
+sidebar_position: 1.14
+---
+
+# 深挖：MLA 与矩阵吸收
+
+> MLA 的价值一半在"少存 KV"，另一半在推理时能把投影矩阵吸收掉——后者决定了它为什么能在高并发 decode 下反而更快。
+
+## 1. 结构回顾：三路投影 + 潜向量
+
+```text
+标准 MHA：cache K、V（每 token 每层 2 × d_model 字节量级）
+MLA：
+  c_t = W_DKV · h_t                      （低秩潜向量，d_c 维，如 512）
+  k_nope = W_UK · c_t                    （内容的 K）
+  v     = W_UV · c_t                    （内容的 V）
+  k_rope = RoPE(W_KR · h_t)              （解耦的位置 K，单独一路，d_R 维，如 64）
+
+cache 只存：c_t（512）+ k_rope（64）     ← 对比 MHA 的 K+V，缩小一个量级
+```
+
+## 2. 矩阵吸收：推理效率的关键
+
+问题：decode 每步需要 `q · K` 与 `p · V`。若按朴素实现，要先由 `c_t` 算出完整 `k_nope`（512 → 128×头数），再与 q 点积——**每步多一次大矩阵乘**。
+
+**吸收（absorption）**把两步合成一步：
+
+```text
+q · k_nope = (W_UQ q)^T (W_UK c_t) = q^T (W_UQ^T W_UK) c_t
+                          └────────────┘
+                    预计算一次：W_UKA = W_UQ^T W_UK   （d_q × d_c）
+```
+
+于是 decode 每步：
+
+```text
+score = q^T · (W_UKA · c_t)      ← q 与潜向量直接交互，无需重构完整 K
+```
+
+计算量对比（每 token 每头，忽略 RoPE 项）：
+
+| 方案 | 每步计算 | 每步读取的 cache |
+|---|---|---|
+| MHA | q·K（d_q × d_k） | K+V 全量 |
+| GQA | q·K（d_q × d_k，共享头） | K+V 减半 |
+| **MLA（吸收后）** | **q·(W_UKA·c_t)（d_q × d_c）** | **仅 c_t（d_c 维）** |
+
+`d_c`（潜向量维度）远小于 MHA 的 `d_k`，因此 **MLA 同时减少"每步计算"与"每步读取"**——这是它在 decode 阶段（memory-bound）收益显著的原因。
+
+## 3. 两种吸收方向
+
+```text
+吸收进 Q 侧（常用）：W_UKA = W_UQ^T W_UK，q 侧一次性预计算
+吸收进 K 侧：等价变形，适用于某些 kernel 布局（Q 很长而 cache 要复用更多次时）
+
+选择依据：d_q × d_c 与 d_k × d_c 的乘积大小；以及 kernel 对连续访存的偏好
+```
+
+## 4. 显存与并发
+
+```text
+每 token 每层 KV 字节（近似，FP16）：
+  MHA（Llama-3 405B 级）：128+ B
+  GQA（Llama-3 8B 级）：约 64 B 量级
+  MLA（DeepSeek-V3 级）：约 8.5 B 量级（公开数据，实际以技术报告为准）
+```
+
+后果：同显存下 MLA 的**并发上限高出一个量级**——DeepSeek 服务高并发的核心架构红利之一。
+
+## 5. 质量与硬件的平衡
+
+- MLA 用低秩压缩换显存，但**训练时就是潜向量**（非事后近似），因此质量不劣于 GQA（公开基准）；
+- 代价：kernel 更复杂（潜向量 + RoPE 两路、吸收矩阵的特化实现），对 backend 要求高（见[引擎后端兼容矩阵](/part2/backend-compatibility)）；
+- 量化：潜向量可用 FP8 进一步压缩，但 RoPE 项通常保持高精度。
+
+## 6. 实现要点
+
+```python
+# 伪码：MLA decode 一步（吸收进 Q 侧）
+# 预计算（加载模型时一次）：W_UKA = W_UQ.T @ W_UK    # (d_q, d_c)
+
+def mla_decode_step(q, c_t, k_rope, q_rope, W_UKA, W_UV):
+    # 1) 内容分数：q 与潜向量直接交互（吸收后）
+    score_nope = q @ (W_UKA @ c_t)          # 或 q @ W_UKA @ c_t，按布局选择
+    # 2) 位置分数：走解耦 RoPE 一路（d_R 维，单独计算）
+    score_rope = q_rope @ k_rope
+    # 3) 合并两路分数 → softmax
+    attn = softmax(score_nope + score_rope)
+    # 4) 值侧同样可吸收：out = attn @ (W_UV @ c_t) 或预计算吸收
+    out = attn @ (W_UV @ c_t)
+    return out
+```
+
+工程注意：
+
+1. **两路分数必须分别计算再相加**——RoPE 项不能进潜空间（会破坏低秩）；
+2. 吸收矩阵是**权重派生量**，权重热更新后必须重算（第 4.10 篇的版本绑定）；
+3. 前缀缓存只存 `c_t` 与 `k_rope`——缓存键仍按 token 哈希，但**块内存布局与 GQA 不同**，跨架构复用需重排（第 23 章开放问题）。
+
+## 7. 选型对照
+
+| 需求 | 推荐 |
+|---|---|
+| 显存紧张 / 高并发 decode | MLA（若模型原生支持） |
+| 生态兼容优先 | GQA（kernel 覆盖最广） |
+| 端侧/CPU | MQA/GQA + 量化 |
+| 长上下文 + 高吞吐 | MLA + 稀疏注意力（NSA/DSA 类）叠加 |
+
+## 小结
+
+MLA 的真正杀手锏不是"KV 小"，而是**吸收矩阵让 decode 的每步计算与每步读取同时下降**。理解这一点，才能解释为什么 DeepSeek 类模型能在相同硬件上撑起更高并发。
+
+## 参考资料
+
+- [DeepSeek-V2 Technical Report（MLA 原始论文）](https://arxiv.org/abs/2405.04434)
+- [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+- [深挖 · 注意力机制与位置编码](/part1/attention-and-rope-deep-dive)

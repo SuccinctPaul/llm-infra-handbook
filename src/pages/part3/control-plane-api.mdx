@@ -1,0 +1,149 @@
+---
+title: 延伸 · 管理面 API 设计
+description: MaaS 平台控制面 API：模型注册、部署声明、扩缩容、配置与配额的 RESTful 设计与幂等语义。
+sidebar_position: 3.23
+---
+
+# 延伸：管理面 API 设计
+
+> 数据面 API（OpenAI 兼容）服务客户端，管理面 API 服务平台运营者。本篇设计后者的契约。
+
+## 1. 两层 API 的分离
+
+| 维度 | 数据面 | 管理面 |
+|---|---|---|
+| 使用者 | 应用开发者 | 平台运营/SRE/租户管理员 |
+| 特征 | 高频、低延迟、无状态 | 低频、强一致、有副作用 |
+| 协议 | OpenAI 兼容 HTTP + SSE | REST（JSON）+ 审计 |
+| 版本 | /v1 稳定承诺 | /admin/v1，可演进 |
+
+原则：**管理面变更必须可审计、可回滚、可预览**；数据面追求薄与快。
+
+## 2. 核心资源
+
+```text
+/models/{name}          模型注册（权重来源、规格、能力）
+/deployments/{id}       部署声明（引擎、并行度、副本、池）
+/adapters/{id}          LoRA 适配器（base 绑定、rank、租户）
+/routes/{id}            路由策略（级联规则、亲和、权重）
+/tenants/{id}           租户（配额、SLO 级、API Key）
+/quotas/{tenant}        配额（TPM/RPM/并发）
+/scaling/policies       扩缩策略（指标、上下限、冷却）
+/configs/{key}          平台配置（分级、带版本）
+/events                 审计事件流
+```
+
+## 3. 设计原则
+
+```text
+1) 声明式优先：提交期望状态（deployment spec），平台负责调和（reconcile）
+   —— 与 K8s CRD 同构，天然幂等、可 diff、可回滚
+2) 幂等：所有写操作带 Idempotency-Key；重试不产生重复副作用
+3) 乐观并发：resource version / ETag，防止并发覆盖
+4) 预览（dry-run）：返回将产生的变更清单而不执行
+5) 审计：每个写操作记录 actor、时间、前后状态 diff
+```
+
+## 4. 部署声明示例
+
+```json
+{
+  "apiVersion": "admin/v1",
+  "kind": "Deployment",
+  "metadata": {"name": "qwen72b-prod", "tenant": "platform"},
+  "spec": {
+    "model": "Qwen/Qwen2.5-72B-Instruct",
+    "engine": "vllm",
+    "engineVersion": "0.32.0",
+    "parallelism": {"tensor": 8, "expert": 0},
+    "replicas": 4,
+    "pool": "decode",
+    "resources": {"gpu": "H100", "count": 8},
+    "slo": {"ttftP99Ms": 2000, "itlP90Ms": 30},
+    "scaling": {"min": 2, "max": 12, "metric": "queue_depth", "target": 4},
+    "kvCache": {"offload": "lmcache", "remote": "redis://kv:6379", "ttlHours": 24},
+    "rollout": {"strategy": "canary", "canaryPercent": 10, "autoRollback": true}
+  }
+}
+```
+
+```bash
+# 声明式操作（幂等）
+curl -X PUT /admin/v1/deployments/qwen72b-prod \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Content-Type: application/json" -d @deployment.json
+
+# 预览变更（dry-run）
+curl -X PUT "/admin/v1/deployments/qwen72b-prod?dryRun=true" -d @deployment.json
+# → {"changes": [{"path": "spec.replicas", "from": 4, "to": 6}, ...]}
+
+# 查询状态（调和结果）
+curl /admin/v1/deployments/qwen72b-prod
+# → {"status": {"readyReplicas": 4, "conditions": [...]}}
+```
+
+## 5. 关键操作的语义
+
+| 操作 | 语义 | 注意事项 |
+|---|---|---|
+| 创建部署 | 声明期望状态，异步调和 | 返回 `status.phase: Progressing` |
+| 更新副本数 | 调和目标 | 排水（drain）策略可配 |
+| 模型热更新 | 版本切换 + 缓存失效 | 必须 flush KV + 重建 graph |
+| 扩容 | 预热（镜像/权重）→ ready → 接入 | 冷启动预算内完成（第 2.11 篇） |
+| 缩容 | 摘流量 → drain → 回收 | 优雅停机（第 3.19 篇） |
+| 回滚 | 回到上一 resourceVersion | 版本向量需完整（第 4.10 篇） |
+
+## 6. 配额与租户 API
+
+```json
+{
+  "tenant": "acme",
+  "quotits": {
+    "tpm": 2000000,
+    "rpm": 600,
+    "maxConcurrency": 64,
+    "models": ["qwen2.5-72b", "qwen2.5-7b"]
+  },
+  "sloTier": "gold",
+  "billing": {"plan": "commit-1y", "cacheDiscount": 0.5}
+}
+```
+
+配额变更必须**即时生效且有界延迟**（秒级），并记录审计；欠费降级路径见[计量计费](/part3/metering-billing)。
+
+## 7. 事件与审计
+
+```json
+{
+  "ts": "2026-10-22T00:30:00Z",
+  "actor": "ops@platform",
+  "action": "deployment.update",
+  "resource": "deployments/qwen72b-prod",
+  "diff": [{"path": "spec.replicas", "from": 4, "to": 6}],
+  "idempotencyKey": "uuid",
+  "result": "applied"
+}
+```
+
+审计流的价值不仅在合规，更在**事故复盘的时间线重建**（第 3.21 篇"第一嫌疑原则"依赖它）。
+
+## 8. 检查清单
+
+```text
+□ 管理面与数据面分离（不同入口、不同版本策略）
+□ 声明式 API + 异步调和（状态可查询）
+□ 幂等键 + 乐观并发（安全重试与并发控制）
+□ dry-run 预览（变更前可见后果）
+□ 模型热更新流程包含缓存失效与 graph 重建
+□ 扩缩容走预热通道，缩容走排水通道
+□ 审计事件流完整（actor/diff/结果）
+□ 配额变更秒级生效 + 降级路径
+```
+
+## 小结
+
+管理面 API 的设计目标是"**让平台运营像管理基础设施而非管理脚本**"：声明式、幂等、可预览、可审计。这四条做到，扩容、发布、回滚都能从"手工艺术"变成"可重复工程"。
+
+## 参考资料
+
+- [Kubernetes API 约定](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md)｜[模型发布灰度](/part4/model-release-canary)

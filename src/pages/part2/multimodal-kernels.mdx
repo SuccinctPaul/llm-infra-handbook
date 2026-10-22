@@ -1,0 +1,119 @@
+---
+title: 深挖 · 多模态 Kernel 与预处理
+description: ViT 计算特征、patch embedding 与动态分辨率、视觉 token 合并、encoder 批处理与显存管理。
+sidebar_position: 2.19
+---
+
+# 深挖：多模态 Kernel 与预处理
+
+> [多模态推理服务](/part3/multimodal-serving)讲平台架构；本篇下沉到计算层：视觉编码器在算什么、贵在哪、怎么省。
+
+## 1. 视觉编码器的计算形态
+
+```text
+图像 → Patch Embedding（切 patch + 线性投影）→ Transformer Encoder（ViT）→ Projector → LLM 隐空间
+```
+
+计算特征：
+
+| 阶段 | 形态 | 瓶颈 |
+|---|---|---|
+| Patch 预处理 | CPU/GPU 混合（resize、normalize、切 patch） | CPU 侧，高 QPS 下显著 |
+| ViT Encoder | 标准 Transformer 前向（无 KV Cache） | compute-bound，可大批 |
+| Projector | 小 MLP/线性 | 轻 |
+
+关键：**ViT 是"纯前向、无状态、可缓存"的计算**——这决定了它适合独立部署与跨实例复用（encoder cache）。
+
+## 2. 视觉 token 的账本
+
+```text
+token 数 = (H / patch) × (W / patch) / merge_ratio
+例：1024×1024，patch=14，merge=4 → ≈ 1331 token（合并后）
+```
+
+控制旋钮：
+
+| 旋钮 | 效果 | 风险 |
+|---|---|---|
+| 最大分辨率 | token 数平方级下降 | 小字/细节丢失 |
+| 动态分辨率 | 按内容调整 | 缓存键不稳定（参数须固定） |
+| token 合并（pixel shuffle/pooling） | 2–4× token 削减 | 细粒度任务（OCR）掉点 |
+| 每请求图像数上限 | 显存与 TTFT 可控 | 多图任务受限 |
+
+## 3. 预处理的工程陷阱
+
+```text
+1) resize/crop 参数不一致 → 同一图像两次请求的 token 不同 → encoder 缓存键失效
+   对策：参数版本化并纳入缓存键
+2) CPU 预处理阻塞事件循环 → 网关延迟毛刺（第 3.13 篇）
+   对策：预处理独立线程池/进程；批量预处理
+3) 图像解码（JPEG/PNG）CPU 密集 → 大规模流量下是隐藏瓶颈
+   对策：GPU 解码（NvJPEG/DVPP）或限制分辨率
+4) 多图请求的 batch 形状不齐 → padding 浪费
+   对策：按图像数分桶
+```
+
+## 4. Encoder 批处理与缓存
+
+```text
+批处理：ViT 是算力密集 + 无状态 → 大批量吞吐最优（与 decode 诉求相反 → EPD 分离的动机）
+缓存：同一图像的 ViT 输出可跨请求、跨实例复用
+  键 = hash(图像字节 + 预处理参数版本 + 模型版本)
+  层级：L0 显存（热图像）→ L1/L2 外置（SGLang Encoder Global Cache Manager 一类实现）
+```
+
+## 5. 显存管理
+
+```text
+视觉 token 同样占 KV（每层每 token）
+峰值场景：多图 × 高分辨率 → KV 池被迅速吃满 → 触发抢占（第 2.17 篇）
+对策：
+  1) --limit-mm-per-prompt 限制每请求图像数
+  2) 分辨率上限 + token 合并
+  3) 多模态请求独立池（与文本流量隔离）
+  4) encoder 输出缓存减少重复 ViT（但不减少 KV）
+```
+
+## 6. 与文本前栈的接口
+
+```text
+模板占位符：<image> → 展开为 N 个视觉 token（N 由预处理决定）
+顺序：图像 token 在序列中的位置影响注意力与缓存前缀
+  多轮对话中图像只在首轮出现 → 前缀包含图像 token → 后续轮次仍可命中
+  （前提：图像 token 数在轮次间不变 —— 动态分辨率会破坏这一点）
+```
+
+## 7. 实测清单
+
+```bash
+# 1) 视觉 token 数与图像规格的关系（校准账本）
+python -c "from transformers import AutoProcessor; p=AutoProcessor.from_pretrained('Qwen/Qwen2.5-VL-7B-Instruct'); print(len(p([Image.open('x.jpg')])['input_ids'][0]))"
+
+# 2) ViT 单独吞吐（剥离 LLM 后的 encoder 容量）
+# 3) 缓存命中对 TTFT 的边际（固定图像，重复请求对比）
+```
+
+```text
+记录：图像规格分布、视觉 token 分布、ViT 吞吐（img/s）、
+     encoder 缓存命中率、多模态请求的 TTFT/ITL 分桶
+```
+
+## 8. 检查清单
+
+```text
+□ 预处理参数版本化（缓存键的一部分）
+□ CPU 预处理不阻塞主循环（线程池/进程隔离）
+□ 每请求图像数与分辨率上限强制生效
+□ encoder 缓存启用（重复图像流量大的场景）
+□ 多模态流量独立池或隔离策略
+□ 多轮对话中图像 token 数稳定（避免动态分辨率破坏前缀）
+□ 视觉 token 账本纳入容量规划
+```
+
+## 小结
+
+多模态的成本主体是"视觉 token 化"：一次高分辨率图像可能等价于数千 token 的 prompt。工程上的杠杆按性价比排序：**限制输入规格 → token 合并 → encoder 缓存 → EPD 分离**——和文本侧"先缓存后架构"的顺序逻辑一致。
+
+## 参考资料
+
+- [Qwen2.5-VL 技术报告](https://arxiv.org/abs/2502.13923)｜[多模态推理服务](/part3/multimodal-serving)

@@ -1,0 +1,100 @@
+---
+title: 前沿 · 2026 前沿追踪
+description: 2026 年推理生态的关键变化：引擎版本与格局、Dynamo/llm-d 生产化、EAGLE-3 与 NVFP4、缓存即计费、端侧崛起。
+sidebar_position: 4.14
+---
+
+# 前沿 · 2026 前沿追踪
+
+> 本篇记录 2026 年（截至 Q4）推理生态的关键变化，作为全书其余章节的"时效补丁"。版本与数字以各项目官方信息为准，每季度复审。
+
+## 1. 引擎格局：双寡头 + 编排层
+
+
+> **版本**：文中涉及的引擎 flag、配置字段与默认行为随版本变化，以官方文档为准（引用快照：2026-10）。
+| 项目 | 状态（2026-10） | 要点 |
+|---|---|---|
+| vLLM | v0.32.x | 事实标准；day-0 新模型支持；V1 架构成熟；decode-CP、fused kernel |
+| SGLang | v0.5.x | RadixAttention 内核 + HiCache；RL rollout 生态；400k+ GPU 部署（公开口径） |
+| TensorRT-LLM | v1.2.x | NVIDIA 栈性能上限；NVFP4/FP8；Wide-EP；KV 压缩 |
+| **Dynamo** | v1.5.x（1.0 GA @ GTC 2026） | 编排层：PD 分离 + KV 感知路由 + 分层卸载；公开数据：16×B200 上 KV 感知路由 + 亲和 + 卸载带来最高 8× 用户数、TTFT −85% |
+| llm-d | v0.10.x | K8s 原生：分级前缀缓存 + 全局 KV 索引 + Wide-EP；公开数据：GPT-OSS on B200 PD 分离 tokens/s +70% |
+| TGI | **已归档** | 2025-12 维护模式，2026-03 仓库只读——新项目不要再选 |
+
+## 2. 技术主线：状态管理成为竞争焦点
+
+```text
+2024–2025：kernel 与调度优化（PagedAttention/continuous batching/chunked prefill）
+2026：状态管理（KV 路由、跨实例复用、分层卸载）成为区分度
+  - Ray Serve 把 KV 感知路由做成 Serve LLM 特性（token 感知入口 + KV 生命周期广播）
+  - Dynamo/llm-d/Mooncake 把缓存从引擎内部能力提升为平台能力
+  - 结论（第 14 篇的判断被验证）：KV Cache 是一等公民，且正在"上移"到编排层
+```
+
+## 3. 投机解码进入生产默认
+
+- EAGLE-3 成为 Blackwell 上的生产默认（基于 target 隐层特征训练 draft head，通用对话 α 约 0.6–0.8）；
+- 出现**自适应投机**：按系统负载调整投机宽度（负载高时收窄）；
+- 工程结论不变：**先测 α 再开**（第 1.10 篇），α < 0.55 时高并发下净负。
+
+## 4. 精度：FP4 落地
+
+- NVFP4 在 TensorRT-LLM/SGLang 达到生产可用；FP8 仍是 KV 与注意力的主力；
+- MoE 组件级量化成为常态（专家 FP4/NVFP4 + attention/dense FP8）；
+- Blackwell 上的成本差距被公开量化：某 120B 模型在 GB200 NVL72 + Dynamo 的每 M token 成本约为 H100 + vLLM 的 1/7（第三方测量口径）——**硬件代际 × 编排优化的复合差距**。
+
+## 5. 缓存即计费（商业侧）
+
+- OpenAI/Anthropic/Google 都把 cached-token 定价做成产品特性（前缀命中折扣）；
+- 含义：**缓存命中率从技术指标变成收入指标**（第 3.14 篇三价口径的行业验证）；
+- 自建平台的计费必须支持 cached_tokens 口径，否则商业上吃亏。
+
+## 6. 端侧与本地推理崛起
+
+- Apple MLX 生态快速成熟（缓存正确性、结构化输出、ANE 执行、投机解码）；
+- llama.cpp/Ollama 继续主导桌面；MLC-LLM 覆盖移动/浏览器；
+- MLPerf Inference v5.1 新增小 LLM 基准（Llama 3.1 8B，面向边缘）；
+- 对云侧的含义：**端云协同**（端侧预处理/摘要 + 云端大模型）成为新架构模式。
+
+## 7. 硬件与内核
+
+- Blackwell 代（B200/GB200/GB300 NVL72）成为大规模训练推理主力；NVFP4/MXFP4、CuTe DSL、TMA 普及；
+- ROCm 生态追赶（MI 系列的 serving、FP8 blockscale、稀疏注意力 kernel）；
+- 国产卡生态继续演进（适配测评为参照，见第 11 章开放问题）。
+
+## 8. 仍未解决的开放问题（2026 版）
+
+```text
+1) 吞吐-延迟差距在长上下文下继续扩大（chunked prefill 不减少总计算）
+2) MoE 负载不均限制 EP 扩展效率；训练-推理一致性仍在成熟
+3) 多租户 × 异构工作负载（chat+RAG+agent+batch）的严格 SLO 调度
+4) KV 语义标准化（跨引擎布局不一致）——复用仍受引擎私有布局限制
+5) 线性/混合架构（GDN/KDA 类）的引擎支持与缓存语义（见混合线性注意力篇）
+```
+
+## 9. 对本手册的影响（各章时效提示）
+
+| 章节 | 2026 更新 |
+|---|---|
+| 引擎选型（第 18 篇） | TGI 归档；Dynamo/llm-d 进入候选 |
+| 投机解码（第 1.10 篇） | EAGLE-3 + 自适应宽度；先测 α 原则不变 |
+| 量化（第 6 篇） | NVFP4 生产化；组件级量化 |
+| KV 基础设施（第 14 篇） | 缓存"上移"到编排层；缓存即计费 |
+| 计费（第 3.14 篇） | cached_tokens 口径必备 |
+| 端侧 | 新增端云协同场景（MLX/llama.cpp） |
+
+## 10. 追踪机制
+
+```text
+- 每季度复审本篇：版本号、公开数据、项目状态
+- 信息源：各项目 release notes / 官方博客 / arXiv / MLPerf 结果
+- 纪律：公开数字必须记录口径（SLO/硬件/负载），不可比的不入库
+```
+
+## 小结
+
+2026 年的推理生态可以用一句话概括：**kernel 竞争让位于状态竞争**。KV 的路由、复用与分层从引擎细节变成平台核心能力，而缓存命中率同时成为技术指标与商业指标——这正是本书把"KVCache 一等公民"作为主线的原因。
+
+## 参考资料
+
+- [vLLM 博客](https://blog.vllm.ai/)｜[Dynamo](https://github.com/ai-dynamo/dynamo)｜[llm-d](https://github.com/llm-d/llm-d)｜[KVCache.AI](https://www.kvcache.ai/blog)

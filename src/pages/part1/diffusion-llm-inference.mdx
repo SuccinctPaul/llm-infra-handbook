@@ -1,0 +1,173 @@
+---
+title: 深挖 · 扩散语言模型（dLLM）推理
+description: 掩码扩散语言模型的生成机制、并行解码的系统代价、加速方法谱系与生产落地的边界条件。
+sidebar_position: 1.12
+---
+
+# 深挖：扩散语言模型（dLLM）推理
+
+> 回答一个新问题：当模型不再逐 token 生成、改为并行去噪时，前六章建立的那套推理系统假设，哪些会失效？
+
+## 问题定义
+
+自回归（AR）生成有一条硬约束：token `t+1` 的条件分布依赖 token `t`，这条链无法并行展开。本书前六章的全部设计都建立在它之上——KV Cache 必须随序列增长、decode 是带宽瓶颈、batch 是唯一的吞吐杠杆、投机解码是唯一能并行验证的路径。
+
+掩码扩散语言模型（masked diffusion LLM，下称 dLLM）换掉了这条约束。模型从"响应位全部是 mask"开始，反复迭代：一次前向预测所有被 mask 的位置，再把其中一部分低置信度的预测重新 mask 掉，直到全部确定。因为一步可以同时确定多个位置，生成过程从"串行 N 步"变成"并行 T 步"，且 T 通常远小于 N。
+
+这带来的不是一次性能优化，而是一次**范式切换**：
+
+| 维度 | 自回归（AR） | 掩码扩散（dLLM） |
+|---|---|---|
+| 生成的基本单位 | 1 个 token / 步 | 一次前向确定多个位置 |
+| 步数 | 约等于输出长度 N | T ≪ N，典型为输出长度的固定比例 |
+| KV Cache 语义 | 只追加，不失效 | 响应段的 KV 每步被改写，需要重算或缓存 |
+| 注意力方向 | 因果掩码 | 双向（可看全序列，包括待解码部分） |
+| 采样控制 | 温度 / top-k / top-p 作用在下一步分布 | 阈值解码控制"这一步提交几个位置" |
+| 投机解码 | 有成熟方案（EAGLE / MTP） | 不直接适用，替代方案是减少去噪步数 |
+| 批处理 | 序列长度不同也能混批 | 去噪进度必须对齐，否则步数被最慢序列拖住 |
+
+## 原理与推导
+
+### 1. 采样过程
+
+LLaDA 的采样流程是这条路线的事实标准：响应初始全部被 mask，每一步做一次全序列前向，对被 mask 的位置给出预测分布，然后按采样策略与置信度阈值决定哪些位置"定稿"（不可再改）、哪些位置保留为候选并继续迭代。
+
+```text
+t = T      响应全 mask
+t = T-1    前向 → 得到每个 masked 位置的预测 → 高置信度位置定稿，其余重新 mask
+t = T-2    前向 → 定稿更多位置
+  ...      定稿 + 重新 mask 的位置总数递减
+t = 0      全部定稿，输出
+```
+
+关键点：**定稿是单向的**。一个位置一旦被提交，它的 KV 就稳定了；未定稿的位置每一步都会被重算。这就是 dLLM 的核心成本来源——它把 AR 的"串行依赖"换成了"反复重算"。
+
+### 2. 阈值解码与步数-质量权衡
+
+朴素实现每步只提交置信度最高的一个位置（等价于 AR 的行为），并行度为零。实际系统用**阈值解码**：设阈值 `τ`，每步提交所有置信度大于 `τ` 的位置。
+
+- `τ` 越大 → 每步提交越少 → 步数多 → 质量高、延迟大；
+- `τ` 越小 → 每步提交越多 → 步数少 → 质量下降（并行提交本身就是一种近似）。
+
+LLaDA2.0 的公开实验统一采用 `τ = 0.95` 的阈值解码器作为对照配置。LLaDA2.1 进一步把它拆成两条通路：M2T（mask-to-token，提交新位置）与 T2T（token-to-token，对已定稿位置做微调），并提供两个档位——S Mode 降低 M2T 阈值、靠 T2T 兜底质量，Q Mode 用保守阈值换准确率。
+
+**判据**：阈值与步数是同一个旋钮的两端。生产上不要照抄论文的 `τ`，必须在自己的评测集上扫 `τ` 与步数的曲线，选"步数减少带来的收益 > 质量损失"的点。口径见[延伸 · 推理评测与质量闭环](/part4/eval-quality-loop)。
+
+### 3. 步数与吞吐的关系
+
+设输出长度 N、固定去噪步数 T，则：
+
+```text
+并行度        = N / T                      每个位置平均被提交的次数（>1）
+等效前向次数  = T                          与输出长度无关的固定开销
+理论吞吐上限  ≈ N / (T × 单步耗时)
+```
+
+与 AR 对比：AR 的前向次数等于 N，每步都要读全部权重和 KV。dLLM 的前向次数只有 T，但每步的序列更长（双向注意力覆盖全序列），计算量更大。**dLLM 省的是"步数"，不是"计算"**——单步更贵，所以净收益取决于 T 与单步代价的比值。
+
+## 系统影响：六个断裂点
+
+这是本篇最实际的部分。dLLM 上，以下六个 AR 时代成立的机制需要重新设计。
+
+### 1. KV Cache 的"只追加"假设失效
+
+AR 的 KV Cache 写一次、读很多次。dLLM 的响应段每一步都被改写，未定稿位置的 KV 必须重算。已定稿前缀的 KV 可以保留，但每次迭代仍要在其上重新前向全序列。
+
+因此 dLLM 的 KV 管理问题从"怎么省显存"变成"**怎么少算**"——所有加速方法本质上都在回答同一个问题。
+
+### 2. Prefix Caching 的语义变化
+
+AR 的前缀缓存是"精确前缀匹配 + 只读复用"，逻辑非常干净。dLLM 里 prompt 部分是固定的、可以照常缓存；但响应段的缓存只有"当前去噪状态"有意义，且该状态随步数变化。按"步数"给缓存键加上后缀，会导致同一 prompt 的不同请求复用不同状态。
+
+**工程做法**：只缓存 prompt 段（等价于 AR 的前缀缓存），响应段走"步级检查点"（见下文）。
+
+### 3. 批处理必须按去噪进度对齐
+
+AR 可以把任意长度的序列混在一批里——短的先结束、长的继续。dLLM 不行：一个序列定稿后不能提前退出 batch（它的邻居还在迭代，需要同样的注意力上下文），否则每步的计算量与显存占用都在抖动。
+
+**结果**：批内序列必须共享去噪调度。工程上要么按步数分组，要么统一用"最大长度 + 提前停"策略。这直接改变了 continuous batching 的实现（见[深挖 · PagedAttention 源码走读](/part1/paged-attention-source-tour)）。
+
+### 4. 指标口径需要重定义
+
+- **TTFT** 在 dLLM 里不再是"第一个 token 产生的时间"——第一个 token 在第一步就已定稿（只是可能后续被改）。业内一般用"首个稳定 token 可用"或干脆用端到端延迟。
+- **tokens/s** 的分母有两种算法：总墙钟时间（`输出 token 数 / 总耗时`）与"首 token 到末 token"的区间。两者在 dLLM 上差异更大，**跨论文比较时必须核对用的是哪一种**。
+- **ITL / TPOT** 不再均匀：每步提交的位置数不同，用户看到的是突发式的 token 到达。
+
+### 5. 投机解码被替换
+
+AR 的投机解码（EAGLE / MTP / n-gram）在 dLLM 上没有直接对应物——没有"下一步预测"可言。dLLM 的对应优化是**减少步数**或**减少每步的计算量**，而不是减少前向次数。
+
+一条务实的折中路线是 **LiDAR 式混合**：思考阶段用扩散并行展开，输出阶段切回 AR 生成。LLaDA2.0-flash 的公开对比正是把扩散模型与同规模 AR 基线（Qwen3-30B-A3B-Instruct-2507 等）在同一生成配置下用同一压测框架比较。
+
+### 6. 结构化输出需要新的算法
+
+AR 的约束解码是在每一步用一个有限状态机 mask 掉非法 token。dLLM 里每一步会提交多个位置，约束必须对"同时提交的一组位置"整体成立，否则会出现"提交后才发现与已定稿位置冲突"。这是 dLLM 与约束解码结合时的核心难点，目前只有少量工作涉及。
+
+## 加速方法谱系
+
+下表按"省的是什么"分类。**所有数字均为论文或官方公布值，口径各异，必须按各自条件换算，不能横向相加**。
+
+| 方法 | 省什么 | 公开数据与口径 |
+|---|---|---|
+| **Fast-dLLM** | 让 dLLM 用上 KV Cache + 并行解码 | 训练无关；arXiv:2505.22618 |
+| **dLLM-Cache** | 自适应缓存中间结果 | arXiv:2506.06295 |
+| **ES-dLLM** | 早跳过：跳过冗余计算 / 稀疏注意力 | 对 LLaDA 报告并行解码最高 1.79×、对 Dream 1.68×（相对 DualCache+PD 基线）；稀疏注意力再 1.54× / 1.82×（相对 Sparse-dLLM 基线）；arXiv:2603.10088 |
+| **FlashDLM（FreeCache）** | 利用"已干净部分 KV 投影的时间稳定性"做缓存 | Dream-7B-Instruct 4.42×、LLaDA-8B-Instruct 6.32× 加速；GSM8K 8-shot 上 Dream-7B-Instruct 原始延迟 48.05 s、准确率 79.68%；ICLR 2026 |
+| **Window-Diffusion** | 窗口化 token 剪枝 + 缓存 | 在 LLaDA / Dream 的 GSM8K 等四个基准上平均吞吐提升约 5×；arXiv:2601.20332 |
+| **CAI-DLLM** | 收敛感知：只对未收敛位置继续算 | LLaDA GSM8K 上最高 18.2× 墙钟加速，准确率 76.27% → 77.41%；Dream HumanEval 最高 13.1×，pass@1 48.17% vs 无缓存 46.95%；arXiv:2608.22646 |
+| **LiDAR** | 混合：扩散思考 + AR 输出 | LLaDA2.0 论文中的对比配置；arXiv:2512.15745 |
+
+**读这张表的正确方式**：所有方法都在攻击同一个目标——减少"未定稿位置被反复重算"的冗余。区别在于冗余被识别在哪里：ES-dLLM 识别"哪些位置可以跳过"，FlashDLM 识别"哪部分 KV 可以缓存"，CAI-DLLM 识别"哪些位置已经收敛"。
+
+## 公开落地数据与口径
+
+模型侧的公开数据（口径见括号内说明，跨来源不可直接比较）：
+
+| 模型 | 规模 | 公开数据 | 口径 |
+|---|---|---|---|
+| LLaDA | 8B | 从零预训练 2.3T token；arXiv:2502.09992 | 训练口径，非推理性能 |
+| Mercury Coder Mini | — | 1109 tokens/s | H100，第三方评测（Artificial Analysis），arXiv:2506.17298 |
+| Mercury Coder Small | — | 737 tokens/s | 同上 |
+| LLaDA2.1-Flash | 100B | HumanEval+ 892 tokens/s、BigCodeBench 801 tokens/s、LiveCodeBench 663 tokens/s | arXiv:2602.08676 |
+| LLaDA2.0-flash | 100B / 16B | 与同规模 AR 基线在统一生成配置下对比 | 扩散模型用 dInfer 服务，AR 基线用 SGLang 服务；arXiv:2512.15745 |
+
+**口径提醒**：LLaDA2.0 的对比实验特意说明"扩散模型由 dInfer 承载、AR 基线由 SGLang 承载"，这说明**引擎差异会污染模型差异**。任何 dLLM 与 AR 的对比，都必须先确认两侧的引擎、前缀缓存开关、批大小与 SLO 约束一致，否则结论无效。
+
+## 落地形态
+
+| 组件 | 定位 | 状态 |
+|---|---|---|
+| **dInfer** | 专为 dLLM 设计的推理引擎，提供步级调度、缓存与并行解码 | 官方仓库 inclusionAI/dInfer；LLaDA2.0 的对照组即用它 |
+| **SGLang block diffusion** | 在主流引擎中支持块级扩散推理，复用 AR 侧的系统优化（连续批处理、缓存等） | sgl-project/sglang 已开放相关 issue（#12766） |
+| **vLLM** | 主流引擎以"能跑起来 + 兼容性"为主，深度优化多在 dLLM 专用引擎侧 | 以官方文档为准 |
+
+**工程判断**：短期内不要为了"兼容 dLLM"改造现有 AR 推理栈——它们的调度语义差别太大（见上文六个断裂点）。合理路径是：把 dLLM 作为**独立模型品类**接入 MaaS（如同 embedding / rerank，见[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)），单独一套容量口径、单独的指标定义、单独的批池。
+
+## 陷阱与边界
+
+1. **质量-步数曲线必须自己测**。论文报告的 `τ` 与步数是在其评测集上得出的；你的业务分布不同，最优阈值也不同。换模型就重测。
+2. **吞吐数字的分母不一致**。dLLM 的 tokens/s 有多种算法，引用第三方数字前先看它用的是哪一种。
+3. **对比必须控制引擎变量**。不同引擎的连续批处理、缓存、kernel 实现差异巨大，会淹没模型差异。
+4. **流式体验会变形**。token 到达是突发式的，客户端按"匀速 token 流"设计的 UI 需要适配；SSE 的 `delta` 语义在 dLLM 下不再是逐 token 严格递增。
+5. **结构化输出尚不成熟**。dLLM + 约束解码的正确性保证弱于 AR，生产上若强依赖 JSON Schema 合法性，应保留 AR 兜底通道。
+6. **生态仍在早期**。模型、引擎、加速方法三条线同时在快速变动，本文记录的接口与参数以官方文档为准。
+
+## 小结
+
+dLLM 不是"更快的自回归"，而是**把串行约束换成了重算成本**的另一种模型。它的收益来自并行度，代价来自每步更贵的双向注意力与反复重算。对 MaaS 平台来说，最重要的不是把 dLLM 塞进现有引擎，而是承认它是一种**新的模型品类**：有自己的批处理语义、自己的指标口径、自己的质量验收方法。
+
+判断是否值得上线的三个问题：① 你的负载是否对首字延迟极度敏感且输出可并行推进？② 你的质量基线能否接受阈值解码带来的损失？③ 你的平台能否为它单独定义指标与容量口径？三个都是"是"，才值得投入。
+
+## 参考资料
+
+- [Large Language Diffusion Models (LLaDA)](https://arxiv.org/abs/2502.09992)
+- [Mercury: Ultra-Fast Language Models Based on Diffusion](https://arxiv.org/abs/2506.17298)
+- [LLaDA2.0: Scaling Up Diffusion Language Models to 100B](https://arxiv.org/abs/2512.15745)
+- [LLaDA2.1: Speeding Up Text Diffusion via Token Editing](https://arxiv.org/abs/2602.08676)
+- [ES-dLLM: Efficient Inference for Diffusion Large Language Models by Early-Skipping](https://arxiv.org/abs/2603.10088)
+- [Fast-dLLM: Training-Free Acceleration of Diffusion LLM by Enabling KV Cache and Parallel Decoding](https://arxiv.org/abs/2505.22618)
+- [Window-Diffusion: Accelerating Diffusion Language Model Inference with Windowed Token Pruning and Caching](https://arxiv.org/abs/2601.20332)
+- [CAI-DLLM: Convergence Aware Inference for Diffusion Language Models](https://arxiv.org/abs/2608.22646)
+- [Dream 7B: Diffusion Large Language Models](https://arxiv.org/abs/2508.15487)
+- [dInfer 仓库](https://github.com/inclusionAI/dInfer)
+- [FlashDLM (ICLR 2026 论文集)](https://proceedings.iclr.cc/paper_files/paper/2026/file/f930c6e1292a1160189a0734f22b465b-Paper-Conference.pdf)

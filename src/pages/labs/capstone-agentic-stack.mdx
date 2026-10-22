@@ -1,0 +1,257 @@
+---
+title: 实验 9 · Capstone：Agentic 栈实战
+description: 搭建 agent 负载的完整服务栈：会话亲和路由、上下文预算管理、工具调用与结构化输出的生产级配置。
+sidebar_position: 7.9
+---
+
+# 实验 9：Capstone — Agentic 栈实战
+
+> 目标：为 agentic 工作负载（多轮 + 工具调用 + 长前缀）搭建并调优一套服务栈——这是 2026 年增长最快、也最容易配错的负载类型。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 部署支持会话亲和的路由（agent 流量命脉）
+  2) 实现上下文预算与压缩策略
+  3) 配置工具调用 + 结构化输出 + schema 缓存
+  4) 量化 agent 流量的成本结构（缓存命中即成本）
+
+验收标准：
+  □ 同一会话的所有轮次落到同一副本（命中率 > 60%）
+  □ 上下文预算生效（超限触发压缩/截断，而非 OOM）
+  □ 工具调用 + JSON Schema 约束输出全程可用
+  □ 成本报告：cached_tokens 占比与节省金额
+```
+
+## 2. 负载特征与对策回顾
+
+```text
+agentic 流量四特征（第 4.7 篇）：
+  超长共享前缀 → 前缀缓存 + 会话亲和路由
+  严格多轮顺序 → 会话粘性（sticky）
+  工具调用外部等待 → 长连接管理 + 幂等
+  上下文持续增长 → 上下文预算 + 压缩策略
+```
+
+## 3. 部署：亲和路由 + 引擎
+
+```yaml
+# docker-compose.agentic.yml
+services:
+  redis:
+    image: redis:8-alpine
+    command: redis-server --save "" --maxmemory 4gb
+    ports: ["6379:6379"]
+
+  # 会话注册表：session_id -> 副本（生产用一致性哈希，教学版用 Redis 映射）
+  router:
+    image: nginx:alpine
+    ports: ["8000:8000"]
+    volumes: [./agentic-router.conf:/etc/nginx/nginx.conf:ro]
+
+  vllm-1: &vllm
+    image: vllm/vllm-openai:latest
+    command: >
+      vllm serve Qwen/Qwen2.5-7B-Instruct
+      --gpu-memory-utilization 0.90 --max-num-seqs 64
+      --max-num-batched-tokens 8192 --port 8000
+    environment:
+      - LMCACHE_REMOTE_URL=redis://redis:6379
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+
+  vllm-2: *vllm
+```
+
+```nginx
+# agentic-router.conf —— 会话亲和（教学版）
+# 生产实现：AIBrix Gateway / llm-d EPP / Dynamo Smart Router（读引擎 KV 索引）
+upstream engine_1 { server vllm-1:8000; }
+upstream engine_2 { server vllm-2:8000; }
+
+server {
+  listen 8000;
+  location /v1/chat/completions {
+    # 从请求头取 session-id，用 map 做粘性（示意）
+    proxy_pass http://engine_1;      # 生产：按 session 哈希选 upstream
+    proxy_buffering off;
+    proxy_read_timeout 600s;         # agent 轮次可能很长
+    proxy_set_header X-Session-Id $http_x_session_id;
+  }
+}
+```
+
+```bash
+docker compose -f docker-compose.agentic.yml up -d
+# 验证：同一 session-id 的连续请求落到同一副本（看各副本日志的请求特征）
+```
+
+## 4. 实验一：会话亲和的命中率效应
+
+```python
+# bench/agent_trace.py —— 生成 agentic 形态负载并对比路由策略
+import json, random
+
+SYS = "你是一个智能助手，可以使用以下工具：search、calc、write_file。" * 4
+
+def gen_agent_trace(n_sessions=20, turns=6, tools=True):
+    rows = []
+    for s in range(n_sessions):
+        history = [{"role": "system", "content": SYS}]
+        for t in range(turns):
+            history.append({"role": "user", "content": f"第 {t} 步：处理任务 {s}-{t}"})
+            if tools and t % 2 == 0:
+                history.append({"role": "assistant", "content": "",
+                                "tool_calls": [{"id": f"c{t}", "type": "function",
+                                                "function": {"name": "search",
+                                                             "arguments": json.dumps({"q": f"topic-{s}"})}}]})
+                history.append({"role": "tool", "tool_call_id": f"c{t}",
+                                "content": json.dumps({"results": [f"doc-{s}-{t}"]})})
+            rows.append({"session": f"s{s}", "turn": t,
+                         "messages": history[:], "osl": 200})
+    return rows
+
+trace = gen_agent_trace()
+with open("trace_agent.jsonl", "w") as f:
+    for r in trace: f.write(json.dumps(r, ensure_ascii=False) + "\n")
+```
+
+```bash
+# A：无亲和（轮询）——对照
+# B：亲和（同 session 固定副本）——实验组
+# 两组跑同一 trace，对比：
+python bench/bench.py --model qwen2.5-7b --concurrency 8 --prompts 120 \
+  --system-prompt-ratio 1.0        # 全部共享系统提示（agent 特征）
+
+# 观测：usage.prompt_tokens_details.cached_tokens / prompt_tokens
+# 预期：亲和 >> 轮询（第 4.7 篇：命中率差可达数倍）
+```
+
+## 5. 实验二：上下文预算与压缩
+
+```python
+# agent_context.py —— 上下文预算的三级策略
+class ContextBudget:
+    """按 token 预算管理会话上下文"""
+    def __init__(self, max_ctx=32768, warn_ratio=0.7):
+        self.max_ctx, self.warn = max_ctx, max_ctx * warn_ratio
+
+    def manage(self, messages, tokenizer_len):
+        """返回 (处置后的消息, 动作)"""
+        total = sum(tokenizer_len(m["content"]) for m in messages)
+        if total <= self.warn:
+            return messages, "ok"
+        if total <= self.max_ctx:
+            return messages, "warn"                     # 接近上限：记录并预警
+        # 超限：压缩历史（保留 system + 最近 N 轮 + 摘要）
+        system = messages[0]
+        recent = messages[-6:]
+        summary = {"role": "system",
+                   "content": f"[历史摘要] 前 {len(messages) - 7} 轮已折叠"}
+        return [system, summary] + recent, "compressed"
+
+budget = ContextBudget(max_ctx=8192, warn_ratio=0.7)
+msgs, action = budget.manage(history, lambda c: len(c) // 2)   # 粗略 token 估算
+print(f"动作: {action}, 剩余轮次: {len(msgs)}")
+```
+
+```text
+三级策略（第 4.7 篇）的实践：
+  warn：接近上限 → 通知客户端准备截断
+  compressed：折叠早期历史为摘要（省 KV，改语义——需质量评估）
+  hard cap：硬截断（最后手段，可能丢失关键指令）
+度量：压缩触发频率、压缩前后的任务完成率（质量回归）
+```
+
+## 6. 实验三：工具调用 + 结构化输出
+
+```python
+# tools.py —— 工具调用的生产配置
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "search",
+        "description": "搜索知识库",
+        "parameters": {"type": "object",
+                       "properties": {"q": {"type": "string"}},
+                       "required": ["q"], "additionalProperties": False}
+    }
+}]
+
+# 生产要点（第 4.7 / 1.13 篇）：
+# 1) schema 按 hash 缓存编译（xgrammar 编译是隐性延迟源）
+# 2) 自由文本推理字段放在结构化决策字段之前
+# 3) max_tokens 兜底（约束死循环的保险丝）
+# 4) 工具调用结果（tool 消息）也进入前缀——相同工具结果可跨会话复用
+
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="x")
+
+resp = client.chat.completions.create(
+    model="qwen2.5-7b",
+    messages=[{"role": "user", "content": "搜索 PD 分离的最新实践"}],
+    tools=TOOLS,
+    tool_choice="auto",
+    temperature=0,
+    max_tokens=512,
+)
+print(resp.choices[0].message.tool_calls)
+```
+
+## 7. 成本报告（agentic 的核心度量）
+
+```python
+# cost_report.py —— agent 流量的成本结构
+import json
+
+rows = [json.loads(l) for l in open("trace_agent.jsonl")]
+# 压测时采集每请求的 usage（本实验从响应里拿）
+totals = {"prompt": 0, "cached": 0, "completion": 0}
+for r in rows:
+    pass    # 实际：从 bench 的 raw.csv 汇总
+
+cached_ratio = totals["cached"] / max(totals["prompt"], 1)
+print(f"""
+Agentic 流量成本结构：
+  总 prompt token: {totals['prompt']:,}
+  其中缓存命中:   {totals['cached']:,} ({cached_ratio:.0%})
+  有效 prefill:   {totals['prompt'] - totals['cached']:,}
+  生成 token:     {totals['completion']:,}
+
+按三价口径估算（第 3.14 篇）：
+  输入价 × (prompt − cached) + 命中价 × cached + 输出价 × completion
+→ 命中率每提升 10pp，输入成本约降 __%
+""")
+```
+
+## 8. 验收清单
+
+```text
+□ 会话亲和生效（同 session 同副本，命中率 > 60%）
+□ 上下文三级策略实现并观测（warn/compress/cap 的触发频率）
+□ 工具调用 + JSON Schema 约束输出可用
+□ schema 编译缓存（压测中无重复编译尖峰）
+□ 成本报告产出（cached 占比 + 节省估算）
+□ 长连接治理（慢客户端/断开传播）验证
+```
+
+## 9. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 命中率接近 0 | 路由轮询 | 会话亲和（本实验核心） |
+| 上下文爆显存 | 无预算管理 | 三级策略 + 限制历史 |
+| 工具调用格式错 | schema 太复杂/约束过早 | 字段重排 + 放宽 schema |
+| 轮次间延迟递增 | 前缀线性增长 | 压缩策略 + 缓存命中监控 |
+| 连接耗尽 | 长连接无 idle 管理 | idle timeout + 写缓冲上限 |
+
+## 小结
+
+Agentic 栈的调优逻辑与普通对话服务**完全相反**：普通服务优化"单请求最快"，agent 服务优化"整条会话最省"。前缀命中率是它的北极星指标，而会话亲和路由是达到它的唯一前提——本实验把这两件事变成了可复现的数字。
+
+## 参考资料
+
+- [Agentic 与 RL Rollout 推理](/part4/agentic-rl-inference)｜[多模型路由与级联](/part3/model-routing-and-cascade)｜[约束解码深挖](/part1/constrained-decoding-deep-dive)｜[流式实现](/part3/streaming-implementation)

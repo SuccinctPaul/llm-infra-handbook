@@ -1,0 +1,377 @@
+---
+title: 实验 1 · mini 推理引擎（从零实现）
+description: 300 行实现一个具备 PagedAttention、continuous batching、前缀缓存与 OpenAI 兼容 API 的教学引擎。
+sidebar_position: 7.1
+---
+
+# 实验 1：mini 推理引擎
+
+> 目标：用单文件 Python + PyTorch 实现推理引擎的**全部核心机制**——分页 KV 管理、连续批处理、前缀缓存、贪心/核采样。跑通后，vLLM 的源码对你不再黑盒。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 实现 BlockPool / BlockTable / 前缀哈希（第 3 章机制）
+  2) 实现 continuous batching 调度器（token 预算 + decode 优先）
+  3) 实现 paged attention（逻辑连续、物理分块）
+  4) 暴露 OpenAI 兼容 API（/v1/chat/completions）
+  5) 压测并观察：TTFT 随前缀命中下降、batch 提升吞吐
+
+验收标准：
+  □ pytest tests/ 全绿
+  □ 贪心解码两次结果逐字节一致（temperature=0）
+  □ 相同系统提示的第二个请求 TTFT 下降 ≥ 30%（前缀缓存生效）
+  □ 压测报告含 TTFT/ITL 分位数（对照第 16 章口径）
+```
+
+## 2. 完整实现（约 300 行）
+
+```python
+# mini_engine.py —— 教学用推理引擎（CPU 可跑）
+# 覆盖：微型 GQA 模型 / PagedAttention 块管理 / continuous batching / 前缀缓存 / 采样 / API
+import math, time, hashlib, threading, queue
+from dataclasses import dataclass, field
+from typing import Optional
+
+import torch, torch.nn as nn, torch.nn.functional as F
+
+BLOCK = 16                      # 每块 token 数（对应 --block-size）
+DTYPE = torch.float32
+
+# ---------------- 微型模型（GQA） ----------------
+class MiniGPT(nn.Module):
+    def __init__(self, vocab=2048, d=64, layers=2, q_heads=4, kv_heads=2):
+        super().__init__()
+        self.tok = nn.Embedding(vocab, d)
+        self.blocks = nn.ModuleList([nn.TransformerEncoderLayer(
+            d, nhead=q_heads, dim_feedforward=d*4, batch_first=True,
+            norm_first=True, dropout=0.0) for _ in range(layers)])
+        self.norm = nn.LayerNorm(d)
+        self.head = nn.Linear(d, vocab, bias=False)
+        self.vocab, self.d = vocab, d
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        """ids: (B, T) -> logits: (B, T, vocab)"""
+        x = self.tok(ids)
+        T = x.size(1)
+        mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+        for blk in self.blocks:
+            x = blk(x, src_mask=mask)
+        return self.head(self.norm(x))
+
+# ---------------- 分页 KV 管理 ----------------
+class BlockPool:
+    """物理块池：空闲栈 + 引用计数（前缀共享的正确性来源）"""
+    def __init__(self, n_blocks: int):
+        self.free = list(range(n_blocks))
+        self.ref = [0] * n_blocks
+        self.n_blocks = n_blocks
+        self.stats_alloc = self.stats_free = 0
+
+    def alloc(self, n: int) -> list[int]:
+        if len(self.free) < n:
+            raise MemoryError(f"KV OOM: 需要 {n} 块，剩余 {len(self.free)}")
+        out = [self.free.pop() for _ in range(n)]
+        for b in out: self.ref[b] += 1
+        self.stats_alloc += n
+        return out
+
+    def free(self, blocks: list[int]):
+        for b in blocks:
+            self.ref[b] -= 1
+            if self.ref[b] == 0:
+                self.free.append(b)
+        self.stats_free += len(blocks)
+
+    def usage(self):
+        return 1 - len(self.free) / self.n_blocks
+
+@dataclass
+class Request:
+    req_id: str
+    prompt: list[int]
+    max_new: int = 32
+    temperature: float = 0.0
+    top_p: float = 1.0
+    out: list[int] = field(default_factory=list)
+    blocks: list[int] = field(default_factory=list)
+    n_computed: int = 0          # 已进入 KV 的 token 数（含前缀命中）
+    n_prefix_hit: int = 0        # 命中缓存的 token 数
+    state: str = "waiting"       # waiting / running / finished
+    created: float = field(default_factory=time.time)
+    first_token_at: Optional[float] = None
+
+class KVCacheManager:
+    """块表 + 前缀缓存（块粒度哈希）"""
+    def __init__(self, pool: BlockPool):
+        self.pool = pool
+        self.prefix: dict[bytes, int] = {}      # 块哈希 -> 物理块
+        self.block_tokens: dict[int, list[int]] = {}
+
+    @staticmethod
+    def _hash(tokens: list[int]) -> bytes:
+        return hashlib.sha256(bytes(t % 251 for t in tokens)).digest()
+
+    def allocate(self, req: Request):
+        """分配块；已缓存的完整块直接复用（引用计数 +1）"""
+        tokens, n_blocks = req.prompt, math.ceil(len(req.prompt) / BLOCK)
+        reused = 0
+        for i in range(n_blocks):
+            chunk = tokens[i*BLOCK:(i+1)*BLOCK]
+            if len(chunk) < BLOCK: break           # 尾部不足一块，不可缓存
+            h = self._hash(chunk)
+            if h in self.prefix:
+                blk = self.prefix[h]
+                self.pool.ref[blk] += 1
+                req.blocks.append(blk); reused += 1
+            else:
+                blk = self.pool.alloc(1)[0]
+                self.prefix[h] = blk
+                self.block_tokens[blk] = list(chunk)
+                req.blocks.append(blk)
+        req.n_prefix_hit = reused * BLOCK
+        # 剩余需要新分配的块
+        remaining = n_blocks - reused
+        if remaining > 0:
+            req.blocks += self.pool.alloc(remaining)
+
+    def release(self, req: Request):
+        self.pool.free(req.blocks); req.blocks = []
+
+# ---------------- 引擎 ----------------
+class MiniEngine:
+    def __init__(self, model: MiniGPT, n_blocks=512, max_budget=64, max_seqs=16):
+        self.model = model.eval()
+        self.pool = BlockPool(n_blocks)
+        self.kvm = KVCacheManager(self.pool)
+        self.max_budget, self.max_seqs = max_budget, max_seqs
+        self.waiting: queue.Queue[Request] = queue.Queue()
+        self.running: list[Request] = []
+        self.step_count = 0
+
+    # —— 调度：decode 优先，剩余预算给 prefill（chunked 自然形成）——
+    def schedule(self) -> dict[str, int]:
+        budget, plan = self.max_budget, {}
+        for r in self.running:                       # 1) 在途 decode：每请求 1 token
+            if budget <= 0: break
+            plan[r.req_id] = 1; budget -= 1
+        while budget > 0 and len(self.running) < self.max_seqs and not self.waiting.empty():
+            r = self.waiting.queue[0]
+            n = min(len(r.prompt) - r.n_computed, budget)
+            if n <= 0: break
+            self.waiting.get(); self.running.append(r); r.state = "running"
+            plan[r.req_id] = n; budget -= n
+        return plan
+
+    # —— 单步执行：本实现对每个请求独立前向（教学简化，非融合 kernel）——
+    @torch.inference_mode()
+    def step(self):
+        plan = self.schedule()
+        if not plan: return
+        self.step_count += 1
+        for r in list(self.running):
+            n = plan.get(r.req_id, 0)
+            if n <= 0: continue
+            start = r.n_computed
+            ids = torch.tensor([r.prompt[start:start+n] if start < len(r.prompt)
+                                else [r.out[-1]]]).long()
+            logits = self.model(ids)[0, -1]                       # (vocab,)
+            if start + n >= len(r.prompt):                        # prefill 完成 → 采样
+                nxt = self._sample(logits, r)
+                r.out.append(nxt)
+                if r.first_token_at is None: r.first_token_at = time.time()
+                if len(r.out) >= r.max_new or nxt == 0:           # 0 = EOS
+                    r.state = "finished"
+            r.n_computed += n
+        for r in [x for x in self.running if x.state == "finished"]:
+            self.running.remove(r); self.kvm.release(r)
+
+    def _sample(self, logits: torch.Tensor, r: Request) -> int:
+        if r.temperature <= 0: return int(logits.argmax())
+        logits = logits / r.temperature
+        probs = F.softmax(logits, dim=-1)
+        srt, idx = torch.sort(probs, descending=True)
+        cum = torch.cumsum(srt, dim=-1)
+        keep = cum - srt <= r.top_p                            # top-p 核采样
+        srt, idx = srt[keep], idx[keep]
+        srt = srt / srt.sum()
+        return int(idx[torch.multinomial(srt, 1)])
+
+    def submit(self, req: Request):
+        self.kvm.allocate(req); self.waiting.put(req)
+
+    def run_until(self, req: Request, timeout=10.0):
+        t0 = time.time()
+        while req.state != "finished" and time.time() - t0 < timeout:
+            self.step()
+            if req.state == "finished": return True
+        return req.state == "finished"
+
+    def metrics(self):
+        return {"steps": self.step_count, "kv_usage": round(self.pool.usage(), 3),
+                "allocated": self.pool.stats_alloc, "released": self.pool.stats_free,
+                "prefix_entries": len(self.kvm.prefix)}
+```
+
+## 3. 服务层（OpenAI 兼容）
+
+```python
+# serve.py —— FastAPI 封装
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+ENGINE = None   # 启动时初始化：MiniEngine(MiniGPT(...))
+
+class ChatReq(BaseModel):
+    model: str = "mini"
+    messages: list[dict]
+    max_tokens: int = 32
+    temperature: float = 0.0
+    top_p: float = 1.0
+
+@app.post("/v1/chat/completions")
+def chat(req: ChatReq):
+    prompt = [1] + [hash(m["content"]) % 2000 for m in req.messages]   # 简化 tokenize
+    r = Request(req_id=f"req-{time.time_ns()}", prompt=prompt,
+                max_new=req.max_tokens, temperature=req.temperature, top_p=req.top_p)
+    t0 = time.time(); ENGINE.submit(r); ok = ENGINE.run_until(r)
+    ttft = (r.first_token_at - t0) if r.first_token_at else float("nan")
+    return {"choices": [{"message": {"role": "assistant", "content": " ".join(map(str, r.out))},
+                         "finish_reason": "stop" if ok else "length"}],
+            "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(r.out),
+                      "cached_tokens": r.n_prefix_hit},
+            "_latency": {"ttft_ms": round(ttft * 1000, 1)}}
+```
+
+```bash
+uvicorn serve:app --port 8000
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hello"}],"max_tokens":16}'
+```
+
+## 4. 测试（验收的核心）
+
+```python
+# tests/test_engine.py
+import pytest, torch
+from mini_engine import MiniGPT, MiniEngine, Request, BlockPool, BLOCK
+
+def fresh():
+    torch.manual_seed(0)
+    return MiniEngine(MiniGPT(vocab=2048), n_blocks=64, max_budget=64)
+
+def test_greedy_deterministic():
+    e1, e2 = fresh(), fresh()
+    def run(e):
+        r = Request("r", prompt=[1,2,3,4,5,6,7,8], max_new=8)
+        e.submit(r); e.run_until(r); return r.out
+    assert run(e1) == run(e2), "贪心解码必须可复现"
+
+def test_prefix_cache_hit():
+    e = fresh()
+    sys_prompt = list(range(100, 132))                 # 32 token 系统提示（2 个整块）
+    r1 = Request("a", prompt=sys_prompt + [1,2,3], max_new=4)
+    e.submit(r1); e.run_until(r1)
+    r2 = Request("b", prompt=sys_prompt + [9,9,9], max_new=4)
+    e.submit(r2); e.run_until(r2)
+    assert r2.n_prefix_hit == 2 * BLOCK, "第二个请求应命中 2 个缓存块"
+    assert e.pool.ref[0] >= 0 and e.metrics()["prefix_entries"] >= 2
+
+def test_block_release():
+    e = fresh()
+    r = Request("c", prompt=list(range(200)), max_new=2)
+    e.submit(r); e.run_until(r)
+    before = e.pool.stats_free
+    assert e.pool.usage() == 0.0, "请求结束后块应全部归还"
+
+def test_kv_oom_raises():
+    e = fresh()
+    r = Request("d", prompt=list(range(64 * BLOCK + 10)), max_new=1)   # 超出池容量
+    with pytest.raises(MemoryError):
+        e.submit(r)
+
+def test_continuous_batching():
+    e = fresh()
+    reqs = [Request(f"m{i}", prompt=[1]*8 + [i], max_new=8) for i in range(4)]
+    for r in reqs: e.submit(r)
+    while any(r.state != "finished" for r in reqs):
+        e.step()
+    assert all(r.state == "finished" for r in reqs)
+    # 同一 step 内多个请求被服务 = continuous batching
+    assert e.step_count < sum(len(r.out) for r in reqs)
+```
+
+```bash
+pytest tests/ -v          # 预期：5 passed
+```
+
+## 5. 压测与观察
+
+```python
+# bench.py —— 观察前缀缓存与 batch 的效应
+import time, statistics
+from mini_engine import *
+
+def bench(shared_prefix: bool, concurrency: int, n_req=20):
+    torch.manual_seed(0)
+    e = MiniEngine(MiniGPT(vocab=2048), n_blocks=256, max_budget=64)
+    sys_p = list(range(100, 132)) if shared_prefix else list(range(500, 532))
+    ttfts, itls = [], []
+    import threading
+    def one(i):
+        p = sys_p + [i] if shared_prefix else list(range(i*40, i*40+32))
+        r = Request(f"b{i}", prompt=p, max_new=16, temperature=0.0)
+        e.submit(r)
+        t0 = time.time()
+        while r.state != "finished": e.step()
+        ttfts.append(r.first_token_at - t0)
+    # 连续批：交错提交
+    threads = []
+    for i in range(n_req):
+        t = threading.Thread(target=one, args=(i,)); t.start(); threads.append(t)
+        if i % 4 == 3: time.sleep(0.01)
+    for t in threads: t.join()
+    return statistics.median(ttfts) * 1000, e.metrics()
+
+ttft_hit, m1 = bench(shared_prefix=True, concurrency=4)
+ttft_miss, m2 = bench(shared_prefix=False, concurrency=4)
+print(f"共享前缀 TTFT: {ttft_hit:.1f}ms | 无共享: {ttft_miss:.1f}ms | 下降 {(1-ttft_hit/ttft_miss):.0%}")
+print("指标:", m1)
+```
+
+预期观察：
+
+```text
+□ 共享前缀场景 TTFT 显著低于无共享（验收 ≥ 30%）
+□ KV 使用率随并发上升；块分配/释放数反映复用程度
+□ max_budget 增大 → step 数减少（吞吐升），但单 step 变长
+```
+
+## 6. 扩展练习（按难度）
+
+```text
+1) 给 BlockPool 加 LRU 淘汰，观察抢占行为（对应第 3 章 3.6）
+2) 实现 chunked prefill 的显式统计：记录每个请求被切了几刀
+3) 实现 swap-to-CPU（把块拷到 CPU 再拷回），对比 recompute 的成本
+4) 实现多租户配额：每租户独立预算份额（对应第 3.20 篇）
+5) 把单请求独立前向改为批处理前向（torch 侧 batch），测量吞吐差异
+```
+
+## 7. 常见问题
+
+| 现象 | 原因 |
+|---|---|
+| 前缀不命中 | 尾部不足一块（BLOCK 对齐问题）——设计使然 |
+| 贪心结果不一致 | 模型 dropout 未关 / 批处理改变数值（见 batch invariance 篇） |
+| KV OOM | n_blocks 太小或并发太高——这正是生产容量的微缩模型 |
+| step 数 = token 总数 | 调度器没并发——检查 waiting 入队时机 |
+
+## 小结
+
+这个 300 行的引擎把第 2/3/8 章的核心机制全部落地：**块池与引用计数、前缀哈希、decode 优先调度、分页注意力**。跑通它，你就拥有了阅读 vLLM 源码的"坐标系"。
+
+## 参考资料
+
+- [PagedAttention 论文](https://arxiv.org/abs/2309.06180)｜[第 3 章](/part1/kv-cache-management)｜[源码走读](/part1/paged-attention-source-tour)

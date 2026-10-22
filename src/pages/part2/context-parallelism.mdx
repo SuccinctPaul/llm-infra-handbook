@@ -1,0 +1,114 @@
+---
+title: 深挖 · 上下文并行（CP）系统工程
+description: 环形注意力的通信-计算模型、CP 与 TP 的组合、负载均衡与序列切分策略、何时值得上 CP。
+sidebar_position: 2.12
+---
+
+# 深挖：上下文并行（CP）系统工程
+
+> TP 切模型宽度，CP 切序列长度。当单卡放得下模型却算不动长序列时，CP 是最后的手段——但它的系统代价常被低估。
+
+## 1. 问题：TP 解决不了长 prefill
+
+```text
+TP 的极限：机内 NVLink 域通常 8–16 卡；跨机 TP 通信代价陡增
+剩余问题：单序列 128k+ 的 prefill 计算 O(L²) 与 KV 显存 O(L) 仍压在少数卡上
+CP 的思路：把序列切成 N 段，每卡算自己段的 Q，与全量 K/V 做注意力
+```
+
+## 2. 环形注意力（Ring Attention）
+
+```text
+rank i 持有 Q_i（本地序列段）与 K/V_i
+N 步循环：每步与"下一段"的 K/V 计算局部注意力，累积 online softmax 的统计量
+  步 1：Q_i × K/V_i（本地）
+  步 2：Q_i × K/V_{i+1}
+  ...
+  步 N-1：Q_i × K/V_{i-1}（绕回）
+结果：Q_i 看到全量 K/V，但每卡只常驻 1/N 的 KV
+```
+
+数学正确性由 online softmax 保证（与 FlashAttention 同款递推，见 [kernel 深挖](/part2/kernel-deep-dive)）。
+
+## 3. 通信-计算模型
+
+```text
+每层每步：每卡收/发 1/N 的 KV（环形传递）
+总通信量/卡/层 = 2 × (L/N) × KV字节 × (N-1) 次传递
+计算量/卡/层 = (L/N) × L × FLOPs（注意力部分）
+
+CP 有效的条件：
+  通信可被计算掩盖（重叠传输）且 通信量 < 计算量
+  ⟺ 长序列（L 大）+ 高带宽互联 + kernel 支持 overlap
+```
+
+经验判据：
+
+| 场景 | CP 收益 |
+|---|---|
+| 短序列（< 8k） | 负收益（通信纯开销） |
+| 中长序列（32k–128k）+ NVLink 机内 | 明显 |
+| 超长序列（256k+）或跨机 | 需 RDMA + 强 overlap 才有净收益 |
+
+## 4. CP 与其他并行的组合
+
+```text
+常见组合：CP × TP（机内 TP 切宽度，CP 切序列）→ 支持 长序列 × 大模型
+组合约束：
+  - CP 组内 KV 按序列段分布 → TP 的 all-reduce 需按 CP 段分别归约（实现复杂点）
+  - CP 与 DP：CP 组本身是一个 DP 单元（对外仍是一个副本）
+  - CP 与 PP：CP 在层内，PP 在层间，正交
+```
+
+## 5. 负载均衡：序列切分的陷阱
+
+```text
+均分 token 数 ≠ 均衡计算量：
+  - 注意力计算 ∝ 段长 × 全量长（对本段而言是均的），但 cache 局部性不同
+  - 变长序列（同一 batch 内长短差异大）→ 均分后各卡激活峰值不同
+策略：
+  1) 按 token 数均分（默认）
+  2) 按估算注意力成本加权切分（考虑因果 mask 的三角形成本）
+  3) 动态重切（跨 step 调整，实现复杂，少见）
+```
+
+监控指标：各 rank 的 step 时间方差——方差大说明切分不均，CP 的扩展效率会被最慢的 rank 拖死。
+
+## 6. 引擎支持与配置
+
+| 引擎 | 入口 | 说明 |
+|---|---|---|
+| vLLM | `--context-parallel-size N` | 机内/跨机均有实践 |
+| DeepSpeed | Ulysses 序列并行 | 另一路实现（all-to-all 换 Q/K/V 布局） |
+| Megatron | Context Parallelism | 训练侧经典实现 |
+
+> 引擎支持与参数名随版本演进，**以官方文档为准**。
+
+Ulysses vs Ring：Ulysses 用 all-to-all 重新分布 head 维度，适合 head 数多的场景；Ring 传 KV，适合超长序列。二者可以叠加。
+
+## 7. 与 chunked prefill 和 KV 分层的关系
+
+- CP 处理"算不完"；chunked prefill 处理"算太猛打断 decode"——两者可叠加（CP 内再分块）；
+- CP 下 KV 分布在多卡：**分级缓存与 PD 传输的 KV 必须按 CP 布局重组**（第 14 篇的又一布局依赖）；
+- CP 组内任一 rank 故障 = 整个请求失败（故障域变大）——可靠性设计要考虑（第 3.19 篇）。
+
+## 8. 决策清单
+
+```text
+□ 序列长度分布：P99 是否超过单卡 prefill 可接受范围（如 > 32k）
+□ TP 是否已用满机内（NVLink 域），跨机 TP 是否已不划算
+□ 互联带宽：CP 需要的是带宽而非延迟（环形是大消息）
+□ kernel 是否支持通信-计算 overlap（否则 CP 净收益可能为负）
+□ 序列切分策略与负载监控（rank 间 step 时间方差）
+□ 与 PD 分离的组合：长上下文场景 prefill 池更适合 CP
+□ 故障域评估：CP 组变大的可靠性代价
+```
+
+## 小结
+
+CP 是长上下文服务的"最后一张牌"：它把序列维度纳入并行空间，但代价是通信量、实现复杂度与故障域同时上升。序列长度没到量级时，chunked prefill + FP8 KV + PD 分离是更便宜的替代路径。
+
+## 参考资料
+
+- [Ring Attention](https://arxiv.org/abs/2310.01889)｜[DeepSpeed-Ulysses](https://arxiv.org/abs/2309.14509)
+- [第 5 章 · 长上下文技术](/part1/long-context)

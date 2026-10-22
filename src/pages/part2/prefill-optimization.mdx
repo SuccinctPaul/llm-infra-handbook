@@ -1,0 +1,117 @@
+---
+title: 深挖 · Prefill 优化专题
+description: prefill 的计算特性、chunked prefill 算法、split-KV 并行、前缀缓存命中路径、长 prompt 的 TTFT 工程。
+sidebar_position: 2.13
+---
+
+# 深挖：Prefill 优化专题
+
+> Prefill 是 compute-bound 阶段，目标是在不伤害 decode 的前提下尽快产出首 token。本篇汇总其全部优化杠杆。
+
+## 1. 成本结构
+
+```text
+prefill 计算 ≈ 线性层（2 × P_active × S）+ 注意力（O(S²)，可被稀疏化）
+prefill 时间 ≈ max(计算, 访存) —— 长 prompt 下通常是 compute-bound
+TTFT = 排队 + prefill + 调度开销 + 网络
+```
+
+关键特性：**prefill 的总计算量固定**（chunked prefill 不减少总 FLOPs，只改变排程——这是最常见的误解）。
+
+## 2. 杠杆一：前缀缓存（第一优先）
+
+```text
+命中率 h 时：
+  实际 prefill 计算 = (1 − h) × 全量
+  TTFT 大幅下降（命中部分零计算）
+优化点：
+  - 引擎侧：块哈希 + LRU（见源码走读篇）
+  - 平台侧：缓存感知路由 + 分层卸载（第 14 篇）
+  - 提示工程侧：稳定前缀、变量后置（第 4 篇案例）
+```
+
+## 3. 杠杆二：chunked prefill（排程层）
+
+```text
+目的：长 prompt 切块与 decode 混批，避免单个大 prefill 独占一步
+代价：TTFT 略升（需多步完成），ITL 更稳
+算法（SARATHI 思想）：
+  固定 token 预算 T：
+    本步 = min(剩余 prompt 块, 预算 − decode 占用)
+  调度优先级：decode 优先 → prefill 填剩余
+调参：T 大 → TTFT 好、ITL 差；T 小 → 反之（见调度器深挖的预算表）
+```
+
+## 4. 杠杆三：prefill 并行（计算层）
+
+| 技术 | 思想 | 适用 |
+|---|---|---|
+| **split-KV / 分块注意力并行** | 长序列的注意力按 KV 块切给多 SM/多卡 | 单序列极长 |
+| **chunked prefill × CP** | 长 prompt 先 CP 切分再分块 | 128k+ |
+| **prefill 专用池（PD 分离）** | prefill 用算力卡、独立扩缩 | 大规模 |
+| **投机 prefill**（prompt lookup） | 用输入文本本身做草稿，减少 decode 步数 | 摘要/续写 |
+
+## 5. 杠杆四：kernel 与后端
+
+```text
+- FlashAttention v2/v3：prefill 主力（compute-bound 下充分利用 Tensor Core）
+- 稀疏注意力 kernel（NSA/MoBA）：模型原生支持时才可用
+- FP8 激活/权重：计算吞吐近乎翻倍（需精度验收）
+- CUTLASS/Triton 融合：线性层融合（QKV 投影一次算出）
+```
+
+## 6. 长 prompt 的 TTFT 工程
+
+```text
+1) 分层路由：按 ISL 分池（长 prompt 池用算力卡 + CP）
+2) 准入控制：超长 prompt 排队上限 + 明确 413
+3) 预计算：对已知长文档做离线 prefill 并缓存 KV（RAG 场景的标准做法）
+4) 优先级：交互请求优先于批任务（批任务让路）
+5) 观测：TTFT 按 ISL 分桶看板（整体 P99 会掩盖长 prompt 问题）
+```
+
+## 7. 实测方法
+
+```bash
+# TTFT vs ISL 曲线（固定并发）
+vllm bench serve --model <m> --dataset-name random \
+  --random-input-len 8192  --random-output-len 1 --max-concurrency 16
+# 分别测 input-len = 512 / 4k / 16k / 64k / 128k
+
+# 命中率对 TTFT 的影响：同一长系统提示，缓存开/关对比
+```
+
+```text
+记录：ISL 分桶的 TTFT P50/P99、prefill 吞吐（token/s）、
+     命中率、chunk 数（prompt 被切了几刀）
+```
+
+## 8. 常见失败模式
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| TTFT 随并发陡增 | 预算过小或 prefill 池不足 | 增大预算 / PD 分离 |
+| 长 prompt 一到达全体 ITL 抖动 | chunked prefill 未生效 | 检查引擎版本与预算参数 |
+| 命中率高但 TTFT 没降 | 命中 token 占比低 | 查 `cached_tokens` 占比 |
+| prefill 吞吐远低于峰值 | kernel 后端不匹配 | 换 FA 后端/升级引擎 |
+| 量化后 TTFT 变差 | 精度路径 kernel 退化 | 回退或换 kernel |
+
+## 9. 检查清单
+
+```text
+□ 前缀缓存启用且路由亲和（第一杠杆）
+□ chunked prefill 生效（长 prompt 不独占 step）
+□ TTFT 按 ISL 分桶观测
+□ 长 prompt 有分层路由/准入/排队策略
+□ prefill 吞吐纳入压测（不只是 TTFT）
+□ RAG 场景的文档 KV 预计算流水线
+```
+
+## 小结
+
+Prefill 优化的优先级很清楚：**先命中（缓存），再排程（chunk），后并行（split/CP），最后才是 kernel**。跳过后两者直接调 kernel，是用最贵的手段解决最便宜的问题。
+
+## 参考资料
+
+- [SARATHI](https://arxiv.org/abs/2308.16369)｜[Infllm/Mooncake prefill 实践](https://kvcache-ai.github.io/Mooncake/)
+- [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)

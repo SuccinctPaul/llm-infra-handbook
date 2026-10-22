@@ -1,0 +1,114 @@
+---
+title: 深挖 · 端侧与边缘推理系统
+description: llama.cpp / GGUF、Apple MLX、ONNX Runtime 与 NPU 路线的架构、量化格式与端云协同模式。
+sidebar_position: 2.20
+---
+
+# 深挖：端侧与边缘推理系统
+
+> 云端之外，推理的另一半战场在设备上。本篇覆盖 llama.cpp/MLX/ONNX 三大端侧路线，以及它们与云端的协同模式。
+
+## 1. 端侧的特殊约束
+
+| 约束 | 云侧 | 端侧 |
+|---|---|---|
+| 显存 | 80–192 GB | 统一内存 8–64 GB（与 OS 共享） |
+| 功耗 | 700W | 5–140 W |
+| 网络 | 假设可用 | 弱网/离线/按流量计费 |
+| 延迟 | 带宽优势 | 本地无网络往返 |
+| 隐私 | 合规难题 | 数据不出设备（天然优势） |
+
+结论：端侧优化目标不是吞吐，而是**给定内存与功耗下的可用性**，以及**离线能力**。
+
+## 2. llama.cpp / GGUF 路线
+
+```text
+特点：C/C++ 实现、CPU/GPU 通用、GGUF 量化格式、生态最大（Ollama/LM Studio 的底座）
+GGUF 量化谱系（体积递减、质量递减）：
+  Q8_0 ≈ FP16 质量；Q6_K 常用甜点；Q4_K_M 主流；Q3/Q2 极限压缩
+```
+
+关键机制：
+
+- **mmap 权重**：按需换入页缓存，启动快（与第 2.11 篇同思路）；
+- **KV Cache 量化**（q8_0 KV）：长上下文必备；
+- **批处理**：`-b` / `-ub` 控制，CPU 上受内存带宽限制；
+- **GPU 卸载**：`-ngl` 控制层卸载量——部分层在 GPU、部分在 CPU（速度/显存连续调节）。
+
+```bash
+# 典型用法（llama.cpp）
+./llama-server -m qwen2.5-7b-instruct-q4_k_m.gguf -c 8192 \
+  -ngl 35 --host 0.0.0.0 --port 8080     # 35 层卸载到 GPU
+```
+
+## 3. Apple MLX 路线
+
+```text
+特点：Apple Silicon 统一内存架构原生设计、LSTM 式张量 API、ANE（神经网络引擎）执行
+2026 年状态（公开信息）：缓存正确性、结构化输出、投机解码均快速成熟；
+生态：Ollama（MLX 后端）、Rapid-MLX、oMLX、Osaurus、Uzu
+适用：Mac 桌面开发、本地 agent、隐私敏感场景
+```
+
+统一内存的含义：**权重 + KV + 激活共享同一内存池**，"显存预算"变成"内存预算"——模型规格表（[速查表](/reference/model-sizing-cheatsheet)）在 Apple Silicon 上要按统一内存重新核算。
+
+## 4. ONNX Runtime / NPU 路线
+
+```text
+适用：Windows on Snapdragon（Hexagon HTP）、Intel NPU、移动 SoC
+路径：模型 → ONNX → 厂商 NPU 编译（如 QNN/Hexagon catalog）
+约束：算子覆盖、动态 shape、量化工具链（INT4/INT8）
+生态：OpenVINO、LiteRT、Qualcomm AI Hub
+```
+
+选型：**算子覆盖优先**——NPU 上缺一个算子就整图回退 CPU，性能断崖。
+
+## 5. 端侧量化格式对比
+
+| 格式 | 路线 | 特点 |
+|---|---|---|
+| GGUF（Q4_K_M 等） | llama.cpp | k-quant 混合精度，生态最广 |
+| MLX 量化 | MLX | 统一内存友好 |
+| ONNX INT4/INT8 | NPU/通用 | 硬件加速前提 |
+| EXL2 | ExLlamaV2 | 桌面 GPU 老牌方案 |
+
+验收一致：**端侧也必须过 golden set**（第 4.9 篇）——端侧掉点直接影响产品。
+
+## 6. 端云协同模式
+
+```text
+1) 端侧预处理 + 云端生成：端侧做 ASR/OCR/摘要，云端大模型做推理（省 token）
+2) 云端预填充 + 端侧 decode：长 system prompt 在云端算好 KV 传给设备（省端侧算力）
+3) 端云路由：简单请求本地、复杂请求上云（级联的物理分布版，见第 3.18 篇）
+4) 离线缓存 + 在线同步：本地模型兜底，联网时同步知识/缓存
+```
+
+模式 2 的实现前提：KV 可跨设备传输（布局标准化仍是开放问题，第 23 篇）。
+
+## 7. 容量与规格（端侧版）
+
+```text
+可用模型 ≈ 统一内存 × 60% / 权重字节
+例：Mac 32GB → 约 19GB 可用 → 7B Q4（约 4GB）+ KV ≈ 8GB，舒适
+    14B Q4（约 8GB）可行；32B Q4（约 18GB）极限
+移动端（8–12GB）：3B Q4 或端侧小模型 + 云端兜底
+```
+
+## 8. 检查清单
+
+```text
+□ 目标设备的内存/功耗/网络画像明确
+□ 量化格式与质量验收（golden set 端侧版）
+□ GPU/NPU 卸载比例实测（速度-内存曲线）
+□ KV 量化启用（长上下文场景）
+□ 端云分工模式选定（预处理/协同/路由）
+□ 离线降级路径（模型不可用时）
+```
+
+## 小结
+
+端侧推理不是"云端的缩小版"，而是**约束完全不同的一套设计**：统一内存、功耗墙、算子覆盖、离线优先。2026 年 MLX 与 llama.cpp 的成熟让"本地 agent"成为现实，而端云协同（KV 跨设备、级联路由）是下一个前沿。
+
+## 参考资料
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)｜[MLX](https://github.com/ml-explore/mlx)｜[ONNX Runtime](https://onnxruntime.ai/)
