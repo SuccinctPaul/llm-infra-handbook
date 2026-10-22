@@ -120,6 +120,18 @@ spec:
 6. 建立版本升级的回归基准（防止驱动/引擎升级引入静默性能回退）
 ```
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| 各代硬件的带宽/容量规格 | [第 7 章](/part2/accelerators) |
+| 多卡怎么切（TP/PP/EP） | [第 9 章](/part2/multi-gpu-parallelism) |
+| PD 分离怎么配 P/D 池 | [第 10 章](/part2/pd-disaggregation) |
+| 多租户如何共享异构卡 | [深挖 · GPU 共享原语](/part2/gpu-sharing-primitives) |
+| 扩缩容如何感知卡型 | [第 15 章](/part3/scheduling-autoscaling) |
+| 故障转移与容灾 | [延伸 · 可靠性与容灾设计](/part3/reliability-and-failover) |
+| 部署拓扑的具体画法 | [深挖 · 部署拓扑图集](/part2/deployment-topologies) |
+
 ## 小结
 
 异构不是过渡态，而是云端推理的常态。2026 年多了一层"形态异构"——设备连编程模型都不再一致。工程上先解决"能跑、可预期、可度量"，把"优雅统一"留给生态演进——这正是开放问题清单存在的意义。

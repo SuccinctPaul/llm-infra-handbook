@@ -131,6 +131,18 @@ def cache_roi(hit_tokens_per_day, prefill_cost_per_mtok, storage_cost_per_gb_mon
 print(f"日净收益: ¥{cache_roi(2e8, 0.5, 2.0, 500, 800, 0.02):.0f}")
 ```
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| KV 的原理与分页实现 | [第 3 章](/part1/kv-cache-management) |
+| 长上下文的 KV 账本 | [第 5 章](/part1/long-context)、[深挖 · 注意力家族推理成本模型](/part1/attention-family-cost-model) |
+| 传输层与开源生态 | [第 20 章](/part4/kv-transfer-ecosystem) |
+| Connector 接口定义 | [KV Connector 接口](/reference/connector-api) |
+| 缓存的对外契约与三价 | [延伸 · Prompt 缓存语义与计费](/part3/prompt-cache-semantics) |
+| 缓存的近似复用与攻击面 | [延伸 · 语义缓存：理论、攻击与工程](/part3/semantic-caching) |
+| 混合线性注意力模型的状态缓存 | [深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention) |
+
 ## 小结
 
 KV Cache 基础设施把"省显存"变成"省现金"。LMCache + Redis 代表了当前最成熟的公开组合，而跨引擎 KV 语义标准化仍是开放问题。

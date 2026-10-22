@@ -109,6 +109,17 @@ ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
 | 4. 算聚合需求 | 与链路总带宽对比，留出 30% 余量 |
 | 5. 压测中验证 | 传输时延 P99 是否随并发上升（拥塞信号） |
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| KV 的原理与分页 | [第 3 章](/part1/kv-cache-management) |
+| 分级缓存怎么设计 | [第 14 章](/part3/kv-cache-infra) |
+| PD 分离的收益判据 | [第 10 章](/part2/pd-disaggregation) |
+| Connector 的接口定义 | [KV Connector 接口](/reference/connector-api) |
+| 集合通信的算法层 | [深挖 · 集合通信算法与拓扑](/part2/collective-communication) |
+| 混合架构的状态如何传输 | [深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention) |
+
 ## 小结
 
 KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。2026 年的新变量是**跨硬件形态的交接接口**开始出现，以及**混合架构给 KV 接口带来的新对象**（递归状态）。

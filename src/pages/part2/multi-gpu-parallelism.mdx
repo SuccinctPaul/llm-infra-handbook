@@ -175,6 +175,17 @@ python -m sglang.launch_server --model-path <moe-model> \
 | 要不要 DP-Attention？ | decode batch 大、attention 层 TP 通信成为瓶颈时 |
 | 要不要 CP？ | 只在 prefill 且序列长度确实超单机容量时 |
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| 集合通信的算法与拓扑 | [深挖 · 集合通信算法与拓扑](/part2/collective-communication) |
+| 长序列怎么切（CP） | [深挖 · 上下文并行（CP）系统工程](/part2/context-parallelism) |
+| MoE 专家怎么放、EPLB 怎么用 | [深挖 · MoE 推理服务工程](/part2/moe-serving-deep-dive) |
+| 跨品牌互联的开放问题 | [第 11 章](/part2/heterogeneous-compute) |
+| 多机部署形态（Ray / LWS） | [深挖 · 部署拓扑图集](/part2/deployment-topologies) |
+| 通信如何被 pref 与 decode 重叠 | [第 10 章](/part2/pd-disaggregation) |
+
 ## 小结
 
 多卡协同的本质是**用通信换容量与算力**。通信在哪个区间是隐形成本、在哪个区间是主要成本，取决于并行策略与 batch 的相互作用——这是第 10 章 PD 分离的动机。

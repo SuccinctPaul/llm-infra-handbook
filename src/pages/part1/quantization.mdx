@@ -130,6 +130,17 @@ assert drop < 0.02, "量化掉点超限，回退或改用 QAT"
 
 **应该看到什么**：`相对掉点: x.xx%`，且断言通过。**建议在脚本里再加一层分布层检查**——同批 prompt 的 token 一致率。若一致率 < 95%，即使任务指标掉点不明显，也应先查是哪个组件的量化在伤分布（常见是 LM head 或 router 被降精度）。
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| 每 token KV 占多少显存 | [第 2 章](/part1/prefill-and-decode)、[深挖 · 注意力家族推理成本模型](/part1/attention-family-cost-model) |
+| 量化后精度掉了怎么办 | [延伸 · 推理评测与质量闭环](/part4/eval-quality-loop) |
+| 换模型/换量化方案的发布流程 | [延伸 · 模型发布、灰度与回滚](/part4/model-release-canary) |
+| FP8 / NVFP4 硬件支持情况 | [第 7 章](/part2/accelerators) |
+| KV 压缩与驱逐的机制细节 | [深挖 · KV 压缩与驱逐](/part1/kv-compression-and-eviction) |
+| 为什么量化会影响数值一致性 | [深挖 · 数值确定性与 Batch Invariance](/part1/determinism-and-batch-invariance) |
+
 ## 小结
 
 量化的本质是用精度换显存与带宽。在推理经济学里，这是一笔通常划算的交易——但必须用数据证明"划算"，而不是假设。三条纪律：**按组件分配精度**、**按层递进的评估**、**把验收标准写进流水线**。

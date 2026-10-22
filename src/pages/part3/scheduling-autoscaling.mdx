@@ -214,6 +214,18 @@ spec:
   6. 缩容冷却窗口设为扩容的 3–5 倍，优先缩缓存价值最低的实例
 ```
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| 容量从流量画像怎么算出来 | [第 16 章](/part3/observability-slo)、[延伸 · 容量规划方法论](/part3/capacity-planning) |
+| 冷启动的权重加载细节 | [深挖 · 权重加载与冷启动工程](/part2/checkpoint-and-weight-loading) |
+| 多租户的公平性算法 | [延伸 · 多租户调度公平性算法](/part3/multi-tenant-scheduling) |
+| 过载控制与背压 | [延伸 · 网关性能、限流与背压](/part3/gateway-traffic-control) |
+| 故障转移与容灾 | [延伸 · 可靠性与容灾设计](/part3/reliability-and-failover) |
+| 告警怎么配、值班怎么排 | [延伸 · 告警与 On-call 工程](/part3/alerting-oncall) |
+| 批通道的独立参数 | [延伸 · 批处理与异步离线推理](/part3/batch-offline-serving) |
+
 ## 小结
 
 弹性的艺术在于"该动的时候动、不该动的时候稳"。推理负载的特殊性（两阶段、异构、缓存亲和、冷启动慢）决定了通用 autoscaling 必须让位于推理感知的调度与容量管理：**扩缩容的信号要选资源需求而非请求数，缩容要走排水，过载控制要做成反馈回路**。

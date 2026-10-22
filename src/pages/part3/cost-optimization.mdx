@@ -142,6 +142,17 @@ print(f"盈亏平衡命中率 ≈ {breakeven_hit_rate():.0%}")   # 约 44%
 
 **应该看到什么**：第一段给出一个 $/M token 量级值；第二段给出约 44% 的盈亏平衡命中率。**把这个数字和你的实测命中率对比**，就得到"该不该开缓存写"的结论，而不是凭感觉。
 
+## 与相邻章节的分工
+
+| 问题 | 去哪一页 |
+|---|---|
+| 成本怎么对外出账（三价） | [延伸 · 计量、计费与多租户账本](/part3/metering-billing) |
+| 缓存折扣的对外契约 | [延伸 · Prompt 缓存语义与计费](/part3/prompt-cache-semantics) |
+| 容量怎么规划 | [第 16 章](/part3/observability-slo)、[延伸 · 容量规划方法论](/part3/capacity-planning) |
+| 降本技术的效果怎么量 | [实战 · 端到端性能调优手册](/part4/performance-playbook) |
+| 批通道为什么更便宜 | [延伸 · 批处理与异步离线推理](/part3/batch-offline-serving) |
+| 什么技术能省带宽 | [第 6 章](/part1/quantization)、[深挖 · KV 压缩与驱逐](/part1/kv-compression-and-eviction) |
+
 ## 小结
 
 推理经济学的核心公式很简单：分子（资源投入）要省，分母（有效产出）要涨。而后者——goodput——恰恰是前面所有章节技术优化的共同出口。2026 年多出来的两条约束是：**输入与输出必须分开计价**，**缓存有明确的盈亏平衡命中率**。

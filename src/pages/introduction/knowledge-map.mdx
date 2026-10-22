@@ -8,6 +8,36 @@ sidebar_position: 0.1
 
 > 目录按"层"组织，但问题不按层出现。本篇按**主题**重组索引——遇到问题时，从这里入口。
 
+## 0. 任务主线：从零到一部署并优化一个 MaaS 平台
+
+如果你的目标就是"**看完这本就能自己把一套 MaaS 建起来并持续优化**"，按这张表走，不要按目录顺序读。每一步都给出"读什么"与"动手做什么"。
+
+| 阶段 | 要回答的问题 | 读 | 动手 |
+|---|---|---|---|
+| **0 立项** | 自建还是采购？要做到什么程度？ | [第 12 章 · MaaS 平台总体架构](/part3/maas-architecture)（成熟度分级）、[第 21 章 · 云厂商案例](/part4/cloud-maas-cases) | — |
+| **1 选型** | 什么模型？几张卡？哪个引擎和框架？ | [部署规格速查表](/reference/model-sizing-cheatsheet)、[第 7 章](/part2/accelerators)、[第 18 章](/part4/engines-survey)、[第 19 章](/part4/serving-frameworks) | — |
+| **2 算账** | 要几卡？瓶颈在算力还是 KV？ | [第 2 章](/part1/prefill-and-decode)、[第 16 章](/part3/observability-slo)、[第 22 章 Day 0](/part4/build-from-scratch) | — |
+| **3 跑通** | 最小可用服务长什么样？ | [第 8 章](/part2/engine-internals)、[第 13 章](/part3/gateway-routing-tenancy) | [实验 4 · 单机部署](/labs/deploy-single-node) |
+| **4 降本** | 缓存怎么上？能不能省算力？ | [第 3 章](/part1/kv-cache-management)、[第 14 章](/part3/kv-cache-infra)、[Prompt 缓存语义](/part3/prompt-cache-semantics)、[语义缓存](/part3/semantic-caching) | [实验 3 · mini RadixAttention](/labs/mini-radix-cache) |
+| **5 扩容** | 并行怎么切？要不要 PD 分离？ | [第 9 章](/part2/multi-gpu-parallelism)、[第 10 章](/part2/pd-disaggregation)、[第 11 章](/part2/heterogeneous-compute) | [实验 5 · PD 分离](/labs/deploy-pd-disaggregation) |
+| **6 度量** | SLO 怎么定？压测怎么做？ | [第 16 章](/part3/observability-slo)、[SLO 体系设计](/part3/slo-design)、[可观测性数据工程](/part3/observability-data-pipeline) | [实验 6 · 压测](/labs/benchmark-lab) |
+| **7 稳态** | 出事了怎么办？怎么值班？ | [故障排查案例库](/part3/troubleshooting)、[可靠性与容灾](/part3/reliability-and-failover)、[事故管理](/part3/incident-management)、[告警与 On-call](/part3/alerting-oncall) | [实验 7 · 故障注入](/labs/chaos-lab) |
+| **8 上线** | 灰度怎么发？质量怎么把关？ | [模型发布、灰度与回滚](/part4/model-release-canary)、[推理评测与质量闭环](/part4/eval-quality-loop) | [实验 8/9 · Capstone](/labs/capstone-moe-serving) |
+| **9 出账** | 成本怎么算？账单怎么出？ | [第 17 章](/part3/cost-optimization)、[计量计费与多租户账本](/part3/metering-billing) | — |
+| **10 进阶** | 怎么持续变强？ | [端到端性能调优手册](/part4/performance-playbook)、[论文精读](/part4/paper-readings)、[2026 前沿追踪](/part4/trends-2026)、[能力模型](/part4/engineer-competency) | [团队项目库](/labs/project-ideas) |
+
+**只做一件事的时候**：先做第 2 步（算账）。容量算错，后面每一步都在错误的基础上做优化。
+
+**第一次上手的最短路径**（一周内能跑起来并有数据）：
+
+```text
+第 1 天：读部署规格速查表 + 第 2 章的 KV 账本 → 算出卡数与并发上限
+第 2 天：做实验 4（单机部署）→ 拿到属于自己硬件的基线
+第 3 天：读第 16 章 → 建一个只看四个指标的看板（TTFT P99、goodput、命中率、排队深度）
+第 4 天：做实验 6（压测）→ 产出第一份 goodput 报告
+第 5 天：读第 22 章的 Day 3–5 → 决定要不要上缓存与 PD 分离
+```
+
 ## 1. 主题域索引
 
 ### KV Cache（全书主线）
@@ -161,4 +191,4 @@ Checkpoint 与格式（权重加载篇）
 
 ## 小结
 
-目录是"层"的视角，知识地图是"问题"的视角。两者合一，才是可检索的知识体系——这也是 96 页之后，这个站点从"书"变成"手册"的关键一跃。
+目录是"层"的视角，知识地图是"问题"的视角。两者合一，才是可检索的知识体系——这也是这个站点从"书"变成"手册"的关键一跃。
