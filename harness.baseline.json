@@ -1,0 +1,203 @@
+{
+  "$comment": "Known pre-existing violations. Reported by `npm run check` as known, not blocking. A new occurrence beyond the recorded count blocks. Regenerate: npm run check:baseline",
+  "entries": [
+    {
+      "file": "index.mdx",
+      "rule": "TXT-010",
+      "count": 1,
+      "message": "连续 6 个以上的短要点未收进表格或代码块"
+    },
+    {
+      "file": "introduction/getting-started.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: mdx"
+    },
+    {
+      "file": "part1/inference-math-toolkit.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part1/spec-decoding-math.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part1/tokenizer-deep-dive.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part1/tokenizer-deep-dive.mdx",
+      "rule": "TXT-008",
+      "count": 1,
+      "message": "表格竖线数不一致: 表头 4，本行 3"
+    },
+    {
+      "file": "part2/collective-communication.mdx",
+      "rule": "SRC-012",
+      "count": 1,
+      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+    },
+    {
+      "file": "part2/gpu-sharing-primitives.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part2/moe-serving-deep-dive.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part2/moe-serving-deep-dive.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part2/moe-serving-deep-dive.mdx",
+      "rule": "SRC-012",
+      "count": 1,
+      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+    },
+    {
+      "file": "part2/scheduler-deep-dive.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/alerting-oncall.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/lora-adapter-serving.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/lora-adapter-serving.mdx",
+      "rule": "SRC-012",
+      "count": 1,
+      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+    },
+    {
+      "file": "part3/multi-tenant-scheduling.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part3/multi-tenant-scheduling.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/observability-slo.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part3/prompt-cache-semantics.mdx",
+      "rule": "TXT-010",
+      "count": 1,
+      "message": "连续 6 个以上的短要点未收进表格或代码块"
+    },
+    {
+      "file": "part3/reliability-and-failover.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part3/request-lifecycle.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/security-governance.mdx",
+      "rule": "TXT-010",
+      "count": 1,
+      "message": "连续 6 个以上的短要点未收进表格或代码块"
+    },
+    {
+      "file": "part3/slo-design.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part3/slo-design.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part3/troubleshooting.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    },
+    {
+      "file": "part4/agentic-rl-inference.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part4/kv-transfer-ecosystem.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part4/model-release-canary.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part4/paper-readings.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part4/serving-frameworks.mdx",
+      "rule": "SRC-011",
+      "count": 1,
+      "message": "页面有性能/收益断言，但没有口径标注"
+    },
+    {
+      "file": "part4/serving-frameworks.mdx",
+      "rule": "SRC-012",
+      "count": 1,
+      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+    },
+    {
+      "file": "part4/trends-2026.mdx",
+      "rule": "SRC-012",
+      "count": 1,
+      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+    },
+    {
+      "file": "reference/metrics-api.mdx",
+      "rule": "MDX-004",
+      "count": 1,
+      "message": "代码围栏语言标签不在白名单: promql"
+    }
+  ]
+}

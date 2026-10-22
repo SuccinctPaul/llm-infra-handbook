@@ -1,0 +1,1 @@
+../../harness-kit/scripts/selftest.mjs
