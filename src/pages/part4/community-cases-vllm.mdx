@@ -1,0 +1,118 @@
+---
+title: 案例 · vLLM 与 SGLang 生产故障库
+description: vLLM 与 SGLang 的生产故障索引：启动、显存、缓存正确性、编译、量化、协议、可观测、多机与容灾，共 32 个可检索案例。
+sidebar_position: 4.30
+---
+
+# 案例 · vLLM 与 SGLang 生产故障库
+
+> 本页是引擎侧生产故障的索引库：每个条目给症状、根因、修复状态与一条可带走的教训，全部可在上游仓库按编号检索复核。这是全书"社区案例"承诺的兑现——数字与结论都有出处。
+
+## 功能概述
+
+- **定位**：[深读规范](/introduction/deep-dive-standard)的第六要素（社区案例）在引擎侧的实例化。读完你能为每类引擎故障说出"长什么样、为什么、怎么修"。
+- **前置知识**：[第 8 章](/part2/engine-internals)的引擎架构、[实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)。
+- **使用方法**：按"症状 → 本页定位 → 上游编号复核 → 在自己环境复现"使用；文末有检索式，版本升级前重跑一遍相关条目。
+
+## 核心内容
+
+### 1. 启动与多机：先 fabric 后引擎
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #8058](https://github.com/vllm-project/vllm/issues/8058) | 多卡启动无限 hang，无报错 | P2P/NVLink 建链失败，集合通信永不完成 | 环境问题；`NCCL_P2P_DISABLE=1` 验证。教训：TP 启动必须有 NCCL 超时与"哪个 rank 卡住"的日志 |
+| [vLLM #8447](https://github.com/vllm-project/vllm/issues/8447) | 双节点 hang，NCCL 报 IB completion 错误 | IB GID 索引误配（IPv6 GID） | 环境问题；显式设 `NCCL_IB_GID_INDEX`。教训：多机 runbook 先收 NCCL 日志与 fabric 验证 |
+| [vLLM #44732](https://github.com/vllm-project/vllm/issues/44732) | 进程活着但 ZMQ 握手永不完成，进程集为空 | 平台相关 IPC  stall | 未确认修复。教训：区分"进程死"与"握手超时"，空集合误导值班 |
+
+### 2. 显存与容量：默认值即容量变更
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #17431](https://github.com/vllm-project/vllm/issues/17431) | V1 启动报无可用缓存块，同命令 V0 可跑 | V1 内存分析更满 + 默认最大序列数 256→1024 | 调参解决。教训：容量规划必须按版本的预留行为建模 |
+| [vLLM #15228](https://github.com/vllm-project/vllm/issues/15228) | V0 能跑的模型 V1 OOM | 同上，默认并发翻四倍 + 图捕获形状膨胀 | 降并发/回 V0。教训：改默认并发必须过 goodput 门禁 |
+| [vLLM #14376](https://github.com/vllm-project/vllm/issues/14376)（修复 [PR #17872](https://github.com/vllm-project/vllm/pull/17872)） | 同机第二模型 OOM，显存看似够 | V1 按总量而非空闲量算预留 | 已修复。教训：拼卡数学必须声明基线（总量 vs 空闲） |
+
+### 3. 缓存正确性：命中率对了内容可能是错的
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #5543](https://github.com/vllm-project/vllm/issues/5543) | temperature=0 下相同 prompt 结果漂移、评测掉分 | 缓存命中路径的 bf16 归约顺序与冷算不同，近 ties 翻转 | 长期 open；`VLLM_BATCH_INVARIANT=1` 可复现一致。教训：前缀缓存在 fp16/bf16 下不是 bit 透明的 |
+| [vLLM #18957](https://github.com/vllm-project/vllm/pull/18957) | 开前缀缓存输出错 | 过期的块跟踪器状态导致命中决策错 | 已合入。教训：缓存 bug 藏在元数据（命中 bookkeeping）不在张量 |
+| [vLLM #40896](https://github.com/vllm-project/vllm/issues/40896) | 首次请求与后续请求输出不同（V1 默认开缓存） | 同 #5543 家族；且"不传参"不等于"关缓存" | 关缓存或 batch 不变量。教训：验收矩阵必须含缓存开关维度 |
+| [SGLang #8726](https://github.com/sgl-project/sglang/issues/8726) | 同 batch 重复 prompt 的 draft 索引越界 | 共享前缀 KV 与 draft 位置状态互扰 | 关 radix 或修隔离。教训：draft 与 target 不得共享可变前缀状态 |
+| [SGLang #27472](https://github.com/sgl-project/sglang/issues/27472)（修复 PR #27474） | 普通请求命中了注入 embeddings 请求的缓存，输出错乱 | 绕过 lookup 的请求仍 insert，且键无身份 | 已修复。教训：绕过查的请求也不得写，不对称即投毒 |
+
+### 4. 编译与图捕获： warmup 是负载的一部分
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #40742](https://github.com/vllm-project/vllm/issues/40742) | 图捕获阶段崩溃（capture 内同步/分配） | Inductor autotune 首次调用在捕获流内触发 benchmark | 关 PDL/融合路径或预热。教训：首次调用 autotune 必须在捕获前强制触发 |
+| [SGLang #9572](https://github.com/sgl-project/sglang/issues/9572)（部分经 PR #8593） | 大 page 下 MLA 后端捕获期崩溃 | 后端块索引更新假设 page_size 为 1 | 大 page 回退到 1。教训：page 大小是 kernel ABI 参数，逐后端逐形状冒烟 |
+
+### 5. 投机解码：接受率是集成测试
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #39940](https://github.com/vllm-project/vllm/issues/39940) | 接受率不变，加速比腰斩 | 版本间 draft/target 调度开销变化 | pin 版本重调。教训：跟踪系统效率，不只跟踪接受率 |
+| [vLLM #38339](https://github.com/vllm-project/vllm/issues/38339) | MTP 接受率个位数，vendor 补丁下正常 | MTP 头与 vendor 配方接线 mismatch | vendor 镜像。教训：MTP 头是模型构件，接受率门禁随 checkpoint |
+| [vLLM #25883](https://github.com/vllm-project/vllm/pull/25883) | Eagle3 draft 加载 KeyError | draft 误用 verifier 量化配置 | 已合入。教训：draft/target 加载配置完全独立 |
+
+### 6. 量化加载：逐格验收
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #7216](https://github.com/vllm-project/vllm/issues/7216) | 在线 FP8 量化启动崩溃（scale 排布） | 在线量化路径的排布假设与实际不符 | 用预量化权重。教训：在线量化与预量化是两条代码路径 |
+| [vLLM #34028](https://github.com/vllm-project/vllm/issues/34028) | 新 tag 的 FP8 checkpoint 拒载（旧版可载） | 配置解析不认新量化 tag | 修复已合入。教训：加载矩阵按版本重跑 |
+| [vLLM #40286](https://github.com/vllm-project/vllm/issues/40286)（修复 PR #40708） | AWQ MoE 权重名 KeyError | 专家 packed 权重映射随架构变 | 已修复。教训：量化加载按"架构 × 量化"逐格验收 |
+
+### 7. 协议兼容：流式是另一套序列化器
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #16340](https://github.com/vllm-project/vllm/issues/16340) | 流式工具调用缺 `type: function`，严格客户端拒收 | SSE 组装路径漏字段，非流式正常 | 后续版本修。教训：流式/非流式分别做 schema conformance |
+| [vLLM #17614](https://github.com/vllm-project/vllm/issues/17614) | 工具调用 token 漏进 reasoning 流 | 流式解析器边界处理 | 后续版本修。教训：推理解析 × 工具解析是独立测试维度 |
+| [vLLM #5749](https://github.com/vllm-project/vllm/issues/5749) | 大 batch 下 detokenizer 增大量化延迟 | 热路径逐 token 调 tokenizer 长度 | V1 重写解决。教训：tokenize/detokenize 按最大 batch 压测 |
+| [vLLM #14623](https://github.com/vllm-project/vllm/issues/14623)（修复 PR #14624） | EOS 污染输出文本，工具测试挂零 | V1 检出停止但 detokenizer 不截断 | 已合入。教训：停止语义跨两组件，测最终文本不测 flag |
+| [SGLang #8031](https://github.com/sgl-project/sglang/issues/8031)（修复 PR #13275） | 特定模型请求返回空文本 | 空解码 token 处理 | 已修复。教训：detokenizer 按新模型词表逐格验收 |
+
+### 8. 可观测与停机：探针必须穿透
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [vLLM #19849](https://github.com/vllm-project/vllm/issues/19849)（修复 PR #36451） | EngineCore 死后 `/health` 仍 200，所有请求 hang | V1 多进程无存活协议，健康检查是空函数 | 已合入往返 ping。教训：健康检查必须走请求路径往返 |
+| [vLLM 安全公告 GHSA-5fj9-pfhr-6j48](https://github.com/vllm-project/vllm/security/advisories/GHSA-5fj9-pfhr-6j48) | metrics 无界增长打爆内存 | 请求方法原样进 label | 按公告修复。教训：无界字符串禁入 label |
+| [vLLM #24885](https://github.com/vllm-project/vllm/issues/24885) | SIGTERM 杀掉在途请求 | 无停机语义约定 | `--shutdown-timeout` 已发版。教训：排空是有 SLO 的功能 |
+
+### 9. SGLang PD 与 HiCache
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [SGLang #13054](https://github.com/sgl-project/sglang/issues/13054) | 一次传输抖动后 P-D 会话永久 500 | 粘滞黑名单（失败一次即永久） | 换熔断 + 半开重探。教训：瞬时故障配断路器，不配黑名单 |
+| [SGLang #15674](https://github.com/sgl-project/sglang/issues/15674) | P/D 不同 TP 度低 QPS 偶发、高 QPS 全挂 | 跨拓扑传输会话冲突 + 粘滞放大 | 对齐 TP 度。教训：PD 配对是拓扑契约，联调时约束 |
+| [SGLang #16771](https://github.com/sgl-project/sglang/issues/16771)（修复 PR #16779） | HiCache 非法内存访问 | 分层传输索引 bug | 次日合入。教训：缓存索引按模型布局 adversarial 测试 |
+| [SGLang #24018](https://github.com/sgl-project/sglang/issues/24018) | SSD 层逐出后永不读回（write-only 缓存） | 描述符 bookkeeping 缺失 | 关 SSD 层。教训：每层缓存必须做"逐出后读回"测试 |
+
+## 配置与命令参考
+
+```bash
+# 版本升级前的故障回归检索（概念，语法以 GitHub 为准）
+# repo:vllm-project/vllm is:issue "No available memory for the cache blocks"
+# repo:vllm-project/vllm is:issue prefix caching incorrect OR inconsistent OR determinism
+# repo:vllm-project/vllm is:issue EngineCore ZMQ OR EngineDeadError OR "health" hang
+# repo:sgl-project/sglang is:issue disaggregation "KVTransferError" OR failed_sessions
+# 做法：升级前按上表分类各取 1 个编号，确认"已修复"且"修复版本 ≤ 目标版本"
+```
+
+## 小结
+
+- 多机先查 fabric：P2P 建链与 GID 配置是两大无报错 hang 源，联调时先跑集合通信基线再看引擎。
+- 默认值即容量变更：最大序列数、prefix 开关、预留行为的变化都要过 goodput 门禁；验收矩阵含缓存开关维度。
+- 缓存正确性三问：bit 透明吗（fp16 下否）、元数据对吗、读写对称吗；图捕获前强制 warmup，page 大小按后端逐格冒烟。
+- 投机解码看系统效率而非接受率，draft 配置独立，MTP 门禁随 checkpoint；量化加载按"架构 × 量化 × 在线/预量化"逐格验收。
+- 流式与非流式分别做 conformance；健康检查走请求路径往返；PD 失败配熔断不配黑名单，缓存每层做逐出读回测试。
+
+## 参考资料
+
+- [vLLM 官方文档](https://docs.vllm.ai/)｜[SGLang 官方文档](https://docs.sglang.ai/)（以官方文档为准）
+- 本页全部编号均可在对应仓库按编号检索：`vllm-project/vllm`、 `sgl-project/sglang`
+- [实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)｜[延伸 · 故障排查案例库](/part3/troubleshooting)

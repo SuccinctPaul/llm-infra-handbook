@@ -1,0 +1,116 @@
+---
+title: 深读规范 · 每个优化点的六要素
+description: 本书对每一个推理优化点统一按"原理/工具链/性能分析/方法论/常见问题/社区案例"六要素组织；附全书优化点总表与缺口清单。
+sidebar_position: 4
+---
+
+# 深读规范：每个优化点的六要素
+
+> 本页是全书的**阅读契约**：任何一个优化点，读完对应页面后你应该能回答下面六个问题。答不上来，说明该处内容还不够——这是本书的验收标准，也是你自研系统时的 checklist。
+
+推理优化的文献和博客有一个通病：**只给结论，不给判据**。"打开某个 flag 提速 30%" 这类信息在你自己的硬件、模型、负载上往往不成立。本书拒绝这种写法。每一个优化点（lever）都按同一结构组织：
+
+## 六要素
+
+| # | 要素 | 你要能回答的问题 | 为什么重要 |
+|---|------|------------------|-----------|
+| 1 | **原理与前因后果** | 这个优化在对抗什么物理/经济约束？没有它会怎样？机制是什么？边界条件是什么？ | 不懂原理就只能背配置；换个模型/负载，配置全部失效 |
+| 2 | **工具链** | 用什么启用它？用什么观测它？用什么调试它？ | 优化不可观测 = 不存在；无法回滚 = 不敢上线 |
+| 3 | **性能分析与优化** | 收益怎么量化？口径是什么？瓶颈在哪一级（GPU/CPU/网络/存储）？ | 没有口径的"提速"是玄学；不同团队的数字不可比 |
+| 4 | **方法论** | 什么时候该用/不该用？与哪些手段互斥或叠加？优先级顺序？ | 优化手段之间有大量冲突（如投机解码 vs 高并发吞吐） |
+| 5 | **常见问题** | 生产环境有哪些坑、误区和故障模式？ | 书里不写坑，读者就会在凌晨三点的告警里学到 |
+| 6 | **社区案例** | 开源社区用真实数据验证过什么？怎么在自己环境复现？ | 建立"这不是纸上谈兵"的信心；提供可对标的基线 |
+
+## 全书优化点总表
+
+按"先地基、再引擎、后平台"的顺序，每个优化杠杆对应六要素的落点：
+
+| 优化杠杆 | ① 原理 | ② 工具链 | ③ 分析/量化 | ④ 方法论 | ⑤ 常见问题 | ⑥ 社区案例 |
+|---|---|---|---|---|---|---|
+| Continuous Batching | [prefill-and-decode](/part1/prefill-and-decode) | 引擎调度日志 | [scheduler-deep-dive](/part2/scheduler-deep-dive) | [performance-playbook](/part4/performance-playbook) | [troubleshooting](/part3/troubleshooting) | [vLLM 故障库](/part4/community-cases-vllm) |
+| PagedAttention / KV 显存管理 | [kv-cache-management](/part1/kv-cache-management) | BlockPool 指标 | [paged-attention-source-tour](/part1/paged-attention-source-tour) | [inference-math-toolkit](/part1/inference-math-toolkit) | OOM 排查 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 前缀缓存 / RadixAttention | [kv-cache-management](/part1/kv-cache-management) | 命中率指标 | [mini-radix-cache](/labs/mini-radix-cache) | [kv-cache-infra](/part3/kv-cache-infra) | [kv-compression-and-eviction](/part1/kv-compression-and-eviction) | [KV 传输故障库](/part4/community-cases-cache) |
+| Chunked Prefill | [prefill-and-decode](/part1/prefill-and-decode) | TTFT/ITL 曲线 | [prefill-optimization](/part2/prefill-optimization) | [scheduler-deep-dive](/part2/scheduler-deep-dive) | "总计算减少"误解 | [vLLM 故障库](/part4/community-cases-vllm) |
+| PD 分离 | [pd-disaggregation](/part2/pd-disaggregation) | P/D 双池指标 | [production-maas-architecture](/part3/production-maas-architecture) | P:D 配比推导 | PD 五类故障 | [SGLang PD 案例](/part4/community-cases-vllm) |
+| 量化（FP8/INT4/NVFP4） | [quantization](/part1/quantization) | 逐层精度验收 | [moe-serving-deep-dive](/part2/moe-serving-deep-dive) | 按序验收流程 | 质量回归 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 投机解码 | [spec-decoding-math](/part1/spec-decoding-math) | 接受率指标 | [mini-speculative-decoding](/labs/mini-speculative-decoding) | S(k) 判据 | 高并发收益衰减 | [vLLM 故障库](/part4/community-cases-vllm) |
+| TP/PP/DP/EP/CP | [multi-gpu-parallelism](/part2/multi-gpu-parallelism) | NCCL/通信指标 | [collective-communication](/part2/collective-communication) | EP 度 regime 判据 | 通信瓶颈误判 | [vLLM 故障库](/part4/community-cases-vllm) |
+| CUDA Graph / 编译栈 | [cuda-graph-and-compilation](/part2/cuda-graph-and-compilation) | 图捕获日志 | CPU 开销剖析 | 何时关闭 | 形状分桶抖动 | [vLLM 故障库](/part4/community-cases-vllm) |
+| Kernel 优化 | [kernel-deep-dive](/part2/kernel-deep-dive) | nsys 时间线 | Roofline 定位 | 融合边界 | 精度回归 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 调度器策略 | [scheduler-deep-dive](/part2/scheduler-deep-dive) | 队列深度指标 | 统一 token 预算模型 | TTFT↔ITL 取舍 | 饥饿与抢占风暴 | [vLLM 故障库](/part4/community-cases-vllm) |
+| KV 卸载（LMCache/Redis） | [kv-transfer-ecosystem](/part4/kv-transfer-ecosystem) | L0/L1/L2 命中率 | [lmcache-cost-engineering](/part4/lmcache-cost-engineering) | 2 GB/s 临界模型 | 一致性陷阱 | [KV 传输故障库](/part4/community-cases-cache) |
+| 长上下文（CP/YaRN/稀疏） | [long-context](/part1/long-context) | CP 通信占比 | [context-parallelism](/part2/context-parallelism) | CP 有效三条件 | 切分负载陷阱 | [paper-readings](/part4/paper-readings) |
+| 多模态推理 | [multimodal-serving](/part3/multimodal-serving) | encoder cache 命中 | [multimodal-kernels](/part2/multimodal-kernels) | EPD 三分离 | 预处理陷阱 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 网关与智能路由 | [gateway-routing-tenancy](/part3/gateway-routing-tenancy) | 路由决策日志 | [ai-gateway-selection](/part4/ai-gateway-selection) | 四级路由选型 | SSE 缓冲 | [平台故障库](/part4/community-cases-platform) |
+| 弹性与冷启动 | [scheduling-autoscaling](/part3/scheduling-autoscaling) | 扩缩指标 | [checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading) | 冷启动预算 | 加载抖动 | — |
+| 多租户与隔离 | [multi-tenant-scheduling](/part3/multi-tenant-scheduling) | 配额指标 | [multitenant-context](/part4/multitenant-context) | DRF/底线份额 | noisy neighbor | [跨租户污染](/part4/community-cases-cache) |
+| 可观测体系 | [observability-slo](/part3/observability-slo) | 指标/日志/追踪 | [observability-platform](/part4/observability-platform) | 症状/原因分层 | 基数爆炸 | [平台故障库](/part4/community-cases-platform) |
+| 成本工程 | [cost-optimization](/part3/cost-optimization) | 每 token 成本账 | [lmcache-cost-engineering](/part4/lmcache-cost-engineering) | 缓存即计费 | 命中率虚高 | [KV 传输故障库](/part4/community-cases-cache) |
+| 高可用/容灾 | [reliability-and-failover](/part3/reliability-and-failover) | 故障矩阵 | [ha-dr-multiactive](/part4/ha-dr-multiactive) | 多活分级 | 脑裂/缓存错位 | [平台故障库](/part4/community-cases-platform) |
+| 异构算力 | [heterogeneous-compute](/part2/heterogeneous-compute) | 混部指标 | [multi-model-heterogeneous-deploy](/part4/multi-model-heterogeneous-deploy) | 亲和域调度 | 跨代际 EP 混部 | [平台故障库](/part4/community-cases-platform) |
+| 约束解码 | [constrained-decoding-deep-dive](/part1/constrained-decoding-deep-dive) | 拒绝率指标 | mask 开销模型 | 与采样顺序 | mask 时序错误 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 采样策略 | [sampling-strategies-deep-dive](/part1/sampling-strategies-deep-dive) | 分布变化观测 | top-k 排序开销 | 参数顺序 | 与缓存的交互 | [vLLM 故障库](/part4/community-cases-vllm) |
+| 数值确定性 | [determinism-and-batch-invariance](/part1/determinism-and-batch-invariance) | 逐位比对 | 判定树 | 评测流水线约定 | batch 组成漂移 | [vLLM 故障库](/part4/community-cases-vllm) |
+
+## 自建机房 MaaS 落地路径（四层分工）
+
+自建机房的内容按四层分工组织，互不重复：
+
+| 层 | 内容 | 位置 |
+|---|---|---|
+| 蓝图（建什么、按什么顺序、验收标准） | Part 5 · Capstone 总览与 5.1–5.11 章 | `/part5` |
+| 工程深挖与证据（为什么、故障长什么样、上游编号） | part4 落地链 10 页 + 社区故障库 3 页 | 下表 |
+| 施工硬交付物（版本矩阵、镜像、端口、K8s 配置） | 部署工程篇 | `/deploy-eng` |
+| 商务（交付、订阅、SLA、定价） | 服务商篇 | `/delivery` |
+
+part4 落地链按从机房到 Goodput 的依赖顺序读（每页头部有"分工"行指向 part5 对应章节）：
+
+| 步骤 | 页面 | 回答 |
+|---|---|---|
+| 1. 机房验收 | [专题 · 自建机房高性能计算架构](/part4/datacenter-architecture) | 电、网、盘、拓扑是否达标，输出机房能力卡 |
+| 2. 资源管理 | [专题 · GPU 集群资源管理与调度](/part4/gpu-resource-management) | 用什么调度器，隔离边界在哪 |
+| 3. 引擎部署 | [实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy) | 版本、NCCL、容量账本、停机语义 |
+| 4. 可观测 | [专题 · 推理可观测平台建设](/part4/observability-platform) | 四层信号、看板、告警 |
+| 5. 压测 | [实战 · 性能压测平台与方法](/part4/load-testing-platform) | 开环画像、工具选型、goodput 报告 |
+| 6. 容灾 | [延伸 · 高可用、容灾与多活设计](/part4/ha-dr-multiactive) | 故障分级、演练清单 |
+| 7. 网关 | [专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection) | 选型、SSE 坑、错误透传 |
+| 8. 缓存降本 | [专题 · LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering) | 盈亏点、九条红线、salt 验收 |
+| 9. 租户 | [专题 · 多租户与上下文管理](/part4/multitenant-context) | 隔离、配额、缓存键 |
+| 10. 多模型 | [专题 · 多模型异构部署](/part4/multi-model-heterogeneous-deploy) | 分池、版本向量、拼盘 |
+| 证据 | [三座社区故障库](/part4/community-cases-vllm) | 引擎、KV、平台共 60+ 可检索案例 |
+
+**主线 A · 我要部署一个服务**：先读 [自建机房架构](/part4/datacenter-architecture) 建立全局图 → 按上表顺序推进 → 用 [实验 12 生产部署](/labs/deploy-production-maas) 落地。
+
+**主线 B · 我要做性能优化**：从 [inference-math-toolkit](/part1/inference-math-toolkit) 建立账本 → [performance-playbook](/part4/performance-playbook) 确定优先级 → 每个杠杆按六要素读全 → [reproduction-lab](/part4/reproduction-lab) 在自有硬件复现。
+
+**主线 C · 我要面试/汇报**：[maas-system-design](/part4/maas-system-design) 练综合题 → [paper-readings](/part4/paper-readings) 建立学术对话能力 → [engineer-competency](/part4/engineer-competency) 定位能力等级。
+
+## 诚实的缺口清单
+
+以下六要素覆盖度不足，标注出来避免"假装完整"：
+
+| 缺口 | 现状 | 计划 |
+|---|---|---|
+| 引擎层 GPU 侧 profiling 逐案例 | 有工具说明（debugging-toolchain），缺"一个真实优化从 nsys 到合并"的完整走查 | 后续补充 profiling 实战案例页 |
+| 国产卡逐厂商调优参数 | [china-ecosystem](/part4/china-ecosystem) 覆盖路线与差异，缺逐卡调参手册 | 依赖社区文档，书中给检索路径 |
+| 2026 下半年后的新版本特性 | [trends-2026](/part4/trends-2026) 有时效标注 | 每章标注"以官方文档为准" |
+| 社区案例的持续更新 | 三座故障库（[引擎](/part4/community-cases-vllm)、[KV](/part4/community-cases-cache)、[平台](/part4/community-cases-platform)）给出检索路径 | 每季度按检索式复核编号状态 |
+
+## 写作与贡献规范
+
+新增内容必须满足：
+
+1. 每个优化声明至少给出**一个量化口径**（硬件/模型/负载/度量）；
+2. 版本敏感参数标注"以官方文档为准"，并写明验证时使用的版本；
+3. 代码示例必须可运行（优先单文件、零外部依赖），或明确标注环境要求；
+4. 散文中的小于号写成中文（"低于 40%"），避免 MDX 解析错误（见 `npm run check:mdx`）；
+5. 引用社区数据必须给出来源链接与口径，禁止二手转述不标注。
+6. 跨页数字一致性：0.5 秒固定开销、2 GB/s 临界、MIG 7 实例等全书共用数字，改任一处必须 grep 全仓同步所有引用页，并在提交信息里说明。
+7. 代码围栏必须独占一行：围栏起始符不能跟在散文行尾，否则围栏不生效且后续所有围栏语义反转（表现为 H1 数量暴增、章节丢失）。
+
+## 参考资料
+
+- [vLLM 官方文档](https://docs.vllm.ai/)｜[SGLang 官方文档](https://docs.sglang.ai/)
+- [LMCache 官方仓库](https://github.com/LMCache/LMCache)
+- SGLang HiCache 系统设计（见 SGLang 官方文档，以官方文档为准）
+- Mooncake 获 FAST 2025 最佳论文奖（清华大学新闻，纯文本来源）

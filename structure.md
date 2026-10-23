@@ -459,7 +459,52 @@
 是 MaaS 进入生产后才会暴露、且无法靠引擎调参解决的四件事。
 ```
 
+### 5.9 v5 增补（第十一轮）：自建机房 MaaS 落地链与社区证据层
+
+```text
+这一轮回答："任何人想部署优化生产级 MaaS，都能从这本书里拿到什么"。
+新增 part4 落地链 10 页 + 社区故障库 3 页 + 六要素契约页改写。
+与并行建设的 part5（Capstone 蓝图）、deploy-eng（施工细节）、delivery（服务商篇）
+按四层分工共存，互不重复：
+
+- part5：Capstone 总蓝图——建什么、按什么顺序建、验收标准是什么（决策层，偏短）
+- part4 本轮新增：工程深挖与证据——为什么这样建、生产故障长什么样、上游编号是什么
+- deploy-eng：施工硬交付物——版本矩阵、镜像、端口表、K8s 配置（交付现场直接用）
+- delivery：服务商篇——把平台能力变成交付与订阅收入（商务层）
+
+part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部有"分工"行指向 part5 对应章节）：
+1) 专题 · 自建机房高性能计算架构（part4/datacenter-architecture）
+   机房三约束（电/网/盘）→ 输出《机房能力卡》；对应 [5.1](/part5/architecture)
+2) 专题 · GPU 集群资源管理与调度（part4/gpu-resource-management）
+   设备插件 / MIG / HAMi / Volcano / Kueue 选型与隔离边界；对应 [5.2](/part5/resource-management)
+3) 实战 · vLLM 单卡与多卡生产部署（part4/vllm-production-deploy）
+   版本锁定、NCCL 联调、KV 容量账本、停机语义；对应 [5.3](/part5/vllm-deploy-debug)
+4) 专题 · 推理可观测平台建设（part4/observability-platform）
+   GPU/引擎/网关/业务四层信号、Cardinality 红线、追踪规范；对应 [5.4](/part5/observability)
+5) 实战 · 性能压测平台与方法（part4/load-testing-platform）
+   开环与闭环、画像四维度、工具选型、goodput 验收模板；对应 [5.5](/part5/benchmark-platform)
+6) 延伸 · 高可用、容灾与多活设计（part4/ha-dr-multiactive）
+   故障分级、熔断语义、混沌验证清单；对应 [5.6](/part5/ha-dr)
+7) 专题 · AI 网关选型与生产实践（part4/ai-gateway-selection）
+   七网关对照、SSE 四坑、错误透传、token 预算；对应 [5.7](/part5/ai-gateway)
+8) 专题 · LMCache 降本工程与生产红线（part4/lmcache-cost-engineering）
+   盈亏平衡命中率、九条红线、salt 对比验收；对应 [5.8](/part5/lmcache-cost)
+9) 专题 · 多租户与上下文管理（part4/multitenant-context）
+   三层隔离、配额模型、亲和路由、缓存键四维；对应 [5.9](/part5/multi-tenant) 与 [5.10](/part5/multi-tenant-context)
+10) 专题 · 多模型异构部署（part4/multi-model-heterogeneous-deploy）
+    五池划分、LoRA 纪律、版本向量、拼盘容量；对应 [5.11](/part5/multi-model)
+
+证据层（三座社区故障库，共 60+ 可检索案例，part5 蓝图引用本层做证据）：
+- 案例 · vLLM 与 SGLang 生产故障库（part4/community-cases-vllm，32 项）
+- 案例 · KV 缓存与传输故障库（part4/community-cases-cache，LMCache/Mooncake/NIXL/Redis）
+- 案例 · 平台组件生产故障库（part4/community-cases-platform，调度器/网关/控制面）
+
+契约页改写：introduction/deep-dive-standard.mdx 的六要素总表路由修正，
+新增"自建机房 MaaS 落地路径"章节说明四层分工。
+```
+
 ### 5.8 v5 增补（第六至十轮）：结构、深度与前沿
+
 
 ```text
 第六轮（结构合理性）发现并修复了三个结构性问题：

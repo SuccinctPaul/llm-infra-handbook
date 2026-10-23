@@ -1,0 +1,148 @@
+---
+title: 专题 · AI 网关选型与生产实践
+description: 推理网关的职责、开源选型对比、SSE 生产坑、错误透传与限流语义，以及上线清单。
+sidebar_position: 4.26
+---
+
+# 专题 · AI 网关选型与生产实践
+
+> 网关是 MaaS 的咽喉：协议归一、认证限流、路由、透传错误都在这里。它也是最容易被低估的一层——"转发而已"的心态会在第一个流式大流量夜晚付出代价。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的接入层设计。读完你能按路由需求选网关，并避开 SSE 与错误处理的经典坑。
+- **前置知识**：[第 13 章](/part3/gateway-routing-tenancy)的路由策略、[延伸 · 网关性能、限流与背压](/part3/gateway-traffic-control)。
+- **口径说明**：各网关行为以官方文档与仓库为准；社区故障编号均可在对应仓库检索复核。
+- 分工：总体蓝图见 [5.7 AI 网关](/part5/ai-gateway)；本页是选型对照与 SSE 生产坑的工程深挖。
+
+## 核心内容
+
+### 1. 网关的五项职责
+
+| 职责 | 内容 | 做不好会怎样 |
+|---|---|---|
+| 协议归一 | OpenAI 兼容接口、SSE/非流式、Responses/Anthropic 方言 | 下游 SDK 解析失败，表现为"模型坏了"实为网关坏了 |
+| 认证与限流 | API Key、按 token 计量、配额 | 无界请求打穿引擎；计费对不上账 |
+| 路由 | 缓存亲和、PD 感知、负载、级联 | 命中率腰斩、P/D 失衡、小模型空转 |
+| 错误透传 | 上游错误原样返回，不二次包装 | 客户端重试逻辑全错，排障指向错误方向 |
+| 可观测 | trace 透传、路由决策日志、网关开销度量 | 跨层对不上账，优化无从下手 |
+
+网关的选型结论很大程度上由路由需求决定：只需要轮询与限流，通用网关够用；要前缀亲和、PD 感知、KV 感知，必须用推理专用网关（EPP/AIBrix/Dynamo Router）。
+
+### 2. 开源选型对比（事实以官方仓库与文档为准）
+
+| 网关 | 协议/流式 | 限流单位 | 路由维度 | 许可 |
+|---|---|---|---|---|
+| LiteLLM Proxy | OpenAI 兼容 + 多家方言透传；自报开销中位数 8ms、P99 45ms（特定压测 rig 下，见案例库） | 请求 + token | fallbacks、多部署 failover、least-cost | MIT |
+| Envoy AI Gateway | 经 ext-proc 的 OpenAI 兼容；SSE 链路必须全程禁缓冲 | token 公式 + Redis 计数 | 模型改写、前缀/负载感知 EPP、InferencePool | Apache-2.0 |
+| APISIX AI | 多家模型归一 + 重试/健康检查 | token（按路由/服务/消费者，固定或滑动窗口） | 权重、健康、prompt 防护与缓存 | Apache-2.0 |
+| Kong AI Gateway | 多 LLM 代理 + L7 token 分析 | token/请求（高级能力企业版） | 负载、failover、prompt 改写 | 混合（开源 + 企业） |
+| AIBrix Gateway | 面向 vLLM/SGLang/TRT-LLM；引擎状态实时路由 | 推理指标驱动的自动扩缩 | 前缀/PD/会话亲和、LoRA 感知 | Apache-2.0 |
+| llm-d Router（EPP） | Gateway API InferencePool；filter→score→pick | 目标驱动（InferenceObjective） | KV 局部性、负载、延迟预测 | Apache-2.0 |
+| Dynamo Router | 解耦 prefill/decode + NIXL 传输 | SLA 驱动（Planner） | 会话亲和、KV 命中、异构引擎 | Apache-2.0 |
+
+选型判据：已有 Envoy 体系 → Envoy AI Gateway；要最快落地多模型代理 → LiteLLM；K8s 原生 + KV 感知路由 → llm-d；自研路由 → 先读 EPP 的 filter/score/pick 设计再动手，不要从零发明。
+
+### 3. SSE 生产坑：流式是另一套协议
+
+非流式调通不代表流式可用。社区反复验证的四类坑（编号见[案例 · 平台组件生产故障库](/part4/community-cases-platform)）：
+
+1. **链路缓冲**：代理、Ingress、CDN 任何一跳开了缓冲，流式退化成"等全生成完一次返回"。SSE 路由必须全程禁缓冲（`X-Accel-Buffering: no` 类语义），验收用"TTFT + chunk 间隔"而不是总时间。
+2. **错误序列化分支**：首字节前的参数错误必须按同步 JSON 返回（HTTP 400 + JSON），首字节后的失败才走 SSE 错误帧。分支错了，严格客户端直接拒收。
+3. **Responses 事件缺失**：Chat-Completions 的 SSE 优化不能照搬到 Responses API——后者是状态机，缺了建 lifecycle 事件，严格 SDK 直接报错。新增协议方言必须用官方 SDK 做 conformance 测试。
+4. **透传编码**：passthrough 代理必须保持或显式解码各家 framing，曾出现过 Python bytes 字面量原样透传导致 SDK 解析失败的案例。
+
+上线门禁：用生产客户端 SDK（而非 curl）跑一遍"流式 + 工具调用 + 错误注入"三件套。
+
+### 4. 错误透传：网关不得"好心办坏事"
+
+真实先例：网关把上游的标准错误信封二次包装成字符串，客户端看到的是 `message` 里套着一层 JSON 字符串，`code` 全是空——重试、分级、告警全错。规则只有两条：上游错误信封原样透传；扁平与嵌套两种引擎错误形状在网关归一一次，不要每条路由各包一层。网关自身的错误（限流、认证、超时）用明确区分的 code，避免与引擎错误混淆。
+
+### 5. 限流语义：token 是预算，不是计数器
+
+推理限流的单位是 token，不是请求：`limitRequestCosts` 这类按"输入 + N×输出"计费的 CEL 表达式 + Redis 作为预算源，是生产验证过的形态。注意三点：流式请求的输出 token 是逐步产生的，预算要支持预留与结算两阶段；限流拒绝必须带 `Retry-After`，让客户端退避而不是重试风暴；配额维度（租户/模型/key）与缓存键的租户维度一致，否则限流与隔离各说各话（见多租户页）。
+
+### 6. 网关自身的性能与压测
+
+网关是数据面的额外一跳，开销必须量化：LiteLLM 公布过特定 rig 下的开销数字（中位数与 P99、前提是固定节点/并发/数据集），引用时必须连带 rig 一起引用，裸数字无意义。网关压测要点：压的是网关本身（直连 mock 上游，排除引擎波动）；看 P99 开销与 CPU 的关系；大包（长上下文）与小包分开测——网关的瓶颈常在 header/鉴权与 body 拷贝，不在路由算法。
+
+### 7. 上线清单
+
+```text
+□ 协议：OpenAI 兼容 + 流式，用严格 SDK 跑三件套（流式/工具调用/错误注入）
+□ SSE：全链路禁缓冲，TTFT 与 chunk 间隔达标
+□ 错误：上游信封原样透传；网关错误 code 与引擎错误不混淆
+□ 限流：token 预算 + Redis 源 + Retry-After；拒绝率进告警
+□ 路由：亲和/PD/级联策略与引擎池联动；路由决策进日志
+□ 可观测：trace_id 透传到引擎；网关 QPS 与引擎在途数可对账
+□ 开销：网关 P99 开销有数，且随并发可预期
+□ 发布：网关配置变更同样走灰度（一条坏路由全量推送等于全站故障）
+```
+### 8. 定量深挖：token 预算与开销测量
+
+**预算公式。** 按"输入 + 3×输出"计费的表达式含义：输出 token 的成本权重是输入的 3 倍（解码是访存 bound）。租户预算示例：
+
+```text
+套餐 100 万 token/天 = input + 3 × output
+典型问答 ISL 500/OSL 200 → 单请求成本 500 + 600 = 1100 单位 → 约 900 请求/天
+长文档 ISL 8000/OSL 200 → 单请求 8600 单位 → 约 116 请求/天
+```
+
+同一个"100 万 token"套餐，负载形态不同，可服务请求数差 8 倍——配额必须按画像标定。
+
+**开销测量。** 网关 P99 开销 = 网关 TTFT P99 − 引擎 TTFT P99（同时段同画像）。大包（32k 上下文）与小包分开测：网关瓶颈常在 header 鉴权与 body 拷贝，不在路由算法。
+### 9. 落地：EPP 路由配置实例
+
+KV 感知路由的决策链是 filter → score → pick（概念示意，字段以 Gateway API InferenceExtension 与 llm-d 官方文档为准，不要照抄）：
+
+```yaml
+# 推理池：声明"同一模型的实例是一个池"
+# 字段与版本以官方文档为准；下面只表达"要配什么"，不承诺字段名
+pool:
+  model: "<m>"
+  instances: ["prefill-0", "prefill-1", "decode-0", "decode-1"]
+routing:
+  filter:  # 先过滤：掉不健康、过载、版本不对的实例
+    - healthy
+    - version_match
+    - queue_below_limit
+  score:  # 再打分：前缀命中权重最高，其次负载与延迟预测
+    - prefix_hit_weight: 0.6
+    - load_weight: 0.3
+    - latency_prediction_weight: 0.1
+  pick: top_1  # 取最高分；会话亲和场景改 sticky
+```
+
+三条铁律：亲和（prefix_hit）权重永远最高——路由把会话打散，缓存部分的全部投入归零；打分输入必须来自引擎实时状态（队列、上报的命中），而不是静态配置；路由决策写日志，否则命中率掉了无从归因（见[多租户与上下文管理](/part4/multitenant-context)的排查三问）。
+
+## 配置与命令参考
+
+```bash
+# SSE 链路冒烟（概念，header 名以网关文档为准）
+curl -N http://<gateway>/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "<m>", "messages": [{"role": "user", "content": "hi"}], "stream": true}' \
+  | head -5
+# 应看到：首个 data 帧在 TTFT 量级到达，而非等全量生成；长时间无输出先查各跳缓冲
+
+# 限流冒烟
+for i in $(seq 1 200); do curl -s -o /dev/null -w '%{http_code}\n' http://<gateway>/v1/models -H "Authorization: Bearer <key>"; done | sort | uniq -c
+# 应看到：超限后出现 429 + Retry-After，而非超时或 500
+```
+
+## 小结
+
+- 网关五职责：协议归一、认证限流、路由、错误透传、可观测；路由需求决定选型。
+- 流式是另一套协议：全链路禁缓冲、错误分首字节前后、方言用官方 SDK 做 conformance。
+- 上游错误原样透传；网关错误 code 与引擎错误严格区分。
+- 限流单位是 token 预算（Redis 为源），拒绝带 `Retry-After`，维度与租户隔离对齐。
+- 网关开销引用必须连带压测 rig；配置变更走灰度，一条坏路由全量推送等于全站故障。
+
+## 参考资料
+
+- [LiteLLM 性能路线讨论](https://github.com/BerriAI/litellm/discussions/15933)（开销数字与 rig，以原文为准）
+- [Envoy Gateway #3706：缓冲 API](https://github.com/envoyproxy/gateway/issues/3706)｜[Envoy AI Gateway 文档](https://aigateway.envoyproxy.io/docs/1.0/concepts/architecture/data-plane)
+- [APISIX AI 网关文档](https://apisix.apache.org/docs/apisix/plugins/ai-rate-limiting)
+- [AIBrix #2578：网关二次包装错误](https://github.com/vllm-project/aibrix/issues/2578)
+- [第 13 章](/part3/gateway-routing-tenancy)｜[延伸 · 网关性能、限流与背压](/part3/gateway-traffic-control)
+- [案例 · 平台组件生产故障库](/part4/community-cases-platform)

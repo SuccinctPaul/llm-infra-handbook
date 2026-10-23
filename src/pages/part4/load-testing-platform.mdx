@@ -1,0 +1,215 @@
+---
+title: 实战 · 性能压测平台与方法
+description: 推理压测的正确方法：开环与闭环、负载真实性、工具选型、goodput 口径与验收报告模板。
+sidebar_position: 4.24
+---
+
+# 实战 · 性能压测平台与方法
+
+> 推理压测的失败很少是"工具不会用"，而是"测了个假负载，得了个真结论"。本页把负载模型、工具选型、反模式清单与验收模板一次讲清。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的性能验证层。读完你能搭建压测流水线，输出同口径可比的 goodput 报告。
+- **前置知识**：[专题 · 推理可观测平台建设](/part4/observability-platform)的指标口径、[实战 · 端到端性能调优手册](/part4/performance-playbook)的优化矩阵。
+- **口径说明**：各工具 flag 以官方文档为准；本页方法引用以工具官方文档与论文为准。
+- 分工：总体蓝图见 [5.5 性能测试平台](/part5/benchmark-platform)；本页是负载模型、工具选型与验收模板的工程深挖。
+
+## 核心内容
+
+### 1. 负载模型：开环与闭环决定你在测什么
+
+| 模式 | 到达过程 | 在测什么 | 典型误用 |
+|---|---|---|---|
+| 开环（open-loop） | 按固定速率到达，不等响应 | 服务器在真实到达率下的排队与延迟 | 到达率设得过低，永远测不到排队 |
+| 闭环（closed-loop） | 发 N 个并发，打完再发 | 服务器的最大吞吐 | 拿闭环 P99 当生产 P99，系统性低估尾延迟 |
+| 混合 | 开环到达 + 并发上限 | 真实过载行为（限流/排队/拒绝） | 上限设错，测的其实是客户端节流 |
+
+核心陷阱是**协同遗漏**（以 Gil Tene 的经典演讲为准）：闭环客户端在系统 stall 时自己也停下来等，于是"10k 个 1ms + 1 个 100s"被记成 P99 为 1ms，而真实用户感受到的是 50s 级的排队。结论：任何 latency 数字必须声明负载模型；SLO 报告只认开环固定到达率。
+
+### 2. 负载真实性：四个维度缺一不可
+
+| 维度 | 失真做法 | 后果 | 正确做法 |
+|---|---|---|---|
+| 输入/输出长度分布 | 固定 prompt 反复打 | 前缀缓存全命中，吞吐虚高（官方文档明确警告） | 生产 trace 回放，记录 ISL/OSL 分布 |
+| 前缀重叠度 | 随机 prompt 无共享前缀 | 低估缓存收益，PD 配比算错 | 保留真实会话结构，或显式声明重叠度 |
+| 到达过程 | 均匀到达 | 掩盖突发排队 | Poisson/Gamma 到达，保留峰值系数 |
+| 多轮与工具调用 | 纯单轮补全 | 会话亲和、约束解码开销全没测到 | 按应用形态配比流量 |
+
+固定 prompt 不是不能用：它是缓存命中研究的合法工具，但必须声明"本数字是缓存命中上限"，不能当容量依据。
+
+### 3. 工具选型：2026 年的格局
+
+| 工具 | 负载模型 | SLO/goodput 支持 | 维护状态 | 选用建议 |
+|---|---|---|---|---|
+| `vllm bench serve` | 开环 Poisson/Gamma + 并发上限 + 压测探针 + 结果扫频 | P50/P99 输出，goodput 需外部计算 | 活跃，随引擎发版（旧脚本已 stub 化） | 功能回归、版本对比；生产压测建议用下两项 |
+| GuideLLM | 合成+真实数据集，扫频找极限 | SLO 感知 profile | 活跃，vLLM 官方推荐的生产压测工具 | 生产容量验收默认选它 |
+| AIPerf | 多进程负载（避 GIL 瓶颈）+ trace 回放 | max-goodput-under-SLO 方法 | 活跃，GenAI-Perf 的官方继任者 | 高并发（客户端本身成瓶颈时） |
+| inference-perf | 多阶段扫频 + OTel/Azure trace 回放 | 一等 goodput + 饱和检测 | 活跃，sig-wg-serving 标准化方向 | 跨引擎横向对比 |
+| GenAI-Perf | 基于 Perf Analyzer | 有限 | 已声明退役，迁移到 AIPerf | 不再用于新工作 |
+| llmperf | 并发请求 | 无 | 2025 年底已归档 | 仅作历史参照 |
+
+选型判据：单引擎版本对比用 `vllm bench serve`；生产容量验收用 GuideLLM；客户端打满（高并发下压测机 CPU 先顶满）换 AIPerf；跨引擎选型用 inference-perf。压测机本身必须监控：客户端先成为瓶颈是最常见的无效压测。
+
+### 4. 标准作业流程
+
+```bash
+# 0. 锁环境（以各工具官方文档为准）：引擎版本、驱动、权重 hash、硬件拓扑、机房能力卡编号
+# 1. 录画像：生产采样 QPS 曲线、ISL/OSL P50/P99、前缀重叠度
+# 2. 建基线：当前配置 × 真实画像，开环打三轮，丢弃冷启动窗口
+vllm bench serve --model <m> --dataset-name sharegpt --num-prompts 2000 --request-rate <r>
+# 3. 扫频：到达率从低到高，记录 TTFT/ITL P99 与 goodput 曲线，找到拐点
+# 4. 归因：拐点处做 TTFT 分解（排队 vs prefill），见可观测平台页
+# 5. 归档：环境 + 画像 + 原始结果 + 口径声明，一起入库
+```
+
+基线记录模板：`时间 | 版本 | 硬件 | 并发 | TTFT P99 | ITL P90 | goodput | 命中率 | 抢占率 | GPU 利用率`。任何一次优化结论必须附"基线→改动→复测"三段数据，缺一段即不可采信。
+
+### 5. 反模式清单（按致命程度排序）
+
+| 反模式 | 为什么错 | 对策 |
+|---|---|---|
+| 固定 prompt + 暖缓存报吞吐 | 测的是缓存命中上限 | 换 seed、重启清缓存、或用扫频模式的缓存重置 |
+| 闭环 P99 当 SLO | 协同遗漏系统性低估尾延迟 | SLO 只认开环 |
+| 输入输出 token 吞吐混报 | prefill-bound 与 decode-bound 被平均掉 | 分开报 input/output tok/s + request goodput |
+| 无 SLO 的"吞吐提升" | 约束不同结论无效（DistServe goodput 定义：满足 SLO 的最大速率） | 所有收益在同一 SLO 下比较 |
+| 均值代替分位 | 尾延迟失控不可见 | 主指标用 P90/P99 |
+| 单请求延迟推断集群收益 | 并发下的排队与抢占没出现 | 在目标并发下压测 |
+| 压测机瓶颈当服务器瓶颈 | 客户端 GIL/带宽先顶满 | 监控压测机，高并发用多进程工具 |
+
+### 6. 验收报告模板
+
+```text
+压测报告（示例结构）
+- 环境：引擎版本/驱动/权重 hash/硬件拓扑/机房能力卡编号
+- 画像：QPS 曲线、ISL/OSL 分布、前缀重叠度、到达模型
+- 负载：开环到达率、并发上限、轮数、冷启动处理
+- 结果：TTFT/ITL P50/P99、input/output tok/s、goodput@SLO、命中率、抢占率
+- 口径声明：SLO 阈值、工具与版本、与上次报告的差异
+- 结论：容量上限 N QPS，建议扩容阈值 M QPS，限制因素（排队/KV/带宽）
+```
+
+报告的有效期与版本绑定：引擎升级、权重更新、画像漂移任一发生即过期重测。
+### 7. 定量深挖：goodput 扫频与样本量
+
+**goodput 扫频实例。** 固定画像、设 SLO 为达成率不低于 90%，开环打 5 档到达率（数字为方法演示）：
+
+| 到达率 | TTFT P99 | ITL P90 | SLO 达成率 | 结论 |
+|---|---|---|---|---|
+| 10 rps | 0.8s | 22ms | 99% | goodput 10 rps |
+| 20 rps | 1.1s | 26ms | 97% | goodput 20 rps |
+| 40 rps | 1.9s | 31ms | 91% | SLO 边界，容量上限 |
+| 80 rps | 4.5s | 60ms | 62% | 未达 SLO，不计 |
+
+容量上限 40 rps，扩容阈值按 70% 取 28 rps。
+
+**协同遗漏的数字演示。** 系统卡死 100 秒期间到达 100 rps：闭环客户端记下 1 万个 1ms 加 1 个 100s，均值约 11ms、P99 为 1ms；真实用户感受到的是 50 秒量级的排队。这个例子来自 Gil Tene 的经典演讲，结论是 SLO 只认开环。
+
+**样本量。** P99 对样本敏感：每个分位统计至少数千请求；回归门禁跑 3 轮取中位数，容差 5%。样本不够就加轮次，不加"感觉"。
+### 8. 实战：trace 回放脚本骨架
+
+下面是一个单文件、只依赖标准库加 `requests` 的开环回放骨架（环境要求：Python 3.10+，`pip install requests`；flag 与行为以各工具官方文档为准）。它落实了本页第 1–2 节的方法：Poisson 到达、真实画像、记录每个请求的 TTFT。
+
+```python
+# trace_replay.py — 用法：
+#   python trace_replay.py --endpoint http://<gw>/v1/chat/completions \
+#     --trace trace.csv --rate 20 --slo-ttft 2.0 --max-concurrency 64
+# trace.csv 列：prompt,output_len,arrival_offset_ms（arrival 列可选，无则按 rate 生成）
+import argparse, csv, random, statistics, threading, time
+import requests
+
+def load_trace(path, rate):
+    rows = list(csv.DictReader(open(path)))
+    if "arrival_offset_ms" in rows[0]:
+        return [(r["prompt"], float(r["arrival_offset_ms"]) / 1000.0) for r in rows]
+    t, out = 0.0, []
+    for r in rows:  # 无到达列时按 Poisson 到达生成
+        t += random.expovariate(rate)
+        out.append((r["prompt"], t))
+    return out
+
+def fire(url, prompt, results):
+    t0 = time.monotonic()
+    try:
+        with requests.post(url, json={"model": "<m>", "messages": [{"role": "user", "content": prompt}], "stream": True, "max_tokens": 512}, stream=True, timeout=120) as r:
+            first, last, n = None, None, 0
+            for line in r.iter_lines():
+                if not line or not line.startswith(b"data:"):
+                    continue
+                now = time.monotonic()
+                if first is None:
+                    first = now - t0
+                last, n = now, n + 1
+            results.append((first, last - t0 if last else None, n))
+    except Exception as e:  # 超时/断连记为失败样本，不丢弃
+        results.append((None, None, 0))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--endpoint", required=True)
+    ap.add_argument("--trace", required=True)
+    ap.add_argument("--rate", type=float, default=20)
+    ap.add_argument("--slo-ttft", type=float, default=2.0)
+    ap.add_argument("--max-concurrency", type=int, default=64)
+    a = ap.parse_args()
+    plan = load_trace(a.trace, a.rate)
+    sem, results, t_start = threading.Semaphore(a.max_concurrency), [], time.monotonic()
+    threads = []
+    for prompt, at in plan:
+        time.sleep(max(0.0, t_start + at - time.monotonic()))
+        sem.acquire()
+        th = threading.Thread(target=lambda p=prompt: (fire(a.endpoint, p, results), sem.release()))
+        th.start()
+        threads.append(th)
+    for th in threads:
+        th.join()
+    if not results or not any(x[0] is not None for x in results):
+        print(f"total={len(results)} failed={len(results)} no successful samples")
+        return
+    ok = [x[0] for x in results if x[0] is not None]
+    attain = sum(1 for x in ok if x <= a.slo_ttft) / max(1, len(results))
+    print(f"total={len(results)} failed={len(results)-len(ok)} "
+          f"ttft_p50={statistics.median(ok):.3f}s "
+          f"ttft_p99={sorted(ok)[int(len(ok)*0.99)]:.3f}s "
+          f"slo_attainment={attain:.1%} effective={a.rate*attain:.1f}rps")
+    # effective = 本档达成 SLO 的请求速率；goodput 取"达成率达标的最大 --rate 档"，不是 effective 本身
+    # 验收：failed 必须为零（非零先查网关限流/引擎队列，不要解读延迟数字）
+
+if __name__ == "__main__":
+    main()
+```
+
+用这个脚本跑第 7 节的扫频：固定 `--trace`，只改 `--rate`，取达成率达标的最大一档为 goodput。压测机 CPU 超过 70% 即换多机客户端，否则测的是客户端瓶颈。
+
+## 配置与命令参考
+
+```bash
+# 到达率扫频（概念，flag 以官方文档为准）
+for r in 5 10 20 40 80; do
+  vllm bench serve --model <m> --num-prompts 2000 --request-rate $r --save-result
+done
+# 应看到：goodput 随到达率先升后降，拐点即容量上限；TTFT P99 在拐点处陡增
+
+# 缓存污染对照（同一画像，冷热两组）
+# A 组：重启服务后立即打（冷）；B 组：连续打三轮取第三轮（热）
+# 若 B 比 A 好一个量级且生产无此前缀重叠度 → A 才是容量依据
+```
+
+若不符合：扫频曲线平直无拐点 → 到达率没打够或并发上限卡住了客户端；冷热差异巨大 → 画像前缀重叠失真，先修画像。
+
+## 小结
+
+- SLO 只认开环；闭环 P99 系统性低估尾延迟（协同遗漏）。
+- 画像四维度：长度分布、前缀重叠、到达过程、多轮配比，缺一即失真。
+- 工具分工：版本对比用 bench serve，生产验收用 GuideLLM，高并发用 AIPerf，跨引擎用 inference-perf；GenAI-Perf 已退役、llmperf 已归档。
+- 反模式按致命排序：暖缓存虚高、无 SLO 吞吐、输入输出混报、均值代分位。
+- 报告与版本绑定：升级、换权重、画像漂移即过期；结论必须附基线三段数据。
+
+## 参考资料
+
+- [vLLM 压测 CLI 文档](https://docs.vllm.ai/en/latest/benchmarking/cli/)（负载模型、探针、缓存警告，以官方文档为准）
+- [GuideLLM](https://github.com/vllm-project/guidellm)｜[AIPerf](https://github.com/ai-dynamo/aiperf)｜[inference-perf](https://github.com/kubernetes-sigs/inference-perf)
+- [NVIDIA：用 AIPerf 做 LLM 压测](https://developer.nvidia.com/blog/benchmarking-llm-inference-at-scale-with-aiperf)
+- [Gil Tene：如何不测量延迟](https://www.infoq.com/presentations/latency-response-time/)
+- [DistServe：goodput 定义](https://arxiv.org/pdf/2401.09670)（OSDI'24，以论文为准）
+- [实验 6 · 压测实验室](/labs/benchmark-lab)｜[实战 · 复现实验手册](/part4/reproduction-lab)

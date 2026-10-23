@@ -1,0 +1,108 @@
+---
+title: 案例 · KV 缓存与传输故障库
+description: LMCache、Mooncake、NIXL、Redis/Valkey 的生产故障索引：静默污染、传输失败、配置红线与连接器标准化现状。
+sidebar_position: 4.31
+---
+
+# 案例 · KV 缓存与传输故障库
+
+> KV 基础设施的故障有一个恐怖的共性：静默。读到坏数据比没命中快、比没命中安静。本页索引 LMCache、Mooncake、NIXL 与 Redis/Valkey 的真实生产故障，全部可在上游按编号检索复核。
+
+## 功能概述
+
+- **定位**：[深读规范](/introduction/deep-dive-standard)的第六要素在 KV 层的实例化，也是[专题 · LMCache 降本工程](/part4/lmcache-cost-engineering)九条红线的证据来源。
+- **前置知识**：[第 14 章](/part3/kv-cache-infra)的分级缓存、[第 20 章](/part4/kv-transfer-ecosystem)的传输生态。
+- **引用规范**：性能数字均为报告者实测，引用必须连带其硬件与配置；"未核实"项已显式标注，不得当作结论引用。
+
+## 核心内容
+
+### 1. LMCache：缓存语义层的十个教训
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [LMCache #5507](https://github.com/LMCache/LMCache/issues/5507) | 跨租户读写无任何报错，内存无界涨 | 服务端无认证无配额，键全字段可伪造 | 开放中。教训：KV 层是数据面，按 API 的标准做鉴权配额 |
+| [LMCache #5344](https://github.com/LMCache/LMCache/issues/5344) | 全命中但解码乱码，无报错 | TP 下部分 rank 存失败，索引仍称全有 | 开放中。教训：缓存准入跨 rank 原子，分片提交即撕裂 |
+| [LMCache #4991](https://github.com/LMCache/LMCache/issues/4991) | L2 失败后读回坏数据，且更快 | 存失败只记 warning，键不撤回 | 开放中。教训：写失败必须原子撤键；"更快"是污染信号 |
+| [LMCache #4385](https://github.com/LMCache/LMCache/issues/4385) | 返回别的会话的事实，完全静默 | 磁盘层分页重组错位 | 开放中。教训：多层逐出需要端到端 provenance 校验 |
+| [LMCache #3565](https://github.com/LMCache/LMCache/issues/3565) | 服务端重启后 PUT 全断，命中率冻结 20 分钟+ | 连接器长连接无重连 | 修复 PR 未合入。教训：对命中率冻结告警；连接器必须重连退避 |
+| [LMCache #5090](https://github.com/LMCache/LMCache/issues/5090) | 每次命中打 pin warning（层式放大上百条） | 检索路径重复 unpin，计数被 clamp 回 0 | 修复 PR 未合入。教训：pin 异常当 invariant 处理 |
+| [LMCache #5669](https://github.com/LMCache/LMCache/issues/5669) | 长尾读中途被逐出，无通知 | 读锁匿名共享 + TTL 过期误释他人锁 | 无 PR。教训：读锁按 owner 语义；慢读按容量事件处理 |
+| [LMCache #4546](https://github.com/LMCache/LMCache/issues/4546) | 磁盘明明是空的，put 全被静默丢弃 | 空间计数只在内部逐出扣减，外部删除漏扣 | 无合入。教训：容量计数覆盖所有删除路径；监控实际字节 |
+| [LMCache #4365](https://github.com/LMCache/LMCache/issues/4365) | batch 内加载比跨 batch 慢 2.2 倍（实测） | batch API 内部逐 key 串行 | 开放中。教训：压测 batch 内并行度，不只测跨请求并发 |
+| [LMCache #5151](https://github.com/LMCache/LMCache/issues/5151)（修复 PR #5249 已合入） | token 全命中但长前缀恢复状态错 | 混合架构检查点恢复错位 | 已修复。教训：命中率对≠内容对，restored 输出必须与冷算逐字比 |
+
+### 2. Mooncake：传输与存储的九个教训
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [Mooncake #2724](https://github.com/kvcache-ai/Mooncake/issues/2724)（修复 PR #2725 已合入） | 双协议注册下跨节点传输 segfault | 双传输元数据（lkey）未对齐，选择时未校验 | 已修复。教训：传输选择时校验元数据非空，不在提交时崩 |
+| [Mooncake #1369](https://github.com/kvcache-ai/Mooncake/issues/1369)（修复 PR #1373/#1599 已合入） | 高并发传输 segfault/Json 异常 | 握手元数据竞态 | 已修复。教训：元数据面与数据面同等并发关键 |
+| [Mooncake #1845](https://github.com/kvcache-ai/Mooncake/issues/1845)（修复 PR #1952 已合入） | PD 运行数小时后 prefill 建连失败 | 失败传输不释放 QP/端点，单调泄漏 | 已修复。教训：失败传输必须确定性释放资源 |
+| [Mooncake #4825](https://github.com/kvcache-ai/Mooncake/issues/4825) | 大 batch 固定 60 秒超时 + 租约过期连锁 | 编译期常量超时，且与租约 TTL 无配合 | 开放中。教训：超时可配且严格小于租约 TTL；部分失败不许丢整批 |
+| [Mooncake #3760](https://github.com/kvcache-ai/Mooncake/issues/3760) | 备晋升成功但索引归零（300→0 键） | 全有全无校验：一个坏段否决整个索引 | 已关闭。教训：容灾校验部分失效语义；就绪探针断言索引非空 |
+| [Mooncake #3740](https://github.com/kvcache-ai/Mooncake/issues/3740) | 切换 10 秒完成，客户端 2 分钟不可读 | 重连（数据面）远慢于晋升（元数据面） | 开放中。教训："切换完成"≠"服务恢复"，分开立 SLO |
+| [Mooncake #4491](https://github.com/kvcache-ai/Mooncake/issues/4491) | 超时 put 的残留切片覆盖后写者的数据 | 超时传输未取消 + 地址复用无 fencing | 开放中。教训：地址复用配 generation/fencing；TRANSFER_FAIL 的地址先隔离 |
+| [Mooncake #4625](https://github.com/kvcache-ai/Mooncake/issues/4625) | 成员变更时 segfault + 静默写失败 | 老传输路径缺成员变更重入 | 开放中。教训：弹性成员变更是稳态事件；写成功需上层回读验证 |
+| [Mooncake #4746](https://github.com/kvcache-ai/Mooncake/issues/4746) | 加 SSD 层命中率降十几个百分点 | 加层改变 lookup 解析（调查中） | 开放中。教训：每加一层重测命中率，"更多层=更好"是错的 |
+
+仓库名注意：Mooncake 的规范仓库是 `kvcache-ai/Mooncake`，NIXL 的是 `ai-dynamo/nixl`（同名变体仓库不存在，检索时不要拼错）。
+
+### 3. NIXL：传输库的七个教训
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [NIXL #1628](https://github.com/ai-dynamo/nixl/issues/1628) | VRAM 注册失败 NIXL_ERR_BACKEND | wheel 内 UCX 模块未被发现 | 显式设 `UCX_TLS` + `UCX_MODULE_DIR`。教训："VRAM 被认成 host"=“RDMA 静默降级为拷贝” |
+| [NIXL #1668](https://github.com/ai-dynamo/nixl/issues/1668) | 双 agent 同机初始化双双卡死 | 打包 UCX 版本在并发初始化下 realloc 失控 | 开放中。教训：PD 部署每节点双 agent，库初始化必须按此并发验证 |
+| [NIXL #2119](https://github.com/ai-dynamo/nixl/issues/2119)（修复 PR #2122 已合入） | 无 AVX 的 CPU 上进程直接 abort | wheel 打包 UCX 按 AVX 编译 | 已修复。教训：wheel 的 CPU-ISA 地板要在所有节点类上验证 |
+| [NIXL #2428](https://github.com/ai-dynamo/nixl/issues/2428) | 传输正常但退出时 segfault（139） | 打包库与宿主机库符号重复 | `UCX_MODULES=^efa` 绕行。教训：打包原生库的 wheel 永久携带此类风险 |
+| [NIXL #2338](https://github.com/ai-dynamo/nixl/issues/2338) | 传输中失效远端元数据导致 DMA 写已释放缓冲 | rkey 生命周期短于传输 | 开放中。教训：取消路径先 quiesce 再释放，"取消"是最危险的 DMA 操作 |
+| [NIXL #2439](https://github.com/ai-dynamo/nixl/issues/2439) | 高并发下传输延迟随并发线性涨 | WRITE 通知 piggyback 在轮询上，轮询间隔=引擎步长 | 独立 1ms 轮询线程（vLLM PR #62055）。教训：完成通知必须是事件驱动 |
+| [NIXL #2472](https://github.com/ai-dynamo/nixl/issues/2472) | 对端重启一次漏一个 fd（CLOSE_WAIT 单调涨） | EOF 与 EAGAIN 未区分 | 开放中。教训：滚动重启按 fd 泄漏预算；监控 CLOSE_WAIT 不只看总数 |
+
+### 4. Redis/Valkey：KV 后端的六条铁律（以官方文档与配置为准）
+
+| 铁律 | 事实来源 | 内容 |
+|---|---|---|
+| 单 value 上限 | `redis.conf`/`valkey.conf` 的 `proto-max-bulk-len`（默认 512MB） | chunk 按"模型 × 精度"重算，留余量 |
+| 逐出默认 noeviction | 内存满后写直接报错 | 显式选策略；连接器失败语义不能拖垮推理 |
+| 大 value 阻塞逐出 | Redis 默认阻塞删除；Valkey 默认 lazyfree 全开 | Redis 必须显式开 lazyfree 逐出/过期 |
+| 副本忽略内存上限 | Redis 5 起副本默认不执行 maxmemory | 副本内存单独核算 |
+| 迁移逐出不同步 | Valkey 原子槽迁移目标逐出不复制（issue #4921 已修） | 扩缩容期监控主从内存差 |
+| 容器内存幻觉 | 容器内看到宿主机内存；maxmemory 只认字节（issue #4798 开放中） | maxmemory 按 cgroup 单独算，manifest 变即重算 |
+
+### 5. 连接器标准化现状：没有统一标准，只有既成事实
+
+| 事实 | 状态 |
+|---|---|
+| vLLM `KVConnectorBase_V1` 是既成接口（调度侧发现 + 工作侧物化分离） | 现状；各家独立实现 |
+| SGLang HiCache 是另一条并行路径，与 vLLM 接口不互通 | 现状 |
+| llm-d 的 kv/kvevents 库已内移到 router 仓库 | 已合入；跟随 llm-d-router |
+| vLLM 有四个开放 RFC（语义复用、控制 RPC、分片加载、block 代际） | 开放中；标准化发生在 vLLM RFC 里 |
+
+结论：选型时按"引擎 × 缓存 × 传输"三元组锁定版本，不要假设跨引擎复用；跟进 vLLM 的 KV 相关 RFC，而不是等一个不存在的标准组织。
+
+## 配置与命令参考
+
+```bash
+# KV 故障回归检索（概念，语法以 GitHub 为准）
+# repo:LMCache/LMCache is:issue ("corrupt" OR "corrupted" OR "gibberish") KV
+# repo:LMCache/LMCache is:issue "Store task" "failed for keys"
+# repo:kvcache-ai/Mooncake is:issue ("transfer failed" OR "Failed to complete transfers" OR "QP")
+# repo:ai-dynamo/nixl is:issue ("NIXL_ERR" OR "registerMem" OR "invalidateRemoteMD")
+# repo:redis/redis is:issue ("OOM command not allowed" OR "proto-max-bulk-len" OR "lazyfree")
+# 做法：缓存/传输组件升级前按上表分类各取 1 个编号，确认状态与版本边界
+```
+
+## 小结
+
+- LMCache 十训：无认证、TP 撕裂、失败写可见、磁盘污染、静默断连、pin 异常、读锁 TTL、计数泄漏、batch 串行、命中≠内容对。
+- Mooncake 九训：元数据竞态、QP 泄漏、超时租约连锁、备晋升全否决、重连分钟级、地址复用无 fencing、成员变更重入、加层降命中。
+- NIXL 七训：UCX 发现、双 agent 并发、AVX 地板、符号重复、rkey 生命周期、通知 piggyback、fd 泄漏。
+- Redis 六铁律：value 上限、noeviction 默认、阻塞逐出、副本上限、迁移分叉、容器内存。
+- 无统一标准：vLLM 接口是既成事实，SGLang 另行一路，跟进 RFC 而不等标准。
+
+## 参考资料
+
+- [LMCache](https://github.com/LMCache/LMCache)｜[Mooncake](https://github.com/kvcache-ai/Mooncake)｜[NIXL](https://github.com/ai-dynamo/nixl)｜[llm-d-router](https://github.com/llm-d/llm-d-router)
+- [Valkey #4921：迁移逐出未复制](https://github.com/valkey-io/valkey/issues/4921)｜[Valkey #4798：cgroup 内存](https://github.com/valkey-io/valkey/issues/4798)
+- [专题 · LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering)｜[第 20 章](/part4/kv-transfer-ecosystem)

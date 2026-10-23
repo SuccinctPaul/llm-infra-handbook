@@ -1,0 +1,186 @@
+---
+title: 专题 · 推理可观测平台建设
+description: 推理四层信号与落地：DCGM GPU 指标、引擎指标、网关分解、业务 goodput，以及 Cardinality 与追踪规范。
+sidebar_position: 4.23
+---
+
+# 专题 · 推理可观测平台建设
+
+> 没有可观测的优化等于没有优化：你分不清收益来自改动还是来自负载变化。本页给出推理可观测平台的四层信号、Prometheus 落地、追踪规范与值班看板清单。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的可观测层建设。读完你能部署 GPU + 引擎 + 网关三层指标采集，输出第一版值班看板与告警。
+- **前置知识**：[第 16 章](/part3/observability-slo)的指标体系、[实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)的 metrics 验收。
+- **口径说明**：指标名以各官方文档为准；DCGM 字段需按部署的采集配置逐项核对是否存在。
+- 分工：总体蓝图见 [5.4 可观测平台](/part5/observability)；本页是四层信号与 PromQL 落地的工程深挖。
+
+## 核心内容
+
+### 1. 四层信号：每一层回答不同的问题
+
+| 层 | 回答的问题 | 核心信号 | 数据源 |
+|---|---|---|---|
+| GPU 层 | 卡在干活吗？瓶颈在算还是在访存？ | SM 活跃度、Tensor 管道活跃度、DRAM 活跃度、NVLink/PCIe 字节数、显存占用、时钟与降频 | DCGM exporter（字段见第 2 节） |
+| 引擎层 | 请求在哪排队？KV 够吗？缓存命中吗？ | 在途/等待/换出请求数、KV 占用率、前缀缓存命中、TTFT/ITL/E2E 分布、队列时间 | vLLM Prometheus 端点（指标名见第 3 节） |
+| 网关层 | 用户感受到的延迟是多少？哪一跳慢？ | 端到端 TTFT/ITL、路由决策、限流拒绝率、trace 贯穿 | 网关日志 + 分布式追踪 |
+| 业务层 | 单位成本与 SLO 达标率 | goodput、每 token 成本、SLO 达成率 | 压测报告 + 计费账本 |
+
+层与层必须能对齐：网关侧 QPS 与引擎侧在途请求数的差值就是网关排队；引擎 TTFT 与网关 TTFT 的差值就是网关与网络开销。对不上说明某一层的时钟、标签或采样坏了，先修可观测再谈优化。
+
+### 2. GPU 层：DCGM 字段不是开箱即用的
+
+dcgm-exporter 只采集配置文件里选中的行，且 profiling 类字段依赖驱动与权限——"装了 exporter"不等于"有 SM 利用率"。推理必备的字段清单（字段 ID 与语义以 NVIDIA DCGM 官方文档为准）：
+
+| 信号 | DCGM 字段 | 解读 |
+|---|---|---|
+| SM 有无活 | `DCGM_FI_PROF_SM_ACTIVE` | 有 warp 常驻的周期占比；低且有排队 → 调度/CPU 侧问题 |
+| SM  occupancy | `DCGM_FI_PROF_SM_OCCUPANCY` | 常驻 warp 占比；**高 occupancy 不等于高效**，算子访存等待时也可以很高 |
+| Tensor 管道 | `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` | HMMA 实际使用率；prefill 应高，decode 通常低（这是正常的，decode 是访存 bound） |
+| 显存带宽 | `DCGM_FI_PROF_DRAM_ACTIVE` | decode 阶段的核心判据；长期顶满 → 加卡或量化，没有第三条路 |
+| 互联字节 | `DCGM_FI_PROF_PCIE_TX/RX`、`NVLINK_TX/RX` | PD 分离后 KV 传输量的直接观测 |
+| 显存占用 | `DCGM_FI_DEV_FB_USED/FREE` | 与引擎上报的 KV 占用对照，差值是碎片与非 KV 占用 |
+| 时钟与降频 | SM/MEM 时钟、温度、throttle 计数器 | 延迟整体右移但无报错时先看这里 |
+
+采集后第一件事是打开 `/metrics` 端点逐项核对字段是否存在，缺失即调整采集配置，不要等到排障时才发现。
+
+### 3. 引擎层：vLLM 指标名的版本陷阱
+
+vLLM V0 与 V1 的指标名不同（如缓存占用率指标改名、命中率从 gauge 改为 queries/hits 计数器对），看板与告警必须按部署版本 pin 指标名（以官方文档的 Metrics 页为准）。关键指标族：
+
+| 指标族 | 含义 | 值班用法 |
+|---|---|---|
+| 请求数（运行/等待/换出） | 调度器状态的直接投影 | 等待数持续大于零 → 并发上限或 P/D 配比问题 |
+| KV 缓存占用率 | 显存压力表 | 接近 1 且抢占率大于零 → 降并发或 FP8 KV |
+| 前缀缓存 queries/hits | 缓存有效性 | 命中率突降 → 查前缀污染或路由打散（见上下文管理页） |
+| TTFT/ITL/E2E 直方图 | 延迟分布 | 只看 P99，不看均值；压测对比必须同 SLO 口径 |
+| 队列/切分耗时 | TTFT 分解 | `TTFT ≈ 排队 + prefill + 网关开销`，定位先分解再下钻 |
+| 准入拒绝计数 | 过载管理的动作记录 | 拒绝突增 → 容量或限流阈值评审 |
+
+注意 ITL 与 TPOT 是两个不同的量：ITL 是相邻输出间隙的分布，TPOT 是单请求摊薄值；投机解码下一个输出可带多 token，两者口径不同，跨工具对比前先统一定义（见压测平台页）。
+
+### 4. Prometheus 落地：Cardinality 是第一红线
+
+推理指标进 Prometheus 有一条硬性禁令（以 Prometheus 官方命名实践为准）：**绝不把无界字符串放进 label**。`request_id`、用户 ID、prompt hash 只能进追踪与日志，进 Prometheus 就是内存分配器。vLLM 的做法是范本：只保留 `model_name` 这类低基数 label。网关侧曾经出现过把请求方法原样当 label 的真实安全公告，无界增长直接打爆内存（[案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)）。
+
+PromQL 落地用 `prometheus` 语言块存放（本仓库围栏语言约定），示例为概念示意，函数与 label 以部署版本为准：
+
+```text
+# P99 TTFT（histogram_quantile 用法以 Prometheus 文档为准）
+# vllm:time_to_first_token_seconds
+# KV 压力：vllm:kv_cache_usage_perc 接近 1 且等待队列非零 → 扩容或降并发
+# 缓存有效性：vllm:prefix_cache_hits / vllm:prefix_cache_queries 突降 → 查路由与前缀
+```
+
+告警分三级：SLO 烧毁率（对业务）、队列与占用（对容量）、采集缺失（对可观测自身）。第三级最重要：指标断流本身必须告警，否则你会在盲飞中度过整个故障。
+
+### 5. 追踪：请求级归因的唯一手段
+
+指标告诉你"慢了"，追踪告诉你"哪一跳慢了"。OpenTelemetry 的 GenAI 语义约定已迁移到独立仓库且状态为 Development（以 OpenTelemetry 官方为准）， present 不宜当稳定 API 依赖，但方向明确：span 名取"操作 + 模型"，token 与 finish reason 进属性。落地建议：
+
+1. 网关生成 `trace_id` 并透传到引擎日志（`trace_id` 断了等于网关与引擎各说各话）。
+2. 引擎侧按需开启详细追踪采集前向与执行耗时（生产常开有 CPU 代价，诊断时开）。
+3. 追踪采样按租户分级：高优租户全采，默认采样，故障时段动态调高。
+
+### 6. 值班看板清单（第一版）
+
+| 看板 | 内容 |  Owner |
+|---|---|---|
+| SLO 总览 | goodput、TTFT/ITL P50/P99、SLO 达成率、烧毁率 | 全团队 |
+| 容量 | 在途/等待请求、KV 占用、GPU SM/DRAM 活跃、温度 | 容量值班 |
+| 缓存 | 前缀命中率、L1/L2 命中分层、KV 后端延迟 | 缓存值班 |
+| 网关 | QPS、限流拒绝、路由分布、错误透传率 | 网关值班 |
+| 成本 | 每 token 成本、Spot 占比、缓存节省 | 负责人周报 |
+
+看板上线前做一次"盲测"：关掉一个副本，看告警是否在 SLO 烧毁前响起。没响的看板等于装饰。
+### 7. 落地深挖：记录规则与告警实例
+
+PromQL 写进 Recording Rules，不要每次临场写（函数与 label 以部署版本为准）：
+
+```text
+# P99 TTFT（5 分钟窗口，直方图分位数函数用法以 Prometheus 文档为准）
+# histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+# KV 压力：占用超 0.9 且等待队列非零 → 扩容或降并发
+# 缓存有效性突降：命中率 1 小时环比下跌超阈值 → 查前缀污染或路由打散
+```
+
+告警三条就够起步：SLO 烧毁率（对业务）、KV 占用加等待队列（对容量）、指标断流（对可观测自身）。第三条最重要：采集挂了而业务正常时，静默等于盲飞。
+
+看板阈值按 SLO 反推：TTFT P99 目标 2 秒 → 告警线 1.5 秒（留提前量）；ITL P90 目标 30ms → 告警线 25ms。阈值随 SLO 版本化，SLO 一改，告警与 runbook 同步改。
+### 8. 落地：Grafana 看板骨架
+
+下面是一个最小可导入的看板骨架（`json` 围栏，导入后改 datasource 与 label；`model_name` 取值以部署为准）。它只回答值班的四个问题：慢了吗、堵在哪、缓存好吗、谁在涨：
+
+```json
+{
+  "title": "LLM Serving - SLO",
+  "panels": [
+    {
+      "title": "TTFT P99 / ITL P90",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))" },
+        { "expr": "histogram_quantile(0.90, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket[5m])))" }
+      ]
+    },
+    {
+      "title": "KV pressure",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "vllm:kv_cache_usage_perc" },
+        { "expr": "vllm:num_requests_waiting" }
+      ]
+    },
+    {
+      "title": "Prefix hit rate",
+      "type": "stat",
+      "targets": [
+        { "expr": "rate(vllm:prefix_cache_hits_total[5m]) / rate(vllm:prefix_cache_queries_total[5m])" }
+      ]
+    },
+    {
+      "title": "SM active vs DRAM active",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "DCGM_FI_PROF_SM_ACTIVE" },
+        { "expr": "DCGM_FI_PROF_DRAM_ACTIVE" }
+      ]
+    }
+  ]
+}
+```
+
+判读顺序固定：先看 TTFT/ITL 是否超 SLO，再看 KV 压力定位排队还是容量，再看命中率解释 prefill 波动，最后看 SM/DRAM 确认瓶颈在算还是访存。顺序反了，排障就绕路。
+
+## 配置与命令参考
+
+```bash
+# 1. DCGM exporter 采集确认（字段以 NVIDIA 官方文档为准）
+curl -s http://<dcgm-exporter>:9400/metrics | grep -E 'DCGM_FI_PROF_(SM_ACTIVE|DRAM_ACTIVE|PIPE_TENSOR_ACTIVE)'
+# 应看到：三行都有值；缺失即检查采集 CSV 与权限（profiling 字段需 accounting 开启）
+
+# 2. 引擎指标就绪（版本 pin，指标名以官方文档为准）
+curl -s http://<vllm>:8000/metrics | grep -c '^vllm:'
+# 应看到：非零行数；为零即检查 metrics 端口与 V0/V1 指标名差异
+
+# 3. 追踪透传冒烟
+curl -s http://<gateway>/v1/chat/completions -H 'x-trace-id: smoke-001' -d '{...}' > /dev/null
+# 应看到：网关日志与引擎日志出现同一 trace_id；对不上即修透传约定
+```
+
+## 小结
+
+- 四层信号各答一问：GPU（算/访存）、引擎（排队/KV/缓存）、网关（端到端分解）、业务（goodput/成本）。
+- DCGM 字段要逐项核对采集到了没有；高 occupancy 不等于高效，decode 看 DRAM 活跃度。
+- vLLM V0/V1 指标名不同，看板按版本 pin；ITL 与 TPOT 是两个口径；无界字符串禁入 Prometheus label。
+- 指标断流本身必须告警；追踪跟随官方 semconv 状态，网关 `trace_id` 透传是底线。
+- 看板上线前做盲测：故障演练中没响的告警等于没有。
+
+## 参考资料
+
+- [NVIDIA DCGM Exporter 指标](https://docs.nvidia.com/datacenter/dcgm/latest/reference/dcgm-exporter-metrics.html)｜[DCGM 字段标识](https://docs.nvidia.com/datacenter/dcgm/latest/reference/field-identifiers.html)｜[DCGM Profiling](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html)
+- [vLLM Prometheus 指标设计](https://docs.vllm.ai/en/latest/design/metrics/)
+- [Prometheus 命名实践 · Labels 警告](https://prometheus.io/docs/practices/naming/)
+- [OpenTelemetry GenAI 语义约定](https://github.com/open-telemetry/semantic-conventions-genai)（Development 状态，以官方仓库为准）
+- [gil Tene：如何不测量延迟](https://www.infoq.com/presentations/latency-response-time/)（尾延迟方法论）
+- [第 16 章](/part3/observability-slo)｜[延伸 · 告警与 On-call 工程](/part3/alerting-oncall)｜[延伸 · SLO 体系设计](/part3/slo-design)

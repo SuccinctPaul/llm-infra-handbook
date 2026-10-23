@@ -1,0 +1,196 @@
+---
+title: 延伸 · 高可用、容灾与多活设计
+description: 自建机房 MaaS 的故障模型分层、K8s 高可用、引擎与缓存层容灾、多活流量设计与混沌验证。
+sidebar_position: 4.25
+---
+
+# 延伸 · 高可用、容灾与多活设计
+
+> 推理服务的高可用不是"多买几台机器"，而是回答：哪一层会坏、坏了谁先知道、流量去哪、数据丢不丢。本页按故障模型分层给出设计与验收。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的可靠性设计。读完你能输出故障分级表、跨 AZ/多活方案与混沌验证清单。
+- **前置知识**：[延伸 · 可靠性与容灾设计](/part3/reliability-and-failover)的故障模型、[实验 7 · 故障注入实验](/labs/chaos-lab)。
+- **口径说明**：各组件行为以官方文档与仓库为准；社区故障编号均可在对应仓库检索复核。
+- 分工：总体蓝图见 [5.6 高可用多活与容灾](/part5/ha-dr)；本页是故障分级与熔断语义的工程深挖。
+
+## 核心内容
+
+### 1. 故障模型分层：先分类再设计
+
+| 层 | 故障 |  blast 半径 | 首要对策 |
+|---|---|---|---|
+| 单卡 | Xid 报错、显存 ECC、NVLink 链路 down | 1 实例 | 健康检查摘除 + 备用容量 |
+| 单节点 | 内核 panic、驱动崩溃、断电 | 1 机多卡 | PDB + 跨节点打散 + 快速重调度 |
+| 机架/电源域 | PDU 跳闸、ToR 故障、液冷泄漏 | 一排机架 | 机架级反亲和 + 备用电源域 |
+| 可用区 | 机房级断电、运营商出口 | 半个机房 | 多 AZ 部署 + 全局负载均衡 |
+| 软件发布 | 坏版本、坏权重、坏配置 | 全集群（最危险） | 灰度 + 自动回滚（见发布页） |
+| 依赖 | Redis 主从切换、对象存储抖动 | 缓存层/加载链 | 降级开关：无缓存可跑、无追踪可跑 |
+
+软件发布是 blast 半径最大的一类：一次坏权重推送可以同时杀掉所有 AZ。因此发布安全（灰度/回滚）与机房容灾同等重要，见[延伸 · 模型发布、灰度与回滚](/part4/model-release-canary)。
+
+### 2. K8s 层：让坏实例安静地离开
+
+| 机制 | 配置要点 | 验收 |
+|---|---|---|
+| 就绪探针 | 权重加载 + 预热完成前不通过 | 新 Pod 未就绪前零流量；首个用户不承担冷启动 |
+| 存活探针 | 必须穿透到引擎主循环（往返检查），而非进程存在 | EngineCore 死后探针变红（vLLM 有过"进程死但探针绿"的先例） |
+| 滚动更新 | `preStop: sleep` + 足够的 `terminationGracePeriodSeconds` + `--shutdown-timeout` | 发版期间在途请求成功率不掉（停机语义 RFC 脉络见案例库） |
+| 预算与打散 | PDB + `topologySpreadConstraints` 跨机架/AZ | 单机架断电只丢 N-1 份容量 |
+| 优先级 | 高优在线、离线批任务可抢占 | 容量不足时先杀批任务，不排队在线请求 |
+
+ZMQ/多进程架构有一个特有坑：进程活着但握手没完成，启动探针看到"进程集为空"会误判。启动日志必须区分"启动中"与"启动失败"，否则值班只能靠猜（[案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)）。
+
+### 3. 引擎与传输层：失败必须熔断，不能粘滞
+
+PD 分离把"单实例故障"变成了"跨实例会话故障"，需要断路器语义：
+
+- 一次 KV 传输抖动不能永久拉黑一对健康的 P-D 会话：粘滞黑名单会把瞬时 RDMA 抖动变成持续 500，必须换成"失败计数 + 衰减 + 半开重探"（SGLang 有过完整的反面教材）。
+- PD 配对是拓扑契约：preﬁll 与 decode 的并行布局必须匹配，mismatch 在低 QPS 偶发、高 QPS 全挂，联调时就要约束而不是事后排障。
+- 传输层资源泄漏是慢性死亡：一次失败的传输若不释放 QP/端点，低频失败会在几小时后变成 prefill 侧建连失败；元数据面的竞态会直接 segfault 整个进程（[案例 · KV 缓存与传输故障库](/part4/community-cases-cache)）。
+
+### 4. 数据层：缓存与队列的容灾语义
+
+| 组件 | 故障 | 语义与对策 |
+|---|---|---|
+| Redis/Valkey 主从 | 主节点宕机 | 副本默认忽略内存上限（会先涨后爆）；槽迁移时主从逐出可能不同步，扩缩容期间监控主从内存差 |
+| Redis Cluster | 槽迁移 | 迁移中 `MOVED` 重定向是正常的；客户端必须支持重定向，大 value 注意 512 MB 上限 |
+| Mooncake Store 主备 | 主切换 | 切换本身秒级，但客户端重连是分钟级；把"切换完成"与"服务恢复"当两个 SLO，备足暖容量 |
+| Mooncake 索引 | 备晋升校验 | 校验必须是部分失效语义：一个坏段不能丢整个索引；就绪探针加"索引非空"断言 |
+| 对象存储（权重源） | 抖动/限流 | 节点本地盘是运行真相源；加载失败重试 + 版本 pin，不因源抖动杀实例 |
+
+缓存层的第一原则：**缓存可丢，正确性不可丢**。任何缓存故障的默认动作应该是"回退到重算"，而不是"返回可疑数据"——读到坏 KV 比没命中严重 orders of magnitude（传输故障库里有多起静默 corrupt 案例）。
+
+### 5. 多活设计：亲和与容灾的权衡
+
+| 模式 | 流量 | 缓存 | 适用 |
+|---|---|---|---|
+| 主备（同城双机房） | 主 100%，备暖待命 | 备机房独立预热 | RTO 分钟级可接受 |
+| 双活（按租户/模型分片） | 租户 A 走机房 1，租户 B 走机房 2 | 各自亲和，天然隔离 | 多租户天然分片，故障只影响一半 |
+| 全活（全局负载均衡） | 按延迟/容量动态分 | 跨机房 KV 不共享，命中率各自核算 | 出海/多地域，见[延伸 · 多区域部署](/part3/multi-region) |
+
+多活的核心矛盾：前缀缓存要求流量亲和（同一会话打到同一实例），容灾要求流量可迁（故障时全迁走）。解法是分层亲和：正常时会话粘实例、租户粘机房；故障时先迁租户（整片走），再打散会话。迁移演练必须定期做：没演练过的容灾方案等于没有。
+
+### 6. 高并发：过载管理的三道门
+
+| 门 | 位置 | 动作 |
+|---|---|---|
+| 网关准入 | 网关层 | 配额/限流，超限返回 429 + `Retry-After`，不排队等超时 |
+| 引擎队列 | 调度器 | 队列上限 + 预测式早拒绝，宁可 early 拒绝一个，不让全队超时 |
+| 降级 | 业务层 | 关投机解码、降最大序列、切小模型（级联），见[延伸 · 多模型路由与级联推理](/part3/model-routing-and-cascade) |
+
+过载时最差的策略是"无限排队"：所有请求一起超时，goodput 归零。早拒绝是保护 SLO 的手段，不是功能缺失。
+
+### 7. 混沌验证清单（上线前必须过）
+
+```text
+□ kill 1 个引擎 Pod：流量 30 秒内恢复，SLO 烧毁有界
+□ kill 1 个 Redis 主：写入失败可观测，读回退到重算，无静默坏数据
+□ 断 1 条跨节点链路：PD 传输熔断生效，无粘滞黑名单
+□ 推一个坏权重到 canary：自动回滚触发，blast 半径 ≤ canary 比例
+□ 机架断电演练：打散策略生效，剩余容量 ≥ N-1 设计值
+□ 压测机打满：确认先顶满的是服务器而非压测机（见压测平台页）
+```
+
+每项演练输出 ADR：现象、恢复时间、与设计的差距、改动。没过演练的容灾设计不许写进 SLA。
+### 8. 定量深挖：备用容量与演练计时
+
+**N-1 容量。** 单机架故障丢 1/N 容量：在线池按 N-1 配 deserved，离线池 deserved 为零。双活按租户分片：单机房故障只影响一半租户，剩余机房接管时的延迟涨幅以演练数据为准，不拍脑袋。
+
+**演练计时模板（每次演练输出三段时间；以下数字为模板示例，换成你的演练实测）：**
+
+```text
+kill 1 引擎 Pod：检测 8 秒 → 摘流 5 秒 → 恢复 22 秒 → 共 35 秒
+kill 1 Redis 主：检测 12 秒 → 读回退自动 → 主重建 180 秒
+断 1 跨节点链路：检测 30 秒 → 熔断 10 秒 → 半开恢复 60 秒
+```
+
+三段时间沉淀为 SLA 依据：对外承诺的 RTO 取演练 P90，不是最好一次。
+
+**预热账。** 冷缓存重建时间 = 热点前缀总量 ÷ L2 检索带宽；渐进切流按"10% → 50% → 100%"三档，每档观察 TTFT P99 回落再进下一档。
+
+```text
+T_warmup = 热点前缀总量 ÷ min(L2 检索带宽, prefill 重算等效带宽)
+# 分子分母统一用 GB/s；取慢者，因为瓶颈决定重建速度
+# 与 [LMCache 降本工程](/part4/lmcache-cost-engineering) §8 的 N* 是同一笔账的两面
+```
+
+### 9. 落地：传输熔断器骨架
+
+粘滞黑名单（失败一次永久拉黑）是 SGLang 真实踩过的坑（[案例库](/part4/community-cases-vllm)）。正确语义是熔断器：失败计数加衰减加半开重探。下面是可直接嵌进 PD 调度器的骨架（概念实现，行为以引擎官方文档为准）：
+
+```python
+# kv_transfer_breaker.py — 用法：
+#   if not breaker.allow(session): route_to_colocated()  # 熔断中走降级
+#   try: transfer(session); breaker.record_success(session)
+#   except TransferError: breaker.record_failure(session)
+import time
+
+class TransferBreaker:
+    def __init__(self, fail_threshold=3, decay_s=30.0, half_open_after_s=60.0):
+        self.fail_threshold = fail_threshold
+        self.decay_s = decay_s
+        self.half_open_after_s = half_open_after_s
+        self._fails = {}       # session -> [count, last_fail_ts]
+        self._open_until = {}  # session -> ts
+
+    def _decayed(self, session, now):
+        count, last = self._fails.get(session, (0, now))
+        if now - last > self.decay_s:  # 衰减：老失败不参与计数
+            return 0
+        return count
+
+    def allow(self, session):
+        now = time.monotonic()
+        if session in self._open_until:
+            if now < self._open_until[session]:
+                return False
+            del self._open_until[session]  # 半开：放一个请求过去试
+        return True
+
+    def record_success(self, session):
+        self._fails.pop(session, None)
+        self._open_until.pop(session, None)
+
+    def record_failure(self, session):
+        now = time.monotonic()
+        count = self._decayed(session, now) + 1
+        self._fails[session] = [count, now]
+        if count >= self.fail_threshold:
+            self._open_until[session] = now + self.half_open_after_s
+```
+
+三参数标定：阈值 3（容忍偶发抖动）、衰减 30 秒（故障恢复后自动遗忘）、半开 60 秒（给传输恢复留出窗口）。半开试探失败即重新熔断，成功即关闭——这就是"瞬时故障配断路器"的可执行定义。
+
+使用假设：单线程调度器串行调用（allow → transfer → record）；多线程需在外层加锁，否则半开试探会被并发放大。长周期运行需给 `_fails` 与 `_open_until` 加淘汰（如按 last_fail_ts 的 TTL），否则会话基数无界增长。
+
+## 配置与命令参考
+
+```bash
+# 滚动更新三件套（字段以官方文档为准）
+# preStop: sleep <排空秒数>；terminationGracePeriodSeconds > 排空 + 权重加载；
+# vLLM 侧配 --shutdown-timeout；就绪探针 initialDelaySeconds 按冷启动实测设置
+kubectl rollout status deployment/<engine>  # 发版期间持续观察
+# 应看到：新 Pod 就绪后旧 Pod 才终止；在途请求成功率曲线无断崖
+
+# 跨机架打散检查
+kubectl get pods -o wide -l app=<engine> | awk '{print $7}' | sort | uniq -c
+# 应看到：按机架/AZ 均匀分布；堆积即修 topologySpreadConstraints
+```
+
+## 小结
+
+- 故障先分层：单卡/节点/机架/AZ/发布/依赖各有对策；坏权重是 blast 半径最大的一类。
+- 健康检查必须穿透到引擎主循环；滚动更新三件套（preStop、grace、排空）缺一不可。
+- PD 传输失败要熔断 + 半开重探，粘滞黑名单把抖动变宕机；配对拓扑联调时约束。
+- 缓存可丢正确性不可丢：缓存故障默认回退重算，绝不返回可疑数据；多活按分层亲和设计并定期迁移演练。
+- 过载三道门：网关 429、引擎早拒绝、业务降级；无限排队是最差策略。
+
+## 参考资料
+
+- [SGLang #13054：PD 粘滞黑名单](https://github.com/sgl-project/sglang/issues/13054)｜[SGLang #15674：PD 拓扑 mismatch](https://github.com/sgl-project/sglang/issues/15674)
+- [vLLM #24885：停机语义 RFC](https://github.com/vllm-project/vllm/issues/24885)
+- [Mooncake #3760：备晋升丢索引](https://github.com/kvcache-ai/Mooncake/issues/3760)｜[Mooncake #3740：客户端重连分钟级](https://github.com/kvcache-ai/Mooncake/issues/3740)
+- [Valkey #4798：容器内存上限](https://github.com/valkey-io/valkey/issues/4798)｜[Valkey #4921：迁移逐出未复制](https://github.com/valkey-io/valkey/issues/4921)
+- [延伸 · 可靠性与容灾设计](/part3/reliability-and-failover)｜[延伸 · 事故管理与复盘](/part3/incident-management)｜[实验 7 · 故障注入实验](/labs/chaos-lab)

@@ -1,0 +1,209 @@
+---
+title: 实战 · vLLM 单卡与多卡生产部署
+description: vLLM 从单卡到多卡的生产部署流程：版本锁定、NCCL 调试、KV 容量账本、量化加载矩阵与优雅停机。
+sidebar_position: 4.22
+---
+
+# 实战 · vLLM 单卡与多卡生产部署
+
+> 本页是"把 vLLM 跑在生产机房"的标准作业程序：每一步都有验收判据，每一类故障都有编号可查的社区先例。目标是让"在我机器上能跑"变成"在任何一台同构机器上都能跑"。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的引擎部署层。读完你能独立完成 vLLM 的版本选型、单卡上线、多卡联调与滚动升级。
+- **前置知识**：[专题 · 自建机房高性能计算架构](/part4/datacenter-architecture)的机房能力卡、[实战 · 复现实验手册](/part4/reproduction-lab)的复现规范。
+- **口径说明**：本页所有 flag 与行为描述以官方文档为准；社区故障编号均可在对应仓库检索复核。
+- 分工：总体蓝图见 [5.3 vLLM 部署与调试](/part5/vllm-deploy-debug)，版本矩阵见 [7.1 全栈版本兼容矩阵](/deploy-eng/stack-version-matrix)；本页是部署调试的工程深挖与故障证据。
+
+## 核心内容
+
+### 1. 第零步：版本锁定（最便宜的风险控制）
+
+vLLM 的发版节奏快，默认值的变化本身就是一次容量变更：V1 把默认最大序列数从 256 提到 1024，直接导致一批原来能跑的模型在新版本上启动即 OOM；某次小版本升级曾让 TTFT 显著回退，而回退原因在当时并未定位（[案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)）。版本策略：
+
+| 事项 | 做法 |
+|---|---|
+| 选版本 | 只用有明确 tag 的 release，不跟 main；记录引擎、驱动、CUDA、模型权重 hash 四件套 |
+| 升级流程 | 先在影子环境跑 TTFT/ITL canary（P50/P99），goodput 不变才进生产，见[延伸 · 模型发布、灰度与回滚](/part4/model-release-canary) |
+| 默认值审计 | 每次升级 diff 默认 flag（最大序列数、chunk 大小、prefix caching 开关），V1 的前缀缓存默认开启，关掉需要显式参数 |
+
+### 2. 单卡部署：基线与验收
+
+```bash
+# 1. 按机房能力卡选择镜像与版本（以官方文档为准）
+pip install vllm==<pinned-version>
+
+# 2. 启动（7B 示例；70B 参考第 3 节做 TP）
+vllm serve <model> --port 8000 --gpu-memory-utilization 0.9
+
+# 3. 冒烟：OpenAI 兼容接口
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "<model>", "messages": [{"role": "user", "content": "hello"}]}'
+```
+
+验收表（对应[实验 4 · 单机部署实验](/labs/deploy-single-node)）：
+
+| 观察点 | 期望 | 不符合时先查 |
+|---|---|---|
+| 启动日志 KV 可用块数 | 与第 2 章账本同量级 | `--gpu-memory-utilization` 是否过低；V1 预留行为与 V0 不同 |
+| 首次请求 TTFT | 明显高于后续请求 | 图捕获与 autotune 的一次性成本，用预热请求移出关键路径 |
+| `usage` 字段 | 含 `prompt_tokens` 等计数 | 计费依赖它，缺失即阻断上线 |
+|37561 连续相同请求 batch 不变量 | `VLLM_BATCH_INVARIANT=1` 下 logprobs 一致 | 前缀缓存在 fp16/bf16 下不是 bit 透明的，评测流量要显式关缓存或开 batch 不变量模式 |
+
+单卡最常见的启动失败是"没有可用的缓存块"：V1 的内存分析比 V0 更满，紧利用率下直接拒绝启动。解法按顺序试：降最大序列数 → 降利用率 → 换 TP（[案例库](/part4/community-cases-vllm)）。
+
+### 3. 多卡部署：NCCL 是第一被告
+
+多卡/多机部署中，fabric 与配置类故障占比很高：P2P 建链失败表现为无限 hang 且无报错，IB 配置错误表现为集合通信超时。联调顺序必须是**先 fabric 后引擎**：
+
+```bash
+# 1. 先跑集合通信基线（与机房验收同一命令，阈值见机房能力卡）
+./build/all_reduce_perf -b 8 -e 8G -f 2 -g 8
+
+# 2. 再起引擎，打开 NCCL 日志
+NCCL_DEBUG=INFO vllm serve <model> --tensor-parallel-size 8 --port 8000
+# 应看到：日志显示走 IB/RoCE 传输；若回退到 TCP，先修 fabric，不要调引擎参数掩盖
+```
+
+| 症状 | 根因方向 | 处置 |
+|---|---|---|
+| 多卡启动无限 hang，无 error | P2P/NVLink 建链失败（消费级/异构卡常见） | `NCCL_P2P_DISABLE=1` 验证，确认后固定配置并记录性能代价 |
+| 多节点 hang，NCCL 报 IB completion 错误 | GID 索引错（IPv6 GID 误配） | 显式设置 `NCCL_IB_GID_INDEX`，以机房网络交付为准 |
+| 同机双模型，第二个 OOM 但显存看起来够 | V1 按总量而非空闲量算预留（已修版本注意升级） | 顺序启动、按空闲量分别核算，或升级到含修复的版本 |
+
+TP/PP/混合拓扑的完整推导见[第 9 章](/part2/multi-gpu-parallelism)与[深挖 · 部署拓扑图集](/part2/deployment-topologies)；本页只保证"起得来、稳得住"。
+
+### 4. KV 容量账本：并发上限不是拍出来的
+
+沿用第 2 章的账本方法，落到部署参数：
+
+```text
+单卡 KV 池 ≈ 0.9 × 显存 − 权重分片 − 激活与 workspace
+并发上限 ≈ 单卡 KV 池 × 卡数 ÷ ((ISL + OSL) × 每 token KV 字节)
+```
+
+三条部署纪律：
+
+1. `--max-num-seqs` 是容量旋钮，不是越大越好：它直接决定 CUDA 图捕获形状与 KV 预留，V0 到 V1 的默认值变化就是一次真实生产事故。
+2. 同机多模型必须按**空闲量**分别核算，不能各按总量乘利用率，否则第二个模型启动即 OOM。
+3. 压测必须打到并发上限附近：在低并发下测出的延迟数字对生产毫无意义，见[实战 · 性能压测平台与方法](/part4/load-testing-platform)。
+
+### 5. 量化模型加载矩阵：逐格验收
+
+"量化加载"与"加载量化好的是两条代码路径"，每个格子都要单独验收：
+
+| 量化形态 | 已知坑位（编号备查） | 上线要求 |
+|---|---|---|
+| 在线 FP8（启动时量化） | 某版本的 scale 排布假设与实际不符直接崩溃 | 固定版本 + 启动冒烟 + 回退到预量化权重 |
+| 预量化 FP8（compressed-tensors） | 配置解析不认新 tag，旧版本能跑新版本拒载 | 升级必须重跑加载矩阵 |
+| AWQ MoE | 专家 packed 权重名映射随架构变 | 每个"架构 × 量化"组合独立验收 |
+| 投机解码 draft 模型 | draft 误用 verifier 的量化配置导致 KeyError | draft 与 target 的加载配置完全独立 |
+
+验收标准统一为接受率/精度双门禁：投机解码看接受率（MTP 头与 vendor 配方 mismatch 时接受率可低到个位数），量化看精度回归（[延伸 · 推理评测与质量闭环](/part4/eval-quality-loop)）。
+
+### 6. 优雅停机与健康检查：上线评审的必查项
+
+K8s 滚动更新发 SIGTERM 时，没有约定的引擎会直接杀掉在途请求。生产部署必须配齐三件套（[案例库](/part4/community-cases-vllm)有完整的 RFC 与实现脉络）：
+
+| 机制 | 配置 | 验收 |
+|---|---|---|
+| 排空 | `--shutdown-timeout` + `preStop: sleep N` + `terminationGracePeriodSeconds` | 发版期间在途请求成功率不掉 |
+| 存活 | `/health` 必须走引擎主循环的往返检查，而非"进程存在" | kill 掉 EngineCore 后健康端点必须变红，而不是继续返回 200 |
+| 启动 | 就绪探针在权重加载 + 预热完成前不通过 | 首个真实用户永远不承担冷启动 |
+
+"进程活着但 ZMQ 握手没完成"（启动 hang 但进程集为空）是最难排的一类："启动失败"与"启动中"必须在日志里可区分，否则值班只能靠猜。
+
+### 7. 流式与结构化输出的兼容性门禁
+
+流式与非流式是**两套序列化器**，必须分别做 OpenAI 兼容性测试：工具调用的 `type: function` 字段、推理模型的 `reasoning_content` 与 `tool_calls` 边界、EOS 截断，每一项都有过把下游客户端打挂的先例（[案例库](/part4/community-cases-vllm)）。上线前用严格校验的 SDK（如 OpenAI 官方客户端）跑一遍流式工具调用，不要只测最终 JSON。
+### 8. 定量深挖：70B TP=8 容量账本 walkthrough
+
+以 70B Dense、FP16、8×H100、TP=8 为例（数字为账本方法演示，生产按你的模型重算）：
+
+```text
+权重/卡     140GB ÷ 8 = 17.5GB
+KV 池/卡     0.9 × 80 − 17.5 − 2（激活与 workspace，本例取 2；实际 2–4GB，以 profiling 为准）≈ 52GB → 全节点约 416GB
+KV/token    2 × 80 层 × 8 KV 头 × 128 维 × 2B = 320KB
+KV 总容量    416GB ÷ 320KB ≈ 130 万 token
+并发上限     130 万 ÷ (ISL 2000 + OSL 400) ≈ 540 路（按平均长度计）
+
+服务时间     prefill 2000 token：2 × 70e9 × 2000 ÷ (989e12 × 0.5) ≈ 0.57 秒
+            decode 400 token：每步读权重 17.5GB ÷ 3.35TB/s ≈ 5.2ms → 约 2.1 秒
+            E[T] ≈ 2.7 秒
+实例数       峰值 100 QPS × 2.7 秒 = 270 在途 ÷ (540 × 0.7 利用率目标) ≈ 1 节点
+```
+
+同一模型换 32k 上下文：单序列占约 10GB，并发上限掉到 40；同时 prefill 涨到约 9 秒，E[T] 涨到约 11 秒，在途涨到约 1110。所需节点 = 1110 ÷ (40 × 0.7) ≈ 40。并发掉 13 倍叠加服务时间涨 4 倍，节点数涨约 40 倍——负载形态一变，卡数差一个多量级，这就是压测必须带 ISL/OSL 分布的原因。
+
+上限核对三处：KV 池（抢占率为零）、图捕获形状（max-num-seqs 对齐）、网卡（跨节点 TP 先看 nccl-tests）。
+### 9. 实录：双节点启动 hang 的排查链
+
+本节综合上游真实案例（[vLLM #8447](https://github.com/vllm-project/vllm/issues/8447)）与机房验收，还原一次双节点 hang 的标准排查链。记住顺序：**先证明是 fabric 还是引擎，再谈修**。
+
+**症状。** 双节点 TP 启动，进程都在，日志停在 NCCL 初始化阶段，无报错、无模型加载。单节点同样命令正常。
+
+**第 1 步：确认 hang 的位置（30 秒）。**
+
+```bash
+# 同样命令加 NCCL 日志重跑，前 50 行就够
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET vllm serve <model> --tensor-parallel-size 16 2>&1 | head -50
+# 应看到：日志停在 IB 建链（NET/IB 相关行之后无进展）；若回退到 TCP（NET/Socket），先记下来，这是重要分叉
+```
+
+**第 2 步：fabric 定罪（nccl-tests 双节点对跑）。**
+
+```bash
+# 两节点同时起（以 nccl-tests 官方仓库为准）
+./build/all_reduce_perf -b 8 -e 1G -f 2 -g 8
+# 应看到之一种：同样 hang 或报 IB completion 错误（本案：status=12，vendor err 129）
+# → fabric 问题，引擎无罪，不要调任何引擎参数
+```
+
+**第 3 步：收敛到 GID（本案根因）。** IB 的 GID 索引在两节点不一致（IPv6 GID 误配），TCP 看起来正常，NCCL IB 传输失败：
+
+```bash
+ibv_devinfo | grep -E 'GID|port:'   # 两节点对比 GID 表
+# 修复（值以机房网络交付为准，不要抄）：
+export NCCL_IB_GID_INDEX=3
+# 验证链：nccl-tests 通过 → 引擎启动通过 → 把该值写进机房能力卡 + Stack Manifest
+```
+
+**沉淀三条。** 一是多机 runbook 第一条永远是 NCCL 日志加 fabric 基线；二是 `NCCL_P2P_DISABLE=1` 这类 workaround 必须记录性能代价并设过期复查；三是 GID 这类"环境指纹"进交付基线，下次扩容直接对，不重新踩。
+
+## 配置与命令参考
+
+```bash
+# 生产启动模板（字段以官方文档为准，按你的账本替换尖括号值）
+NCCL_DEBUG=INFO vllm serve <model> \
+  --tensor-parallel-size <tp> \
+  --max-num-seqs <budget> \
+  --max-num-batched-tokens <budget> \
+  --gpu-memory-utilization 0.9 \
+  --enable-prefix-caching \
+  --shutdown-timeout <seconds>
+
+# 版本 pin 与冒烟（CI 门禁）
+pip freeze | grep -E '^(vllm|torch)' > engine.lock
+curl -s http://localhost:8000/health | grep -q 200
+curl -s http://localhost:8000/metrics | grep -q 'vllm:num_requests_running'
+```
+
+应看到：metrics 端点有 `vllm:` 前缀的完整指标族（跑 AI 前先确认可观测就绪，见[专题 · 推理可观测平台建设](/part4/observability-platform)）；压测前确认 `--collect-detailed-traces` 只在诊断时开，生产常开有 CPU 代价。
+
+## 小结
+
+- 版本锁定是第一道防线：默认值变化本身就是容量变更，升级必须过 TTFT/ITL canary。
+- 多卡先调 fabric 后调引擎：`nccl-tests` 基线 → `NCCL_DEBUG` 确认传输 → 再谈并行策略。
+- KV 容量按账本算：`--max-num-seqs` 是容量旋钮；同机多模型按空闲量核算。
+- 量化加载逐格验收：在线量化、预量化、MoE、draft 模型各有独立的坑位。
+- 优雅停机三件套（排空、真健康检查、预热就绪）是上线评审必查项。
+- 流式与非流式分别做兼容性测试，工具调用走严格 SDK 验收。
+
+## 参考资料
+
+- [vLLM 官方文档（含部署与 K8s 章节）](https://docs.vllm.ai/)（以官方文档为准）
+- [vLLM Prometheus 指标设计](https://docs.vllm.ai/en/latest/design/metrics/)
+- [vLLM #24885：停机语义 RFC](https://github.com/vllm-project/vllm/issues/24885)｜[vLLM #19849：EngineCore 存活检查](https://github.com/vllm-project/vllm/issues/19849)
+- [案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)
+- [实验 4 · 单机部署实验](/labs/deploy-single-node)｜[实验 12 · 生产级 MaaS 部署](/labs/deploy-production-maas)

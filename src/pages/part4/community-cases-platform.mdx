@@ -1,0 +1,98 @@
+---
+title: 案例 · 平台组件生产故障库
+description: GPU 调度、推理网关与控制面的生产故障索引：HAMi、Volcano、Kueue、LiteLLM、Envoy、AIBrix 与选型对照表。
+sidebar_position: 4.32
+---
+
+# 案例 · 平台组件生产故障库
+
+> 平台层的故障不在模型里，而在调度器、网关与控制面里。本页索引 GPU 资源管理、推理网关与 MaaS 控制面的真实生产故障，全部可在上游按编号检索复核。
+
+## 功能概述
+
+- **定位**：[深读规范](/introduction/deep-dive-standard)的第六要素在平台侧的实例化；是资源管理页与网关页选型表的证据来源。
+- **前置知识**：[专题 · GPU 集群资源管理与调度](/part4/gpu-resource-management)、[专题 · AI 网关选型](/part4/ai-gateway-selection)。
+- **引用规范**：标注 [S] 的条目为检索片段级验证，引用前请重取原文复核；其余为页面级验证。
+
+## 核心内容
+
+### 1. GPU 调度：九个教训
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [HAMi #1780](https://github.com/Project-HAMi/HAMi/issues/1780)（修复 PR #1820） | 超配请求致调度器 panic，全集群 GPU 调度停摆 | 评分支零除 + 先评分后过滤 | 已修复。教训：不可满足的请求返回 Unschedulable；调度器多副本 |
+| [HAMi #1105](https://github.com/Project-HAMi/HAMi/issues/1105) | spread 策略"总粘 GPU 0" | 容器内 GPU 重编号 + 注解拼写错 | 解释关闭。教训：排障一律按 UUID，不按序号 |
+| [HAMi #1889](https://github.com/Project-HAMi/HAMi/issues/1889)（路线图中） | NUMA 错位致 H2D 下降约四成（实测） | vGPU 无 TopologyInfo，kubelet 无 GPU NUMA 提示 | 开放中。教训：CUDA 拦截类 vGPU 先测 H2D/D2H |
+| [Volcano #2067](https://github.com/volcano-sh/volcano/issues/2067) | 高优作业 Pending，低优不释放 | 准入插件挡住抢占者（enqueue 与 preempt 同层） | 分层解决。教训：准入与抢占分层，满队列先放抢占者进来 |
+| [Volcano #4863](https://github.com/volcano-sh/volcano/issues/4863)（修复 PR #5784 评审中） | vGPU 高优 Pending，报无资源可配 | 抢占算术不覆盖小数资源；gang 单副本不可抢 | 评审中。教训：小数资源的抢占要在设备维验证 |
+| [Volcano #3861](https://github.com/volcano-sh/volcano/issues/3861) | 跨队列 reclaim 永不触发 | 未配 deserved；gang 单副本否决所有受害者 | 问答。教训：公平是 opt-in（deserved/权重）；单副本 gang 作业实质不可抢 |
+| [Kueue #6814](https://github.com/kubernetes-sigs/kueue/issues/6814)（修复 PR #7665） | 借用抢占失败"对象被修改" | 状态冲突未重试 | 已修复。教训：抢占要重试语义；"没抢上"与"没决策"分开记 |
+| [Kueue #6947](https://github.com/kubernetes-sigs/kueue/issues/6947) | 队头不可调度任务挡住整队列 | FIFO 头阻塞 + 让步一轮又挡回 | 讨论中。教训：头阻塞要显式检测与仪表，不要只退避 |
+| [device-plugin #436](https://github.com/NVIDIA/k8s-device-plugin/issues/436)／[#990](https://github.com/NVIDIA/k8s-device-plugin/issues/990) | 要跨卡拓扑/切分计数不生效 | 只做节点内尽力而为选卡；time-slicing 需 Helm 路径 | 按设计。教训：设备插件不管跨节点；切分只改计数不改隔离 |
+
+MIG 隔离事实（以 NVIDIA MIG 用户指南为准）：内存带宽 QoS 与报错隔离只有 MIG 为 Yes；改布局需实例空闲；分区之间无跨实例集合通信。time-slicing/MPS 无隔离是官方表格的明确结论，不是"一般认为"。
+
+### 2. 推理网关：七个教训
+
+| 上游编号 | 症状 | 根因 | 状态与教训 |
+|---|---|---|---|
+| [LiteLLM #26015](https://github.com/BerriAI/litellm/issues/26015)（修复 PR #31298） | 无 fallback 下 429 中途流致 CPU 100% hang | fallback 错误路径无"无 fallback"终态分支 | 已修复。教训：每条 fallback 路径都要有显式终态 |
+| [LiteLLM #18756](https://github.com/BerriAI/litellm/issues/18756)（修复 PR #18757） | 首字节前参数错误按 SSE 返回 | 错误序列化未分"已发送/未发送" | 已修复。教训：网关错误分首字节前后两套序列化 |
+| [LiteLLM #28384](https://github.com/BerriAI/litellm/issues/28384)（修复 PR #29557） | 代理后流式变整包返回 | 网关自身缓冲了 SSE | 已修复。教训：每跳禁缓冲，用首 chunk 时间验收 |
+| [LiteLLM #20975](https://github.com/BerriAI/litellm/issues/20975) | Responses 流缺 lifecycle 事件，严格 SDK 拒收 | Chat 优化照搬到 Responses 状态机 | 未合入。教训：新方言用官方 SDK 做 conformance |
+| [LiteLLM #27444](https://github.com/BerriAI/litellm/issues/27444)[S] | Google 原生流透传 bytes 字面量 | 字节未解码直传 | 修复中。教训：passthrough 也要按家 framing 处理 |
+| [LiteLLM #15933](https://github.com/BerriAI/litellm/discussions/15933) | 网关开销量化 | 自报 rig：固定节点/并发/数据集下的中位数与 P99 | 方法。教训：引用开销必须连带 rig，裸数字无意义 |
+| [Envoy Gateway #3706](https://github.com/envoyproxy/gateway/issues/3706) | 流式路由开请求缓冲后永久 hang | 缓冲语义与流式互斥 | 文档明确禁。教训：SSE 路由禁请求缓冲，这是设计不是 bug |
+| [AIBrix #2578](https://github.com/vllm-project/aibrix/issues/2578)（修复 PR #2594） | 上游错误被二次包装成字符串 | 网关未识别错误信封形状 | 已修复。教训：上游错误原样透传，归一一次 |
+
+### 3. 控制面：llm-d 与 Dynamo 的定位事实
+
+| 事实 | 出处与状态 |
+|---|---|
+| EPP 与 BBR 已从 Gateway API InferenceExtension 移入 llm-d 仓库 | 2026-02 提案；EPP 是版本化 sidecar 镜像，pin 版本 |
+| llm-d 的 KV 相关库内移到 router 仓库 | 已合入；跟随 llm-d-router，不跟旧仓库 |
+| Dynamo 以 SLA + KV 局部性为扩缩单位，配 Planner/Smart Router/KVBM | 路线图；容量规划按前缀命中与 G2/G3 带宽建模 |
+
+### 4. 选型对照表（事实以官方仓库与文档为准）
+
+GPU 调度：
+
+| 方案 | 共享/隔离 | 调度原语 | 许可/状态 |
+|---|---|---|---|
+| 设备插件整卡 | 整卡独占 | kube-scheduler 整数计数 | Apache-2.0，NVIDIA 维护 |
+| time-slicing/MPS | 只改计数，无隔离 | 同上 | 同上；延迟敏感禁用 |
+| MIG | 硬件分区，强隔离 | profile（如 1g.5gb） | 驱动能力；改布局需空闲 |
+| HAMi | 小数 vGPU，API 层强制 | extender + binpack/spread | CNCF Incubating |
+| Volcano | 队列/gang/公平插件 | enqueue/allocate/reclaim/preempt | CNCF |
+| Kueue | 准入 + 借用配额 + 抢占 | ClusterQueue/cohort | CNCF |
+| GPUStack/KAI | 混合集群管理 | 各自调度器 | Apache-2.0 |
+
+网关见[专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection)的对照表，本页为其证据库。
+
+## 配置与命令参考
+
+```bash
+# 平台组件升级前的故障回归检索（概念，语法以 GitHub 为准）
+# repo:Project-HAMi/HAMi ComputeScore panic CrashLoopBackOff
+# repo:volcano-sh/volcano vgpu deviceshare preempt ValidateVictims
+# repo:kubernetes-sigs/kueue preempt borrowing cohort conflict
+# repo:BerriAI/litellm MidStreamFallbackError 100% CPU fallbacks None
+# repo:vllm-project/aibrix gateway double-wrap error processLanguageResponse
+# 做法：调度器/网关升级前按上表分类各取 1 个编号，确认状态与版本边界
+```
+
+## 小结
+
+- 调度器自身是 SPOF：panic 转 Unschedulable、多副本、队列指标进告警。
+- Volcano 公平 opt-in（deserved/权重），准入与抢占分层；Kueue 抢占配重试、头阻塞配检测。
+- 设备插件只管节点内选卡；MIG 强隔离但改布局需空闲；弱隔离禁入延迟敏感流量。
+- 网关四坑：fallback 终态、错误分段序列化、SSE 禁缓冲、方言 conformance。
+- 上游错误原样透传；开销引用连带 rig；EPP 按版本化 sidecar pin。
+
+## 参考资料
+
+- [HAMi](https://github.com/Project-HAMi/HAMi)｜[Volcano](https://github.com/volcano-sh/volcano)｜[Kueue](https://github.com/kubernetes-sigs/kueue)｜[k8s-device-plugin](https://github.com/NVIDIA/k8s-device-plugin)
+- [NVIDIA MIG 用户指南 · 概念](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)
+- [LiteLLM](https://github.com/BerriAI/litellm)｜[Envoy AI Gateway](https://aigateway.envoyproxy.io/docs/1.0/concepts/architecture/data-plane)｜[APISIX AI](https://apisix.apache.org/docs/apisix/plugins/ai-rate-limiting)
+- [llm-d](https://github.com/llm-d/llm-d)｜[AIBrix](https://github.com/vllm-project/aibrix)｜[Dynamo](https://github.com/ai-dynamo/dynamo)
+- [专题 · GPU 集群资源管理与调度](/part4/gpu-resource-management)｜[专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection)

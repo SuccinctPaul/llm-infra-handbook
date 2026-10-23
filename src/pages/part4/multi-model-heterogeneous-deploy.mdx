@@ -1,0 +1,111 @@
+---
+title: 专题 · 多模型异构部署
+description: 一个集群服务多种模型与多种卡：LoRA 多适配器、embedding 独立池、异构卡池划分与版本隔离。
+sidebar_position: 4.29
+---
+
+# 专题 · 多模型异构部署
+
+> 生产集群从不是"一个模型一种卡"：7B 问答、72B 推理、embedding、rerank、十几个 LoRA 适配器挤在一个机房是常态。本页讲清多模型共存的池化、隔离与版本管理。
+
+## 功能概述
+
+- **定位**：自建机房 MaaS 的模型面设计。读完你能输出模型-池映射表、版本隔离规范与拼盘容量方案。
+- **前置知识**：[延伸 · 多 LoRA 与适配器服务](/part3/lora-adapter-serving)、[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)。
+- **口径说明**：引擎特性与 flag 以官方文档为准；社区故障编号均可在对应仓库检索复核。
+- 分工：总体蓝图见 [5.11 多模型异构部署](/part5/multi-model)，制品流水线见 [7.6 模型加工流水线](/deploy-eng/model-artifact-pipeline)；本页是分池与版本向量的工程深挖。
+
+## 核心内容
+
+### 1. 池化原则：按 SLO 与资源画像分池，不按模型名字
+
+| 池 | 负载画像 | 资源形态 | 隔离要求 |
+|---|---|---|---|
+| 主力生成池 | 长输入/长输出，TTFT+ITL 双 SLO | 独占整机，同构卡 | 最高：不与任何池混部 |
+| 轻量/级联池 | 短输入短输出，TTFT 敏感 | 独占或 MIG 切分 | 高：级联第一级，抖动直接传导到升级率 |
+| embedding/rerank 池 | 无 decode、高 QPS、queries/s 口径 | 独立小池，可 CPU 或切分卡 | 中：与生成池物理隔离（见第 2 节） |
+| 批处理池 | 吞吐优先，可排队 | Spot/闲置卡，最低优先级可抢占 | 低：只许借用空闲，禁反向干扰 |
+| 适配器池 | 1 base + N LoRA | 独立池，adapter 感知路由 | 高：adapter 身份进缓存键（见第 3 节） |
+
+分池的反模式是"一池包打天下"：embedding 的高 QPS 会把生成请求的 ITL 打穿；批任务与在线同池等于在线 SLO 裸奔。
+
+### 2. embedding/rerank 独立成池的三理由
+
+第一，指标口径不同：生成模型看 TTFT/ITL，embedding 看 queries/s 与召回质量，混部后容量规划用哪套口径都会错。第二，执行形态不同：无 decode、batch 可打得很大，与生成请求的调度目标（低 ITL）直接冲突。第三，故障域不同：向量库升级、embedding 换版是高频操作，不应炸掉生成池。容量上 embedding 池常常可以用更便宜的卡甚至 CPU，省下的钱是分池的直接收益。
+
+### 3. 多 LoRA：adapter 身份是第一公民
+
+1 base + N adapter 的生产纪律（[多 LoRA 延伸篇](/part3/lora-adapter-serving)）：`max_lora_rank` 取实际最大 adapter 的 rank，虚高即浪费显存；adapter 身份必须进缓存键与路由维度，否则 A 租户的请求命中 B adapter 的 KV；动态加载必须有安全边界（未声明 adapter 的请求不得触发按需加载，防止恶意 key 扫描打爆显存）；MoE + LoRA 的布局有专属陷阱，逐组合验收。多 LoRA 与投机解码的兼容性要查特性矩阵：参数合法不等于可运行（[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)）。
+
+### 4. 异构卡池：亲和域是部署单位
+
+承接[自建机房架构](/part4/datacenter-architecture)的亲和域：NVIDIA 池、昇腾池、国产卡池各自独立部署、独立版本、独立压测。跨池只允许两种流量：级联路由的显式升级（小池判难→大池，见[多模型路由与级联推理](/part3/model-routing-and-cascade)）与容灾迁移。昇腾/vLLM-Ascend 这类组合有专属坑位（如特定版本 SSD 层反而拉低命中率），异构池的验收矩阵必须独立维护（[中国开源推理生态专题](/part4/china-ecosystem)）。
+
+### 5. 版本隔离：四维向量钉死每一次上线
+
+```text
+版本向量 = 权重 commit × tokenizer 版本 × 量化/精度 × 引擎版本
+- 四维任一变化 → 新池（或新版本号）+ 缓存键失效 + 影子对比
+- draft（投机）模型与 verifier 独立版本：draft 误用 verifier 配置曾导致整类加载失败
+- MTP/某架构专属头与 vendor 配方绑定：换 checkpoint 即重测接受率
+```
+
+版本向量进缓存键是底线（见多租户页键设计）；影子对比与自动回滚见[模型发布、灰度与回滚](/part4/model-release-canary)。没有版本向量的"热更新权重"等于全集群投毒。
+
+### 6. 拼盘容量：把池子拼成一张预算表
+
+| 手段 | 适用池 | 约束 |
+|---|---|---|
+| Spot/竞价实例 | 批处理池、影子对比流量 | 可被抢占；在线池禁用 |
+| 混部超售 | embedding 池、开发测试池 | 在线 SLO 池禁用弱隔离混部 |
+| 级联降级 | 轻量→主力升级路径 | 升级率与质量门禁（误杀率）进 goodput 口径 |
+| PD 配比联动 | 主力池 P/D 独立扩缩 | P:D 按实测 ISL/OSL 重算，静态配比会失衡 |
+
+拼盘的总账见[成本优化与推理经济学](/part3/cost-optimization)：每个池独立核算 $/M token，拼盘优化的是加权总成本，不是单个池的利用率。
+
+### 7. 上线清单（新模型入池）
+
+```text
+□ 账本：权重分片 + KV/池 + 并发上限，落到具体机型与 TP 度
+□ 加载矩阵：精度 × 架构 × draft（如有）逐格验收
+□ 缓存键：版本向量四维 + 租户 + adapter（如有）进键
+□ 路由：模型归属池、亲和维度、级联阈值（如有）进网关配置
+□ 压测：画像回放 goodput 报告，与版本绑定归档
+□ 发布：canary 比例 + 影子对比 + 自动回滚判据
+□ 回滚：旧版本池保留一个发布窗口，权重可回退
+```
+### 8. 定量深挖：拼盘容量实例（数字为方法演示，生产按你的画像重算）
+
+```text
+主力池（72B TP8）：峰值 100 QPS × 2.7 秒 ÷ (540 × 0.7) ≈ 1 节点（8 卡）
+轻量池（7B TP1 × 8 副本）：500 QPS 短请求，单卡约 80 QPS → 8 卡
+embedding 池（MIG 切分约 16 实例）：2000 queries/s，单实例约 150 → 14 实例
+批处理池（Spot 4 卡）：夜间跑批，白天释放，在线高峰可抢占
+合计约 19 卡在线 + 4 卡弹性（Spot 不计入在线容量）
+```
+
+拼盘原则：每个池独立算 goodput 与单位 token 成本；Spot 与混部只出现在批处理与开发池；级联阈值按"升级率 × 质量门禁"定，升级率突增先查轻量池质量，不是先扩主力池。
+
+## 配置与命令参考
+
+```bash
+# 模型-池映射自查（概念，字段以网关文档为准）
+# 应看到：每个 model id 唯一归属一个池；归属不明的模型走默认池即事故
+# LoRA 上线冒烟：带 adapter A 的请求与带 adapter B 的同 prompt 请求，输出必须不同
+# 相同即缓存键缺 adapter 维度，立即停服修复
+```
+
+## 小结
+
+- 按 SLO 与资源画像分池：主力、轻量、embedding、批处理、适配器五池各有隔离要求。
+- embedding 独立三理由：口径不同、形态不同、故障域不同；常可用便宜资源。
+- LoRA 生产纪律：rank 取实、adapter 进键、加载有边界、MoE 组合单验、查特性矩阵。
+- 异构卡池按亲和域独立部署运维验收；版本向量四维钉死上线，draft 独立版本。
+- 拼盘按池独立核算每 token 成本；Spot 与混部禁入在线 SLO 池。
+
+## 参考资料
+
+- [vLLM #25883：Eagle3 误用量化配置](https://github.com/vllm-project/vllm/pull/25883)｜[vLLM #38339：MTP 接受率](https://github.com/vllm-project/vllm/issues/38339)
+- [SGLang #24018：HiCache SSD 层无读回](https://github.com/sgl-project/sglang/issues/24018)
+- [延伸 · 多 LoRA 与适配器服务](/part3/lora-adapter-serving)｜[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)
+- [深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)｜[延伸 · 多模型路由与级联推理](/part3/model-routing-and-cascade)

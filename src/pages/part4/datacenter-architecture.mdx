@@ -1,0 +1,171 @@
+---
+title: 专题 · 自建机房高性能计算架构
+description: 自建机房的三层物理约束与验证方法：供电制冷、网络拓扑、存储分发，以及单机拓扑确认与异构亲和域划分。
+sidebar_position: 4.20
+---
+
+# 专题 · 自建机房高性能计算架构
+
+> 自建 MaaS 的第一性约束不在软件，而在机房：电、冷、网、盘决定了你能摆多少卡、卡之间能跑多快、模型上线要多久。本页给出机房验收的完整清单与验证命令。
+
+## 功能概述
+
+- **定位**：把"有机房"变成"有可用的算力底座"。读完你能输出一页《机房能力卡》，它是[容量规划](/part3/capacity-planning)的输入，也是所有"为什么这么慢"的第一排查现场。
+- **前置知识**：[第 7 章](/part2/accelerators)的互联概念、[第 9 章](/part2/multi-gpu-parallelism)的通信开销模型。
+- **口径说明**：本页功率档为行业常见规划值，实际以机房交付为准；命令与 flag 以官方文档为准。
+- 分工：总体蓝图与建设顺序见 [5.1 机房与异构机器部署架构](/part5/architecture)，施工网络细节见 [7.3 网络需求与端口清单](/deploy-eng/network-and-ports)；本页是机房验收的工程深挖。
+
+## 核心内容
+
+### 1. 机房是推理系统的物理上界
+
+软件层面的一切优化（PD 分离、KV 传输、多卡并行）都假设了三件事：卡不断电、卡不降频、卡之间能高速互通。机房验收就是验证这三个假设。每 rack 先回答三个数字：**能供多少千瓦、能带走多少热量、能上多少条高速网络**。
+
+| 供电/散热档 | 单机架功率 | 散热方式 | 适用 |
+|---|---|---|---|
+| 传统风冷机架 | 8–15 kW | 精密空调 + 冷热通道 | 8 卡 PCIe 服务器（单机约 3–5 kW） |
+| 高密风冷机架 | 15–30 kW | 封闭冷通道 + 背板空调 | 单机 8 卡 SXM（如 H100 SXM 约 6–8 kW 整机） |
+| 液冷机架 | 40–100 kW 及以上 | 冷板式 / 浸没式 | 整机柜 NVL72 级方案、跨节点 NVLink 域 |
+
+机房最常见的推理事故不是软件 bug，而是**高温降频**：GPU 温度墙触发后显存/核心降频，decode 延迟整体右移，却没有任何 error 日志。值班手册的第一条应该是"先看温度再看引擎"，见[延伸 · 故障排查案例库](/part3/troubleshooting)。
+
+### 2. 网络：推理需要三个平面
+
+训练要的是"所有卡全速互通"，推理要的是"特定流量走特定网"。自建机房至少划分三个平面，混用是万恶之源：
+
+| 平面 | 承载流量 | 技术选型 | 带宽量级 |
+|---|---|---|---|
+| 管理平面 | K8s API、SSH、监控 | 普通千兆/万兆以太网 | 低 |
+| 存储平面 | 权重分发、镜像拉取、KV 后端（Redis） | 万兆/25G 以太网 | 中 |
+| 计算平面 | NCCL 集合通信、PD 间 KV 传输、跨节点 EP | InfiniBand 或 RoCEv2 | 高（单网卡 200–400 Gb/s 级） |
+
+选型判据只有一条：**你的并行策略需要什么，网络就得给什么**。TP=8 单机内只需要 NVLink；一旦跨节点（多机 TP、EP、PD 分离），计算平面的质量直接决定方案是否成立。两个来自社区的血泪教训应该写进机房验收标准：
+
+- 多节点启动 hang 住、无报错：大概率是 IB GID 配置错误，先跑 `nccl-tests` 再怀疑引擎（[案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)）。
+- NIXL/UCX 在容器里起不来：先查 CPU 是否带 AVX、宿主机是否有 `libefa` 冲突、是否显式设置了 `UCX_TLS` 与 `UCX_MODULE_DIR`（[案例 · KV 缓存与传输故障库](/part4/community-cases-cache)）。
+
+机房交付时必须实测跨节点带宽并归档，口径为"网卡数 × 单网卡带宽 × 实测效率"，它是第 9 章通信开销模型里那个带宽参数的唯一合法来源。
+
+### 3. 存储与权重分发：上线速度的决定因素
+
+一个 70B 级 FP16 权重约 140 GB，FP8 约 70 GB。10 个副本就是 1.4 TB 的分发量。权重分发的三级结构：
+
+```text
+对象存储（版本源，S3 兼容） → 机房内分发层（P2P/并行拉取） → 节点本地 NVMe（运行时刻唯一读取位置）
+```
+
+三条铁律：
+
+1. **运行时只读本地盘**：引擎从对象存储直接加载等于把每次扩容都变成一次跨网大文件下载，冷启动时间不可控。见[深挖 · 权重加载与冷启动工程](/part2/checkpoint-and-weight-loading)。
+2. **权重按内容寻址版本化**：文件名里的 `main` 分支某天会变，加载必须 pin 到 commit hash，否则"昨天能跑今天不能跑"。这是[延伸 · 模型发布、灰度与回滚](/part4/model-release-canary)里版本向量的机房侧落实。
+3. **本地盘预留 KV 卸载空间**：如果用了 LMCache 本地磁盘层或 Mooncake SSD 层，磁盘容量与 IOPS 是缓存命中率的一部分（SSD 层反而可能拉低命中率，见[案例 · KV 缓存与传输故障库](/part4/community-cases-cache)）。
+
+### 4. 单机拓扑验证：TP 度不能拍脑袋
+
+同一批"8 卡服务器"可能有完全不同的内部拓扑：NVSwitch 全互联、PCIe switch 分组、甚至混插。TP 并行度的上限由最慢的那条卡间链路决定。交付验收命令（以官方文档为准）：
+
+```bash
+nvidia-smi topo -m
+# 应看到：GPU 之间为 NV（NVLink）而非 PHB/SYS；若出现 SYS，跨该链路的 TP 会显著变慢
+nvidia-smi nvlink --status
+# 应看到：所有链路状态为 active；inactive 链路 = 物理故障或固件问题，先修硬件再调软件
+lscpu | grep -o 'avx[^ ]*' | sort -u
+# 应看到：avx / avx2；若缺 avx，NIXL 等 wheel 打包的传输库会直接 abort（见传输故障库）
+```
+
+NUMA 对齐同样要验证：GPU 挂在哪个 socket，网卡挂在哪个 socket，CPU 亲和是否跨 socket。HAMi 的实测教训是错位可导致 H2D 下降约四成（[案例 · 平台组件生产故障库](/part4/community-cases-platform)）。单机验证不过，多卡部署的一切调优都是空中楼阁。
+
+### 5. 异构机房：用亲和域隔离差异
+
+一个机房里同时有 NVIDIA、昇腾与国产卡是常态。原则：调度层面按"亲和域"划分同构池，跨域只走明确声明的流量。
+
+| 亲和域划分维度 | 做法 | 反模式 |
+|---|---|---|
+| 按卡型 | node label + taint/toleration，同构节点成池 | 所有卡混在一个池里随机调度，EP 跨品牌通信延迟爆炸 |
+| 按阶段 | prefill 池用算力型卡，decode 池用带宽型卡 | PD 配对跨亲和域，KV 传输走收敛比差的链路 |
+| 按租户等级 | 高优租户独占同构池，低优走切分/混部 | 高优请求落在 vGPU 切分卡上，尾延迟不可控 |
+
+跨品牌互联的现实：NCCL 只在 NVIDIA 域内成立，出域需要各厂商的通信库（HCCL 等）或 TCP 回退，延迟与带宽都要单独建模。细节见[第 11 章](/part2/heterogeneous-compute)与[中国开源推理生态专题](/part4/china-ecosystem)。
+
+### 6. 输出《机房能力卡》
+
+机房验收的交付物是一页卡片，它是容量规划的唯一输入：
+
+```text
+机房能力卡（示例结构，数字换成你的实测值）
+- GPU：型号 × 数量，单卡显存，单卡 HBM 带宽（实测，非标称）
+- 单机：卡数，卡间互联类型（NVLink/SYS），NUMA 布局
+- 跨节点：计算平面带宽（实测），网卡数，IB/RoCE 模式
+- 存储：本地 NVMe 容量与 IOPS，对象存储到机房带宽
+- 电力与散热：单机架 kW 上限，散热方式，温度告警阈值
+- 亲和域：池划分，toleration 约定
+```
+
+没有这张卡片，容量规划里的每一个数字都是猜测。
+### 7. 定量深挖：机房规划三笔账
+
+机房能力卡的数字不是填表填出来的，是算出来的。三笔账都要有实测数，没有就先测再填。
+
+**第一笔：供电账。** 单机 8 卡 SXM 整机功耗（含 CPU、内存、网卡、风扇）按 6–8 kW 估：
+
+```text
+单机架功率 = 单机功耗 × 机数 + ToR 交换机 + PDU 损耗
+风冷上限约 15–30 kW/架 → 8 卡 SXM 服务器一架最多放 2–4 台
+液冷 40–100 kW/架 → 整机柜方案才放得下 NVL72 级密度
+```
+
+**第二笔：网络账。** 跨节点集合通信的有效带宽 = 网卡数 × 单网卡标称 × 实测效率（以 nccl-tests 为准，通常取 0.7–0.8）：
+
+```text
+单节点出带宽 = 8 × 400Gb/s × 0.75 ≈ 2.4Tb/s，约 300GB/s
+EP 跨节点 all-to-all 需求大于出带宽 → 要么降 EP 度，要么加网卡
+```
+
+rail-optimized 的含义就一条：同号 GPU 跨节点走同一条 rail，不经过 spine 跳，抖动小一个量级。
+
+**第三笔：存储账。** 新模型上线分发时间 = 权重大小 × 副本数 ÷ 分发带宽：
+
+```text
+70B FP16 约 140GB × 10 副本 = 1.4TB；分发带宽 20GB/s → 约 70 秒
+对象存储到机房 5GB/s → 约 280 秒，且占用存储平面带宽
+```
+
+三笔账的输出就是机房能力卡里的"实测"列：标称值只用于采购，容量规划只认实测。
+
+## 配置与命令参考
+
+```bash
+# 1. 单机拓扑（交付验收第一条命令）
+nvidia-smi topo -m
+# 应看到 GPU-GPU 为 NV；出现 PHB/SYS 即标记为"TP 受限节点"
+
+# 2. 跨节点集合通信基线（以 nccl-tests 官方仓库为准）
+./build/all_reduce_perf -b 8 -e 8G -f 2 -g 8
+# 应看到：带宽达到网卡理论值的 70% 以上；远低于此先查 GID/路由，不要调引擎
+
+# 3. RDMA 设备状态
+ibv_devinfo | grep -E 'port:|state:|rate:'
+# 应看到：state 为 PORT_ACTIVE，rate 与网卡规格一致
+
+# 4. 高温降频排查
+nvidia-smi --query-gpu=index,temperature.gpu,clocks_throttle_reasons.active --format=csv
+# 应看到：无 throttle 原因；有即先处理散热，再谈性能
+```
+
+若不符合：跨节点带宽异常 → `NCCL_DEBUG=INFO` 看实际走的传输（IB 还是 TCP 回退）；单卡温度高 → 检查机架气流与液冷快接头；拓扑异常 → 联系硬件交付方，不要用软件 workaround 常态化。
+
+## 小结
+
+- 机房验收验证三个假设：不断电、不降频、高速互通；高温降频是无日志的隐形杀手。
+- 网络分三个平面；跨节点并行策略要求的带宽，机房必须实测交付，不能用网卡标称值代替。
+- 运行时只读本地盘；权重按内容寻址版本化；本地盘同时是 KV 卸载层的容量。
+- TP 度由单机拓扑决定，先 `nvidia-smi topo -m` 再谈并行策略；异构机房用亲和域隔离差异。
+- 交付物是《机房能力卡》，它是容量规划的唯一合法输入。
+
+## 参考资料
+
+- [NVIDIA NCCL 官方仓库](https://github.com/NVIDIA/nccl)｜[nccl-tests](https://github.com/NVIDIA/nccl-tests)（以官方文档为准）
+- [NVIDIA MIG 用户指南 · 概念](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/concepts.html)
+- [NVIDIA DCGM Exporter 指标](https://docs.nvidia.com/datacenter/dcgm/latest/reference/dcgm-exporter-metrics.html)
+- [vLLM #8058：多卡 NCCL hang](https://github.com/vllm-project/vllm/issues/8058)｜[vLLM #8447：双节点 IB GID 配置](https://github.com/vllm-project/vllm/issues/8447)
+- [深挖 · 权重加载与冷启动工程](/part2/checkpoint-and-weight-loading)｜[延伸 · 容量规划方法论](/part3/capacity-planning)
