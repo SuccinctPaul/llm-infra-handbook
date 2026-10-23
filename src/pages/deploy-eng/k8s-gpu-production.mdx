@@ -1,0 +1,189 @@
+---
+title: 7.5 K8s GPU 生产配置全解
+description: 把推理负载正确地放进 K8s：Helm values 结构化与客户 overlay、GPU 资源语义、priorityClass 分级、NUMA 与 CPU manager、startup/readiness/liveness 分层设计原理、topology keys、共享内存与安全上下文。
+sidebar_position: 7.6
+---
+
+# 7.5 K8s GPU 生产配置全解
+
+[实验 12](/labs/deploy-production-maas) 给了可跑的清单，本章讲**每个配置项为什么这么配**——交付现场客户平台团队会挑战每一个决定，你需要能答上“依据是什么”。所有字段以 K8s 与引擎当前版本文档为准。
+
+## Helm values 结构化：模板 + 客户 overlay
+
+```text
+chart/
+├── values.yaml            # 默认值（黄金配置）
+└── overlays/
+    ├── customer-a-values.yaml   # 客户 A：资源规格/副本/镜像 tag
+    └──信创-values.yaml           # 信创：nodeSelector/驱动路径/CANN
+```
+
+原则：① **客户差异全部进 overlay，不改模板**（否则第二个客户就要分叉模板）；② overlay 里每个值注释原因；③ 镜像 tag 与 stack manifest（7.1）一致，不飘。
+
+## GPU 资源语义（最容易配错的一项）
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 8        # GPU 只能写在 limits，不能写 requests
+  requests:
+    cpu: "32"                # 引擎的 CPU 需求常被低估——见下
+    memory: "128Gi"
+```
+
+- **GPU 必须 limits=requests 隐含**：device plugin 要求 limits 存在，requests 不设则等于 limits；
+- **CPU 给够**：vLLM 的调度、tokenize、detokenize、HTTP 都在 CPU 上——**CPU 不足的表现是 GPU 利用率上不去**（[community-cases-vllm](/part4/community-cases-vllm) 的 V1 案例：1.7× 收益来自砍 CPU 开销）。经验值：每 GPU 配 4–8 核，高 QPS 场景上调；
+- **内存 requests 不含权重**：权重在卷/模型仓库，内存给 KV offload 的 L1 与激活余量。
+
+## priorityClass：平台组件与推理负载分级
+
+```yaml
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: inference-platform-critical}   # 值 1000000
+value: 1000000
+globalDefault: false
+description: "网关/监控/KV 服务等平台关键组件——资源紧张时最后被驱逐"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: inference-prod}
+value: 100000                                   # 生产推理负载
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: inference-experiment}
+value: 1000                                     # 实验负载，可被生产抢占
+```
+
+规则：**平台组件（网关/Redis/监控）优先级高于推理负载**——推理 Pod 被抢只是重算，网关没了是全站不可用。生产负载高于实验（5.2 的抢占模型在 K8s 侧的落点）。
+
+## NUMA 与 CPU manager
+
+多路主机上，GPU 与 CPU 跨 NUMA 会损失 10–20% 性能：
+
+```yaml
+# kubelet 配置（节点级，交付时帮客户改）
+cpuManagerPolicy: "static"          # 保证性 CPU 分配，避免迁移
+topologyManagerPolicy: "single-numa-node"   # GPU 与其 CPU/内存同 NUMA
+memoryManagerPolicy: "Static"       # 大页与内存局部性（可选）
+```
+
+配合 Pod 的 `resources.requests.cpu` 为整数核（static 策略要求）。**验证**：`kubectl describe node` 看 `cpu_manager_state`；现场没有 NUMA 对齐时，至少保证 TP 组内各 rank 的 CPU 亲和一致。
+
+## 探针分层设计（原理比参数重要）
+
+```yaml
+startupProbe:      # 只负责"模型还在加载"——给足加载时间，失败阈值放大
+  httpGet: {path: /health, port: 8000}
+  periodSeconds: 10
+  failureThreshold: 60        # 10 分钟：覆盖 32B 模型冷加载
+readinessProbe:    # 负责"能不能接流量"——灵敏，失败即摘除
+  httpGet: {path: /health, port: 8000}
+  periodSeconds: 5
+  failureThreshold: 3         # 15 秒摘除
+livenessProbe:     # 负责"要不要重启"——迟钝，宁可慢不可错杀
+  httpGet: {path: /health, port: 8000}
+  periodSeconds: 15
+  failureThreshold: 6         # 90 秒才重启
+```
+
+设计逻辑：**加载期失败交给 startup（不触发重启），服务期失败交给 readiness（摘流量），真死透才交给 liveness（重启）**。三者混用（全用同一个阈值）是“模型加载中被重启 / 假死时流量打进黑洞”两类事故的根源。
+
+## topology keys：让调度器懂硬件
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: nvidia.com/nvlink-domain     # TP 组同域（7.1 的亲和域落地）
+    whenUnsatisfiable: DoNotSchedule
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/rack   # 副本跨机柜（5.6 的容灾落地）
+    whenUnsatisfiable: ScheduleAnyway
+```
+
+关键 key 的可用性依赖 device plugin/NFD 暴露的标签——**交付时先验证标签存在**（`kubectl get node -L nvidia.com/nvlink-domain`），不存在就用 nodeAffinity 按节点粒度兜底。
+
+## 共享内存与 IPC（多卡 Pod 必修）
+
+```yaml
+spec:
+  # 方式一（推荐）：与宿主共享 IPC 命名空间
+  hostIPC: true
+  # 方式二：显式大 shm（二选一，不要都配）
+  volumes:
+    - name: dshm
+      emptyDir: {medium: Memory, sizeLimit: 16Gi}
+```
+
+`/dev/shm` 默认 64MB 会导致多卡 NCCL/ray 崩溃——[vllm-deploy-debug](/part5/vllm-deploy-debug) 故障表的首位，K8s 上同样存在。
+
+## 安全上下文（过客户安全评审）
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities: {drop: [ALL]}
+  seccompProfile: {type: RuntimeDefault}
+```
+
+namespace 上配 Pod Security Standards `restricted` 强制执行。例外要留记录（如某组件需要特定 capability）——安全评审要的是“例外可见”，不是“没有例外”。
+
+## 完整配置骨架（综合以上）
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vllm-tp8}
+spec:
+  replicas: 2
+  template:
+    spec:
+      priorityClassName: inference-prod
+      hostIPC: true
+      topologySpreadConstraints: [/* 上文两条 */]
+      securityContext: {/* 上文 */}
+      containers:
+        - name: vllm
+          image: registry.internal/vllm:0.11.x     # 与 stack manifest 一致
+          resources:
+            limits: {nvidia.com/gpu: 8}
+            requests: {cpu: "48", memory: "256Gi"}
+          startupProbe: {/* 上文 */}
+          readinessProbe: {/* 上文 */}
+          livenessProbe: {/* 上文 */}
+          lifecycle:
+            preStop: {exec: {command: ["sleep", "90"]}}   # 5.6：排空在途请求
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: model-store-pvc}
+```
+
+## 常见配置错误表
+
+| 错误 | 后果 | 正确做法 |
+|---|---|---|
+| GPU 写进 requests | Pod pending | 只写 limits |
+| CPU 按 1 核/GPU 给 | GPU 利用率上不去 | 4–8 核/GPU，压测校准 |
+| 三个探针同阈值 | 加载中被杀或假死引流 | 分层设计（上文） |
+| 忘配 hostIPC/shm | 多卡随机崩 | 二选一必配 |
+| 平台组件与推理同级 | 资源紧张时网关被抢 | priorityClass 分级 |
+| 不用 topology key | TP 组被拆跨机 | 先验证标签存在再依赖 |
+
+## 交付物
+
+- [ ] Helm chart + 客户 overlay（含注释）
+- [ ] priorityClass 定义（三级）
+- [ ] 节点级配置清单（kubelet/device plugin/标签验证）
+- [ ] 配置决策记录（ADR：每项非常规配置的理由）
+
+## 参考资料
+
+- [deploy-production-maas](/labs/deploy-production-maas)：可 apply 的完整清单
+- [resource-management](/part5/resource-management)：调度与配额
+- [k8s-gpu-production](/deploy-eng/k8s-gpu-production) 配套 [7.1 版本矩阵](/deploy-eng/stack-version-matrix)：镜像 tag 与版本的协同

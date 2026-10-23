@@ -1,0 +1,127 @@
+---
+title: 7.11 GPU 硬件运维：故障判定、隔离与 RMA
+description: 订阅运营的硬件侧日常：XID 错误码判定表、ECC 与坏点、掉卡自动隔离、降频对 SLA 的影响、备件与混部策略、RMA 流程与更换后验证。
+sidebar_position: 7.12
+---
+
+# 7.11 GPU 硬件运维：故障判定、隔离与 RMA
+
+推理订阅的运营成本里，硬件故障处理是隐形的“第二战场”：一次 XID 错误若处置不当，从发现到恢复可能拖 48 小时（保修沟通 + 备件 + 重装 + 验证）。本章把 GPU 硬件运维固化为判定表和流程——**目标：硬件故障对 SLA 的影响收敛在分钟级，对运营人力的占用收敛在小时级**。
+
+## GPU 故障类型学与判定
+
+### XID 错误码（第一现场信息）
+
+```bash
+nvidia-smi -q | grep -i xid          # 查看历史 XID
+dmesg | grep -i xid                  # 内核日志中的 XID
+cat /var/log/nvidia-fabricmanager.log # NVSwitch/多卡系统的 fabric 错误
+```
+
+常见 XID 的判读（以 NVIDIA 官方文档为准）：
+
+| XID | 典型含义 | 处置 |
+|---|---|---|
+| 48 | 双位 ECC 错误（不可纠正） | **立即隔离该 GPU**，标记待 RMA |
+| 74 | NVLink 错误 | 检查 NVLink 拓扑；隔离节点排查 |
+| 79 | GPU 掉出总线 | 硬件/连接问题，隔离整机 |
+| 95 | 不可纠正容器内 ECC | 隔离该 GPU |
+| 62/63/64 | 内部/固件类错误 | 记录 + 驱动版本核对 + 隔离观察 |
+| 13/31 | 显存/图形类 | 视负载影响判断 |
+
+### ECC：可纠正与不可纠正的分界
+
+```bash
+nvidia-smi -q -d ECC                 # 聚合与分项 ECC 计数
+```
+
+- **可纠正（SRAM/DRAM 单位翻转）**：计数持续增长要警惕（劣化前兆），写进巡检项；
+- **不可纠正（双位）**：立即隔离——该显存位置的数据已不可信，继续用就是静默计算错误（表现为偶发乱码输出，极难定位）；
+- **坏点（retired row/page）**：驱动自动重映射，`nvidia-smi -q -d MEMORY` 看 retired 计数增长趋势。
+
+### 掉卡与降频（“能跑但慢”的硬件原因）
+
+| 现象 | 判定 | 影响 |
+|---|---|---|
+| GPU 消失 | `nvidia-smi -L` 数量不符 | 该卡不可用，副本重建 |
+| 持续降频 | `nvidia-smi -q -d PERFORMANCE` 的 `ClocksThrottleReason` | 温度墙/功耗墙/电源限制——**吞吐下降 20-40% 但监控不报错** |
+| SM 数量不符 | `nvidia-smi -q` 与采购规格对比 | 固件/配置问题 |
+
+**降频是 SLA 的隐形杀手**：客户不关心为什么，只看到 TTFT 从 800ms 涨到 1.5s。所以巡检必须包含 throttle 原因码（5.4 的 DCGM 字段里已有），且**性能基线要注明测试时的时钟状态**。
+
+## 自动隔离：故障发现到流量摘除
+
+```bash
+# 节点健康脚本（Node Problem Detector 或 cron，5.2 的机制）
+# 判定：pending ECC 非零 / 持续 throttle / XID 硬件类 / nvidia-smi 异常
+kubectl taint node <node> gpu.unhealthy=pending:NoSchedule
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+# 副本由 Deployment 自动在其他节点重建（5.6 的副本散布保证有地方去）
+```
+
+时间目标：**发现到摘除 5 分钟内**（告警 + 脚本自动化）；**发现到服务恢复 = 副本重建 + 模型加载时间**（这就是 5.11 冷启动预算要实测的原因）。
+
+## 备件与混部策略
+
+| 策略 | 做法 | 说明 |
+|---|---|---|
+| N+1 备件 | 每型号保有 1/10 的备卡或备机 | 采购时谈好；坏了不等周保 |
+| 同型号集中 | 故障替换用同型号同显存 | 混型号会让并行组“掉队者效应”恶化 |
+| 旧卡降级使用 | 故障疑似的卡降级到非关键负载观察 | 确认前不扔，确认后走 RMA |
+| 备件预验证 | 备机上架前跑 engine-testing 数值对齐 | 没验证的备件换上就是二次故障 |
+
+## RMA 流程（标准七步）
+
+```text
+① 证据固定    —— XID 时间戳、nvidia-bug-report、dmesg、fabricmanager 日志
+               （nvidia-bug-report 是保修沟通的硬材料，出问题 30 分钟内收集）
+② 保修判定    —— 查序列号保修状态；过保则商务决策（修/换/降级使用）
+③ 工单提交    —— 厂商工单附全部证据；明确序列号与故障现象
+④ 隔离等待    —— 节点保持污点状态，副本已重建（服务不受影响）
+⑤ 到货更换    —— 同型号；BIOS/驱动/固件版本对齐 stack manifest（7.1）
+⑥ 上架验证    —— dcgmi diag + 24 小时压力 + engine-testing 数值对齐用例
+⑦ 解除污点    —— 验证记录归档，节点回生产池
+```
+
+**关键纪律**：⑥ 不能省——没验证的“修好的卡”上生产，是把故障推迟到 SLA 里爆发。更换后首周加密巡检（每日 dcgmi diag）。
+
+## 硬件巡检项（周度，进 6.5 的巡检清单）
+
+```bash
+nvidia-smi -q -d TEMPERATURE,ECC,PERFORMANCE,MEMORY   # 温度/ECC/降频/ retired
+dcgmi diag -r 3                                        # 快速诊断（约分钟级）
+ibv_devinfo / perfquery                                 # IB 链路与错误计数器（多机）
+ipmitool sensor list                                    # 电源/风扇（整机健康）
+```
+
+巡检输出三张表：**异常表**（立即处置）、**趋势表**（ECC 增长、温度爬升、retired 增长——劣化预警）、**基线表**（更换/升级后刷新）。
+
+## 与 SLA 的联动
+
+- 硬件故障导致的不可用计入 SLA（7.4 的口径）——所以备件策略直接影响赔付；
+- **性能衰减不计入 SLA 但影响续约**：客户看到越来越慢，续约谈判就难——趋势表要在月报里主动呈现（6.4 月报第 4 节：“XX 卡 ECC 增长中，已走 RMA，预计两周内恢复基线”）；
+- 大促/客户业务高峰前一周做一次全集群 dcgmi diag——**别在客户最关键的时刻第一次发现硬件问题**。
+
+## 常见陷阱
+
+| 陷阱 | 后果 | 防线 |
+|---|---|---|
+| 不可纠正 ECC 继续用 | 静默计算错误（偶发乱码） | 48/95 类 XID 立即隔离 |
+| 降频无监控 | 吞吐慢性下降无人知 | throttle 原因码进巡检 |
+| RMA 后不验证直接回池 | 二次故障 | ⑥⑦ 步强制 |
+| 无备件干等保修 | 故障窗口 1-2 周 | N+1 + 同型号集中 |
+| nvidia-bug-report 事后收集 | 证据丢失，保修扯皮 | 30 分钟内固定证据 |
+
+## 交付物
+
+- [ ] XID/ECC 判定表（运维手册的一章）
+- [ ] 自动隔离脚本 + 污点流程
+- [ ] RMA 七步流程 + 证据收集模板
+- [ ] 硬件巡检三张表（异常/趋势/基线）
+
+## 参考资料
+
+- [troubleshooting](/part3/troubleshooting)：症状级案例库
+- [k8s-gpu-production](/deploy-eng/k8s-gpu-production)：节点级配置与污点
+- [observability](/part5/observability)：DCGM 指标与告警
+- [service-catalog-sla](/delivery/service-catalog-sla)：硬件故障与 SLA 口径

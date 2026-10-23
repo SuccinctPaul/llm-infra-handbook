@@ -1,0 +1,170 @@
+---
+title: 5.6 高可用、多活与容灾设计
+description: 自建机房 MaaS 的可靠性工程：故障模型五级与 RTO/RPO、三层 HA 设计、同城双活与异地多活、备份策略、高并发三板斧（限流/排队/降级）与混沌演练。
+sidebar_position: 5.7
+---
+
+# 5.6 高可用、多活与容灾设计
+
+推理服务的高可用有一个反直觉特点：**算力副本可以随时重建，但"用户正在进行的长对话"不能**——一次机房级故障损失的不仅是吞吐，还有所有会话的 KV 上下文。本章按"故障分级 → HA 设计 → 多活 → 容灾 → 演练"组织，全部围绕自建机房的现实约束。
+
+## 故障模型五级
+
+| 级别 | 场景 | 频率 | 影响 | 目标 |
+|---|---|---|---|---|
+| L1 实例 | 单 Pod OOM/崩溃/假死 | 月 | 该副本在途请求失败 | 自动恢复，用户无感 |
+| L2 节点 | 掉卡、ECC、降频、宕机 | 季 | 节点上全部副本 | 分钟级摘除 + 副本重建 |
+| L3 机柜/网络分区 | 交换机故障、IB 平面中断 | 年 | 一组节点失联 | 分钟级隔离 + 流量切走 |
+| L4 机房 | 停电、火灾、光缆挖断 | 罕见 | 全站 | 异地容灾（RTO 分级） |
+| L5 区域 | 城市级灾难 | 极罕见 | 多机房 | 异地多活 |
+
+**设计原则：L1/L2 用自动化解决，L3 用架构消解，L4/L5 用预案+演练兜底**。不要为 L5 过度设计——为 0.01% 的概率付出 30% 的成本是另一种失败。
+
+## 第一层 HA：实例与节点级
+
+这是日常 90% 的故障，全部靠 K8s 原语 + 引擎特性解决（配置见 [实验 12](/labs/deploy-production-maas)）：
+
+```yaml
+# 副本散布 + 优雅停机 + 预算保护
+spec:
+  replicas: 4
+  topologySpreadConstraints:            # 副本跨节点/机柜散布，防单点团灭
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/rack
+      whenUnsatisfiable: ScheduleAnyway
+  template:
+    spec:
+      terminationGracePeriodSeconds: 120  # 给在途请求排空时间（LLM 生成长！）
+      containers:
+        - name: vllm
+          lifecycle:
+            preStop:                      # 优雅停机：先摘流量再退出
+              exec: {command: ["sleep", "90"]}
+          readinessProbe:                  # 就绪失败即摘流量（假死检测）
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:                   # 探活：连续失败才重启（宁可慢不可错杀）
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 15
+            failureThreshold: 6
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: vllm-pdb}
+spec:
+  minAvailable: 75%        # 滚动发布/节点维护时至少保住 75% 副本
+```
+
+三个关键决策：
+
+1. **preStop sleep 90 秒**：LLM 请求可能生成 60 秒以上，K8s 默认 30 秒宽限会**切断正在生成的请求**——用户侧表现为"答案写一半没了"，比报错更糟；
+2. **readiness 比 liveness 灵敏，liveness 比默认迟钝**：错杀一个健康副本的代价（重载 + 重新预热缓存）远大于晚 90 秒发现故障；
+3. **PDB `minAvailable: 75%`**：保证发布/维护期间始终有服务能力，配合 [model-release-canary](/part4/model-release-canary) 的灰度发布使用。
+
+**重试语义必须幂等**：客户端重试要在网关上做（带 trace_id + 指数退避 + 抖动），不要在引擎层做——引擎重试会把压力回灌给已经过载的系统（[reliability-and-failover](/part3/reliability-and-failover) 有完整规范）。
+
+## 第二层：同城双活
+
+同城两个机房（延迟 1–3 ms）是性价比最高的高可用形态——**RDMA 不可跨机房，但 TCP/Redis 可以**：
+
+```text
+         ┌─────────────┐        ┌─────────────┐
+         │   机房 A     │        │   机房 B     │
+         │  P/D 池 ×N  │◄─异步─►│  P/D 池 ×N  │   KV L3 Redis：主从跨机房复制
+         │  Redis 主   │        │  Redis 从   │   （KV 是缓存，允许最终一致）
+         └──────┬──────┘        └──────┬──────┘
+                └────────┬──────────────┘
+                    DNS/GSLB（健康检查 + 权重切流）
+```
+
+设计要点：
+
+- **权重切流**：A:B = 50:50 常态；A 故障时 GSLB 100% 切 B。**切流是渐进式的**（10%→50%→100%），因为 B 的缓存是冷的，瞬间全量切过去会造成缓存击穿 + TTFT 雪崩（[multi-region](/part3/multi-region) 有完整切流流程）；
+- **Redis 跨机房复制只作 KV 暖存**：KV 是缓存不是数据库，允许丢失——A 机房的 KV 在 B 命中不了就重新 prefill，代价是 TTFT，不是正确性；
+- **会话粘性在双活下的代价**：粘性路由保证缓存命中，但故障切换后粘性目标消失，会话要重建（见 [multi-tenant-context](/part5/multi-tenant-context) 的权衡）。
+
+## 第三层：异地容灾
+
+异地（延迟 10 ms+）只做**数据与权重**的容灾，不做计算实时双活（RDMA 不允许）：
+
+| 资产 | 策略 | RPO | 理由 |
+|---|---|---|---|
+| 模型权重 | 对象存储跨区复制 + 每机房 NVMe 缓存 | 分钟 | 权重可从公网/HF 重下，天然可重建 |
+| 引擎配置/发版 | Git 版本管理 + 镜像仓库跨区同步 | 0 | 配置即代码，天然容灾 |
+| 网关路由表/租户配额 | 配置中心跨区同步 | 0 | 与配置同源 |
+| KV Cache | **不保护** | — | 缓存语义，丢失即重新计算 |
+| 业务数据（对话历史） | 业务库自身容灾（不属推理平台） | 按业务 | 推理平台不存业务数据（安全红线） |
+
+**结论**：推理平台的容灾重点是**"30 分钟内在异地拉起服务"**的能力，而不是数据零丢失。演练时记录真实 RTO，它决定了机房级故障的业务损失。
+
+## 高并发：限流、排队与降级
+
+高可用不等于高并发不挂——过载时的表现决定用户体感（[large-scale-connections](/part3/large-scale-connections) 的连接层细节）：
+
+**第一道：接入层限流**（网关，按租户分级）
+
+```yaml
+# Envoy 局部限流示例（按租户头分级）
+rate_limits:
+  - actions: [{request_headers: {header_name: "x-tenant-tier"}}]
+  descriptors:
+    - entries:
+        - key: tenant-tier
+          value: enterprise: {rate_limit: {requests_per_unit: {unit: minute, value: 6000}}}
+        - key: tenant-tier
+          value: free:       {rate_limit: {requests_per_unit: {unit: minute, value: 60}}}
+```
+
+**第二道：引擎排队**（有界队列 + 公平性）
+
+队列必须**有界**——无界队列的表现是"请求都 accepted，然后全部超时"，比快速拒绝伤害大一个量级。队列满时返回 429 + `Retry-After`，让客户端退避（[gateway-traffic-control](/part3/gateway-traffic-control)）。
+
+**第三道：降级与熔断**（预案分级）
+
+| 触发条件 | 降级动作 |
+|---|---|
+| TTFT P99 超 SLO 1.5× | 关闭非关键功能（如自动标题生成）、缩短 max_tokens |
+| 错误率超 5% | 熔断故障模型，切备用模型/版本（[model-routing-and-cascade](/part3/model-routing-and-cascade)） |
+| 整池不可用 | 静态兜底文案/缓存回答，保住"服务在线" |
+
+**降级预案必须是代码，不是文档**：预案写在配置中心，值班人一键生效——出事时没人有心情翻 wiki。
+
+## 混沌演练
+
+没有演练的预案是幻觉。最小演练集（[实验 7](/labs/chaos-lab) 有全套注入方法）：
+
+| 演练 | 注入 | 验证 |
+|---|---|---|
+| 杀副本 | `kubectl delete pod` 随机 Pod | 在途请求失败率、TTFT 恢复时间 |
+| 假死 | 冻结进程（SIGSTOP） | readiness 是否在 N 秒内摘流量 |
+| 网络延迟/分区 | tc netem / iptables | 引擎是否超时重试而非雪崩 |
+| Redis 停 | 停 L3 | KV 回退到 L1/L2，TTFT 劣化幅度 |
+| 5× 过载 | 开环压测 5 倍流量 | 限流是否生效、是否排队雪崩 |
+| 优雅停机 | 滚动发布 | preStop 是否排空在途请求 |
+| 机房级 | 权重切流（模拟） | GSLB 切换时间、缓存重建曲线 |
+
+每条演练记录"检测时间 → 动作时间 → 恢复时间"，沉淀为容灾能力基线——**这套数字就是给业务方的 SLA 承诺依据**（[slo-design](/part3/slo-design)）。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 发布时用户答案写一半断 | preStop 宽限不足 | sleep 90 + 网关重试 |
+| 故障切换后 TTFT 雪崩 | 瞬间 100% 切流，冷缓存击穿 | 渐进切流 + 预热常驻副本 |
+| 错杀健康副本 | liveness 太灵敏 | 提高阈值；readiness 先行摘流量 |
+| 重试风暴放大故障 | 客户端无退避重试 | 网关统一重试 + 抖动退避 |
+| 脑裂（双活都认为自己是主） | GSLB 健康检查误判 | 心跳 + 仲裁；权重变更留审计 |
+| KV 错位导致答案串话 | 缓存键未绑模型/租户版本 | [kv-compression-and-eviction](/part1/kv-compression-and-eviction) 一致性三陷阱 |
+## 本章小结
+
+- 故障分五级：实例、节点、机房、地域、发布；每一级有独立的检测、切换与恢复时间基线。
+- 实例层靠散布加优雅停机，地域层靠渐进切流加预热常驻副本；瞬间全切等于用冷缓存击穿自己。
+- 高并发三板斧：网关限流、队列排队、业务降级；每条演练沉淀"检测—动作—恢复"三段时间，作为 SLA 承诺依据。
+
+## 参考资料
+
+- [reliability-and-failover](/part3/reliability-and-failover)：六层故障模型与幂等重试规范
+- [multi-region](/part3/multi-region)：切流代价与预热策略
+- [chaos-lab](/labs/chaos-lab)：七类故障注入实验
+- [incident-management](/part3/incident-management)：事故分级与复盘

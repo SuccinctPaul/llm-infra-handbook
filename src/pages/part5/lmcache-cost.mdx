@@ -1,0 +1,138 @@
+---
+title: 5.8 LMCache 与推理成本工程
+description: 用 LMCache 分层缓存把推理成本打下来：每 token 成本分解、L0/L1/L2 三层架构、2 GB/s 临界模型与实测方法论（含 Redis 0.3→10 GB/s 优化案例）、运维陷阱。
+sidebar_position: 5.9
+---
+
+# 5.8 LMCache 与推理成本工程
+
+推理成本的第一性原理：**你不是在为算力付费，你是在为"重复的计算"付费**。同一个系统提示词、同一篇文档、同一个 few-shot 模板，每天被成千上万个请求重复 prefill。LMCache 这类 KV 分层缓存系统的使命，就是把这些重复计算换成便宜的存储 IO。本章讲清楚：省在哪、怎么测、怎么不踩坑。
+
+## 成本模型：每 token 的钱花在哪
+
+先建立账本，否则无法判断缓存投入是否值得（完整模型见 [cost-optimization](/part3/cost-optimization)）：
+
+```text
+单请求成本 = prefill 成本 + decode 成本 + 固定开销
+
+prefill：与 prompt 长度近似平方（注意力 O(n²)）——计算密集，吃 GPU 算力
+decode ：与输出长度线性，但每步都要读全部权重——带宽密集，吃 HBM 带宽
+固定开销：排队、调度、网络、存储、电力（PUE）
+```
+
+**缓存的杠杆点**：prefill 是计算密集且**可缓存**的——同一前缀的 KV 完全由前缀内容决定，与后面的请求无关。这是 KV 缓存一切收益的根源：把"每个请求都算一遍"变成"算一次，存起来，按需取回"。
+
+## LMCache 三层架构
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ L0：GPU HBM（引擎原生 KV 池，PagedAttention/RadixAttention）    │  TB/s，最贵，最小
+├──────────────────────────────────────────────────────────────┤
+│ L1：CPU DRAM（本节点，LMCache 管理）                           │  ~50-100 GB/s，按 token 计费的中等成本
+├──────────────────────────────────────────────────────────────┤
+│ L2：外部存储（本地 NVMe / Redis / 对象存储 / RDMA）             │  GB/s 级，最便宜，最大
+└──────────────────────────────────────────────────────────────┘
+        读写路径：miss L0 ──> 查 L1 ──> 查 L2 ──> 回填 L0/L1
+```
+
+LMCache 的关键设计：**以 chunk（token 块）为粒度管理**，按前缀 hash 索引，与 vLLM/SGLang/TensorRT-LLM 的 KV connector 接口对接（见 [connector-api](/reference/connector-api)），因此对引擎透明——不需要改引擎代码就能获得三级缓存。
+
+## 收益的三个杠杆与定量方法
+
+### 杠杆一：前缀命中省 prefill（最大头）
+
+命中 N 个 token 的前缀，就省掉这 N 个 token 的 prefill 计算。定量换算：
+
+```python
+# 节省比例估算（生产实测校准前的理论值）
+def prefill_saving(prompt_tokens, hit_tokens):
+    # prefill 成本近似与 token 数乘注意力复杂度；简化为与命中 token 成正比
+    return hit_tokens / prompt_tokens
+
+# 例：系统提示 1800 token，用户问题 200 token，命中率 90%
+# → 每个请求省 1800*0.9/(2000) ≈ 81% 的 prefill 计算
+```
+
+**真实世界的数据锚点**：Mooncake（Kimi 生产平台）在真实流量下，相比基线在满足 SLO 的前提下有效请求处理能力提升 59%–498%；在 A800/H800 集群上分别多处理 115%/107% 的请求（FAST 2025 最佳论文，清华 + 月之暗面）。**长上下文场景收益最大**——因为 prefill 的 O(n²) 增长远快于 KV 读取的 O(n)。
+
+### 杠杆二：跨实例共享（把缓存池利用率拉满）
+
+单实例 L0 命中率受"同一前缀是否落到同一副本"限制。L2 共享层让整个机房的缓存变成一个大池：
+
+- 多轮对话：用户下一句请求落到任意副本，都能从 L2 取回上文 KV；
+- 热门模板：全租户共享的系统提示只存一份；
+- 代价：每次 miss 多一次 L2 查询延迟——所以**查询必须快于重算**，这就是下面的临界模型。
+
+### 杠杆三：KV 传输替代 PD 专线
+
+PD 分离场景下，KV 从 P 池传到 D 池走的是同一条路（NIXL/Mooncake/RDMA）——LMCache 与 PD 架构天然融合（[pd-disaggregation](/part2/pd-disaggregation)）。
+
+## 关键定量工具：2 GB/s 临界模型
+
+**L2 缓存不是越快越好，而是"快到超过重算"才有意义。** Redis 团队与 LMCache 团队给出的工程判据（原文：retrieval 需要在 2 GB/s 以上才能在多数现代数据中心 GPU 上"跑赢" prefill）：
+
+```text
+为什么是 2 GB/s：
+  prefill 是计算受限（注意力 O(n²)），L2 读取是带宽受限（O(n)）
+  上下文越长，prefill 成本增长越快于读取成本 → 缓存胜出窗口越宽
+  临界点取决于 GPU 代际与模型大小——必须自测标定
+```
+
+自测标定方法（半小时出结论）：
+
+```bash
+# 1. 测你的 L2 后端吞吐（以 Redis 为例）
+memtier_benchmark --ratio=0:1 -n 500 --key-pattern=R:R -c 50 \
+  --data-size=4194304 -s <redis-host> -p 6379
+# 2. 测你的 GPU 重算等长上下文的 prefill 时间（vllm bench serve 固定 prompt 长度）
+# 3. 比较：读取 1.2GB KV（Llama-3.1-8B，10k token）的耗时 vs prefill 10k token 的耗时
+#    读取快 → 缓存有正收益；读取慢 → 先优化 L2，或只用 L1
+```
+
+**参考实现数据**（Redis + LMCache 优化全过程，社区公开）：redis-py 客户端起点 0.278 GB/s；memtier_benchmark（C 客户端）证明服务器可达 5.85 GB/s；经零拷贝 RESP 解析（→2 GB/s）、定长 chunk 消元数据（→4–5 GB/s）、C++ 多线程连接器（最终 **10 GB/s**，端到端往返时间降 40%）。三个阶段的每一招都可以复用：
+
+| 优化 | 手段 | 启示 |
+|---|---|---|
+| 消除用户态拷贝 | 自研 RESP 解析，sendmsg 分散写、recv 直收缓冲区 | 大 payload 场景，协议库本身常是瓶颈 |
+| 定长 chunk | 丢弃尾部不齐 chunk（下次 prefill 重算，可忽略） | 元数据换吞吐：为规则性付一点计算 |
+| C++ 连接器 | 多线程会话、批量分片、eventfd 完成通知、释放 GIL | Python 在 GB/s 级 IO 上是天花板 |
+
+## 与替代方案对比
+
+| 方案 | 层级 | 优点 | 缺点 |
+|---|---|---|---|
+| 引擎原生前缀缓存（PagedAttention/RadixAttention） | L0 | 零成本、自动 | 只在单实例内；实例重启全丢 |
+| LMCache + 本地 NVMe | L1/L2 | 无额外组件 | 不跨节点 |
+| LMCache + Redis | L2/L3 | 跨实例共享、随处部署 | 需要 2 GB/s+ 的客户端优化 |
+| SGLang HiCache | L1/L2/L3 | HiRadixTree 统一管理三级，L3 可接 Mooncake/3FS/NIXL | 绑定 SGLang 生态 |
+| 自建 RDMA KV 池 | L2/L3 | 延迟最低 | 工程量大 |
+
+## 运维注意事项
+
+1. **容量规划**：KV chunk 500 KB–40 MB/个；Llama-3.1-8B 单请求 10k token ≈ 1.2 GB。按"峰值并发 × 平均上下文 × 保留时长"估算 L1/L2 容量，并设 TTL 淘汰；
+2. **优先级**：KV 操作优先级 Lookup 大于 Retrieve 大于 Store（Store 异步）——配置时别让写阻塞读；
+3. **一致性红线**：缓存键必须绑定模型版本、租户、精度策略——否则换模型后命中旧 KV 是静默质量事故（[kv-compression-and-eviction](/part1/kv-compression-and-eviction) 三陷阱）；
+4. **成本归属**：缓存命中省下的算力要能归因到租户/模型，否则没人有动力优化（[metering-billing](/part3/metering-billing)）。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 开了 L2 吞吐不升反降 | L2 吞吐低于临界值（低于 2 GB/s） | 先优化客户端（零拷贝/C++），不够就退回 L1 |
+| 命中率高但成本没降 | 命中的是短前缀；或计费没把节省记进去 | 按"命中 token 数"归因，不只报命中率 |
+| Redis 内存被打满 | 无 TTL、无容量上限 | 设 maxmemory + 淘汰策略 + TTL |
+| 换模型后答案异常 | 缓存键未绑模型版本 | 键加版本维度；发布时清缓存 |
+| L1 挤占业务内存 | DRAM 配额无上限 | LMCache 内存上限显式配置，留足系统余量 |
+## 本章小结
+
+- 收益三杠杆：前缀命中省 prefill、跨实例共享拉满池利用率、KV 传输替代 PD 专线；每加一层先过 2 GB/s 临界模型。
+- 一致性是红线：缓存键绑定模型版本、租户与精度策略，发布即清缓存；换模型后命中旧 KV 是静默质量事故。
+- 成本归属决定优化动力：按命中 token 数归因到租户与模型，不只报命中率；L1 内存上限显式配置。
+
+## 参考资料
+
+- Redis Blog / Tensormesh Blog：KV Cache on Redis 优化全过程（2025）
+- 清华大学新闻：Mooncake 获 FAST 2025 最佳论文（59%–498% 数据来源）
+- SGLang 文档：HiCache System Design
+- [kv-transfer-ecosystem](/part4/kv-transfer-ecosystem)：传输生态全景
+- [kv-cache-infra](/part3/kv-cache-infra)：平台化 KV 基础设施

@@ -1,0 +1,120 @@
+---
+title: 7.4 TLS/PKI 工程：企业证书体系集成
+description: 客户安全团队的第一道题：内部 CA 签发、cert-manager 自动化、LB/网关/引擎/Redis 各段 TLS 与 mTLS、证书轮换监控、企业根证书分发与常见踩坑。
+sidebar_position: 7.5
+---
+
+# 7.4 TLS/PKI 工程：企业证书体系集成
+
+私有化交付几乎必然撞上企业 PKI：客户有自己的 CA、自己的证书申请流程、自己的密码套件要求。本章把这套集成做成标准工序——**对外一段合规，内部一段够用，全程自动轮换**。
+
+## 三段 TLS 拓扑与各段要求
+
+```text
+① 客户端 ──> LB/网关        ：企业 CA 签发证书；TLS1.2+；客户端要信任企业根证书
+② 网关 ──> 引擎池           ：内网 HTTP 或 mTLS（按客户安全等级）
+③ 引擎/网关 ──> Redis 等组件 ：组件证书或 stunnel 终止；KV 数据加密（客户要求时）
+④ 监控抓取                  ：Prometheus TLS scrape 或内网信任域
+```
+
+决策树（调研阶段就要问清，见 6.1）：
+
+```text
+客户是否要求"全链路加密"？
+├── 是（金融/政企常见）→ ①②③ 全 TLS；②③ 用 mTLS（双向证书）
+├── 仅边界加密（多数企业）→ ① TLS，②③ 内网 HTTP，网络隔离补偿
+└── 国密要求 → SM2/SM3/SM4 套件（需网关与 LB 支持，提前验证！）
+```
+
+**国密提前验证**：多数开源网关的国密支持不完整，方案阶段必须做技术验证（POC 加一项），不能等交付期。
+
+## 企业 CA 集成：申请与签发
+
+客户的证书流程通常走工单（不是自己签）。交付时把“证书需求清单”随网络需求一起提交：
+
+```markdown
+证书需求清单：
+- llm.internal（通配符 *.llm.internal 更省事）——服务器证书，SAN 含 LB VIP
+- 组件证书：redis.internal、*.monitoring.internal（如内部段要 TLS）
+- 用途：服务器认证 / 客户端认证（mTLS 时分开申请）
+- 密钥算法：RSA 3072 / ECDSA P-256（按客户策略）
+- 有效期：默认 1 年；要求自动续期（见 cert-manager）
+```
+
+## cert-manager：自动化签发与轮换
+
+```yaml
+# 企业内部 CA Issuer（客户提供 CA 证书与密钥，或对接其 Vault PKI）
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: enterprise-ca, namespace: inference}
+spec:
+  ca:
+    secretName: enterprise-ca-key-pair      # 客户 CA 的密钥对（按客户流程导入）
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: llm-gateway-tls}
+spec:
+  secretName: llm-gateway-tls
+  dnsNames: ["llm.internal", "*.llm.internal"]
+  duration: 2160h        # 90 天，强制轮换频率
+  renewBefore: 720h      # 提前 30 天续期
+  issuerRef: {name: enterprise-ca, kind: Issuer}
+```
+
+Ingress/gateway 挂 `secretName: llm-gateway-tls` 即可。**轮换监控**（没有它，证书过期就是一次 P1）：
+
+```yaml
+# PrometheusRule：证书 14 天内过期告警
+- alert: CertificateExpiringSoon
+  expr: certmanager_certificate_expiry_timestamp - time() < 14 * 86400
+  labels: {severity: page}
+```
+
+## 各段落地细节
+
+### ① LB → 网关
+
+- Ingress 或 LB 上终止 TLS；把企业根证书链配全（缺中间证书是客户端“部分设备报错”的经典根因）；
+- HTTP→HTTPS 跳转；HSTS 按客户策略。
+
+### ② 网关 → 引擎（mTLS，可选）
+
+需要网关与引擎都配证书。vLLM 支持 `--ssl-certfile/--ssl-keyfile`（以官方参数为准），配 client CA 实现双向认证。**代价**：每次证书轮换要滚动重启引擎 pod——所以内部段默认 HTTP + 网络隔离，除非客户白纸黑字要求。
+
+### ③ 引擎/网关 → Redis
+
+Redis 6+ 支持 TLS：`--tls-port 6379 --tls-cert-file ... --tls-key-file ...`。KV 数据加密通常不是必须（缓存语义），但客户数据分级为机密时要做——DPA 里对应的条款（6.7）。
+
+### ④ 监控抓取
+
+`prometheus.yml` 配 `tls_config` + `ca_file`；Grafana 数据源同理。内网信任域完整时可关闭验证降复杂度——写进 ADR 说明理由。
+
+## 客户端信任：企业根证书分发
+
+客户端（客户内部应用）报 `x509: certificate signed by unknown authority` 的解法不在服务端——是**客户端没装企业根证书**。交付物里加一份《客户端接入说明》：根证书下载地址、各语言/框架的信任配置（Java truststore、Python certifi、curl）。这一页能挡掉上线日一半的客诉。
+
+## 常见踩坑
+
+| 坑 | 现象 | 解法 |
+|---|---|---|
+| 证书链不全 | 浏览器 OK，Java 客户端报错 | 配 fullchain；用 `openssl s_client -showcerts` 验证 |
+| SAN 不含实际访问名 | 客户端主机名校验失败 | 证书申请时列全 SAN |
+| 通配符证书跨域 | `*.a.internal` 不匹配 `x.b.internal` | 按域申请 |
+| 证书过期无监控 | 一年后某天全站 P1 | certmanager 过期告警（上文） |
+| mTLS 轮换重启引擎 | 轮换日 ITL 抖动 | 内部段默认 HTTP；或双证书热轮换 |
+| 国密套件协商失败 | 部分客户端连不上 | 方案期验证；降级方案写明 |
+
+## 交付物
+
+- [ ] 证书需求清单（提交客户 PKI 团队）
+- [ ] cert-manager 配置（Issuer + Certificate + 过期告警）
+- [ ] 《客户端接入说明》（根证书信任指南）
+- [ ] TLS 拓扑与各段决策记录（ADR）
+
+## 参考资料
+
+- [security-governance](/part3/security-governance)：安全合规体系
+- [ai-gateway](/part5/ai-gateway)：网关侧 TLS 与 SSE 配置
+- [network-and-ports](/deploy-eng/network-and-ports)：443 等端口需求来源

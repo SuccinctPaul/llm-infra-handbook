@@ -1,0 +1,159 @@
+---
+title: 5.5 性能测试平台：负载、口径与回归门禁
+description: 自建机房压测平台五件套：开环/闭环/trace 回放负载生成、goodput 统一口径、执行编排与结果存储、CI 回归门禁、压测数据到容量模型的闭环。
+sidebar_position: 5.6
+---
+
+# 5.5 性能测试平台：负载、口径与回归门禁
+
+没有压测平台的推理团队，每一次扩容决策都是赌博，每一次"优化"都无法证明。本章把压测从"手动跑一下"升级为**平台能力**：可复现、可回归、可驱动容量决策。配套动手材料见 [实验 6 · 压测实验室](/labs/benchmark-lab)。
+
+## 平台五件套
+
+| 组件 | 职责 | 关键设计 |
+|---|---|---|
+| 负载生成器 | 模拟真实流量 | 三种模式（下文）；压测机自身不能成为瓶颈 |
+| 执行编排 | 跑哪些场景、什么并发、多久 | 场景即代码（YAML），全 CI 可复现 |
+| 结果存储 | 原始数据 + 派生指标 | CSV/Parquet 按 run_id 归档，不可变 |
+| 报告与门禁 | 生成报告、判定是否放行 | 与 [observability](/part5/observability) 的指标同源 |
+| 容量模型 | 从压测数据推导扩容决策 | 反馈到 [scheduling-autoscaling](/part3/scheduling-autoscaling) |
+
+## 负载生成的三种模式
+
+这是压测平台最重要的设计决策——**模式选错，结论全错**：
+
+| 模式 | 机制 | 优点 | 陷阱 | 适用 |
+|---|---|---|---|---|
+| **闭环（closed-loop）** | 固定并发数，发完一个再发下一个 | 简单；吞吐随系统容量自适应 | **吞吐-延迟强耦合**：系统变慢时自动降低压力，掩盖容量问题 | 快速冒烟、单用户体验 |
+| **开环（open-loop）** | 固定速率发送，不管完成与否 | 压力恒定，能暴露排队雪崩；尾延迟真实 | 需要压测机有足够容量与时钟精度 | **容量验证、SLO 验证（默认选它）** |
+| **Trace 回放** | 按真实流量的到达时间与长度分布重放 | 最接近生产；能复现突发与相关结构 | 需要真实 trace 采集（见下） | 上线前验证、容量模型标定 |
+
+```python
+# 开环负载生成器核心（Poisson 到达，不等待完成）
+import asyncio, random, time
+
+async def open_loop_worker(session, qps, duration_s, prompt_pool):
+    interval = 1.0 / qps
+    tasks, t_end = [], time.time() + duration_s
+    while time.time() < t_end:
+        p = random.choice(prompt_pool)
+        t = asyncio.create_task(send_request(session, p))
+        tasks.append(t)
+        await asyncio.sleep(interval)      # 固定间隔，不受完成时间影响
+    results = await asyncio.gather(*tasks)
+    return analyze(results)
+
+# 时钟要求：NTP 对齐；记录 send_ts/recv_ts 用单调时钟，TTFT 用墙钟
+```
+
+**为什么默认开环**：闭环压测在系统过载时会"自动减压"，测出来的永远是"系统还能扛"——这正是容量决策最危险的盲区。开环才会把系统推入排队区，暴露真实的过载拐点（详见 [inference-math-toolkit](/part1/inference-math-toolkit) 的排队论部分）。
+
+## Trace 回放：真实流量的价值
+
+生产网关应记录请求画像（**不含 prompt 内容**，只记元数据）：到达时间戳、prompt token 数、输出 token 数分布、模型、是否命中缓存。回放时按此重建：
+
+```text
+trace 采集（网关侧，隐私安全）       回放（压测侧）
+─────────────────────────      ─────────────────────────
+ts, prompt_tokens,        ──>   按 ts 到达 + 按分布采样生成同长度 prompt
+output_tokens, model            （从公开语料池采样，保证 token 数一致即可）
+prefix_hash, tenant
+```
+
+两条纪律：① **隐私**：trace 只存元数据，prompt 内容用同长度公开语料替代；② **保真**：到达时间戳必须按原速回放（加速回放只能测吞吐，不能测突发下的排队）。
+
+## 统一口径：goodput 是唯一裁判
+
+跨团队、跨版本的数字不可比，根源是口径不同。平台强制统一（[slo-design](/part3/slo-design) 的完整定义）：
+
+| 指标 | 定义 | 说明 |
+|---|---|---|
+| TTFT | 请求发出到收到第一个 token | 分 P50/P99，按 prompt 长度分层统计 |
+| TPOT/ITL | 解码阶段每 token 延迟 | 稳态区间均值，剔除首尾 |
+| E2E 延迟 | 请求发出到收到最后一个 token | 受输出长度影响，必须按长度归一 |
+| **goodput** | **满足 SLO 的请求吞吐** | 如"TTFT 低于 2s 且 TPOT 低于 50ms 的 tok/s"——超时的请求不计入 |
+
+```python
+# goodput 计算（唯一裁判口径）
+def goodput(results, ttft_slo=2.0, tpot_slo=0.05):
+    ok = [r for r in results if r.ttft <= ttft_slo and r.tpot <= tpot_slo]
+    return sum(r.output_tokens for r in ok) / total_duration_s, len(ok) / len(results)
+```
+
+**为什么用 goodput 而不是 raw throughput**：raw throughput 可以通过牺牲延迟刷高（允许排队），两个系统 raw 数字接近但 goodput 差 3 倍是常态。容量决策必须基于 goodput 曲线（[capacity-planning](/part3/capacity-planning) 有完整推导）。
+
+## 执行编排与结果存储
+
+场景即代码，保证任何人跑出来的数字一致：
+
+```yaml
+# scenarios/ttft-regression.yaml
+name: ttft-regression
+engine: vllm
+model: qwen3-32b
+endpoint: http://vllm-bench:8000
+load:
+  mode: open-loop
+  qps: [10, 30, 50, 80]          # 阶梯加压，找拐点
+  duration_s: 300                # 每档 5 分钟，含 60s 预热
+trace: sharegpt-v1               # 或自采 trace
+slo: {ttft_p99_s: 2.0, tpot_ms: 50}
+artifacts: [csv, report.html]
+```
+
+结果按 `run_id` 归档（不可变），报告自动生成并 diff 上一次基线——**没有基线的优化是感觉，有基线的优化才是工程**。
+
+## 回归门禁：CI 集成
+
+性能回归必须像单测一样自动拦截（[engine-testing](/part2/engine-testing) 的金丝雀层）：
+
+```yaml
+# .gitlab-ci.yml 片段：模型/引擎配置变更触发性能回归
+perf-regression:
+  stage: test
+  script:
+    - bench run scenarios/ttft-regression.yaml --baseline last-release
+    - |
+      if [ $(bench compare --metric goodput --tolerance 5%) = "FAIL" ]; then
+        echo "goodput 相对基线下降超过 5%，阻断发布"; exit 1; fi
+  rules:
+    - changes: [ "charts/**", "engine/**" ]
+```
+
+门禁阈值设定（避免误报疲劳）：goodput 容差 5%、TTFT P99 容差 10%、错误率零容忍。**灰度环境的小样本噪声用中位数 3 次取稳**，不要一次不过就阻断。
+
+## 容量模型闭环
+
+压测的最终目的是回答"多少卡能扛多少 QPS"：
+
+```text
+压测数据（多并发档）                容量模型                     决策
+──────────────────          ──────────────────          ────────────────
+goodput-并发曲线        ──>   每副本 goodput 上限      ──>   目标 QPS ÷ 单副本上限 × 安全系数(1.3)
+P:D 分离收益数据        ──>   P/D 配比最优解          ──>   池子大小与配比
+冷启动时间             ──>   扩容预备时间            ──>   HPA 阈值与预热策略
+```
+
+安全系数 1.3 的来源：压测负载与真实负载的差异（trace 保真度永远低于 100%）+ 突发余量。这套闭环的完整方法论见 [capacity-planning](/part3/capacity-planning)。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 压测数字比生产好太多 | 闭环模式自动减压；或 prompt 分布过于单一 | 开环 + trace 回放 |
+| 压测机 CPU 打满 | Python 客户端单机瓶颈 | 多进程/多机客户端；先验证压测机自身余量 |
+| 结果不可比 | 口径不同（吞吐 vs goodput）、GPU 状态不同（降频）、并发档不同 | 统一口径 + 记录环境指纹（GPU 型号/驱动/版本） |
+| 门禁天天误报 | 阈值太紧、样本太小 | 容差 5%+中位数 3 次 + 固定并发档 |
+| 加速回放"通过"上线炸 | 加速破坏了排队结构 | 上线前必须原速回放一次 |
+## 本章小结
+
+- 压测平台五件套：负载生成、trace 回放、统一口径、执行编排、回归门禁；缺一件，结果就不可比或不可复现。
+- 负载必须开环加 trace 回放：闭环自动减压、固定 prompt 高估缓存，加速回放上线前必须原速重放一次。
+- goodput 是唯一裁判：所有收益在同一 SLO 下比较；门禁进 CI，容量结论闭环回容量规划。
+
+## 参考资料
+
+- [benchmark-lab](/labs/benchmark-lab)：负载生成器与报告生成器完整代码
+- [reproduction-lab](/part4/reproduction-lab)：复现实验矩阵与记录规范
+- [capacity-planning](/part3/capacity-planning)：四步容量推导
+- vLLM `vllm bench serve` / NVIDIA genai-perf 官方文档

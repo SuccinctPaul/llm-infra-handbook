@@ -1,0 +1,158 @@
+---
+title: 5.2 机器资源管理：开源方案选型与配额设计
+description: 自建机房的资源管理层：K8s+Volcano/Kueue/HAMi/Slurm 选型矩阵、拓扑感知与 Gang 调度配置、三级配额与抢占设计、混部三难的工程答案。
+sidebar_position: 5.3
+---
+
+# 5.2 机器资源管理：开源方案选型与配额设计
+
+机器上架后，第一个问题是：**谁来决定哪块 GPU 归谁？** 这一层选错，后面所有层的弹性、隔离、公平性都是空中楼阁。本章给出经过生产验证的开源选型，而不是"K8s 一把梭"的口号。
+
+## 需求分析：GPU 调度的六个维度
+
+先明确要管什么，再选工具：
+
+1. **分配粒度**：整卡 / MIG 切片 / 时间分片 / 显存配额——四种粒度对应四种工具能力；
+2. **拓扑感知**：TP 组必须同 NVLink 域、EP 组同 IB 平面（见 [architecture](/part5/architecture) 亲和域）；
+3. **Gang/组调度**：32 卡的作业要么全部分配成功，要么都不启动——否则出现"占着茅坑等齐人"的死锁等待；
+4. **队列与配额**：团队级 GPU-hours 配额、优先级、borrow（闲时借用）与抢占；
+5. **异构表达**：一个集群里同时有 H100/昇腾，资源名要能区分（`nvidia.com/gpu` vs `huawei.com/Ascend910`）；
+6. **运维面**：节点健康（掉卡、ECC、降频自动隔离）、版本发版、审计。
+
+## 方案谱系与选型矩阵
+
+| 方案 | 定位 | 强项 | 弱项 | 自建机房建议 |
+|---|---|---|---|---|
+| **K8s + Volcano** | 云原生批处理调度器 | Gang scheduling、拓扑感知（`network-topology`）、队列、公平共享 | 学习曲线；CRD 较多 | **推理平台主力推荐**：K8s 管服务、Volcano 管批与拓扑 |
+| **K8s + Kueue** | K8s 原生配额队列 | 与 K8s Job/ RayJob 集成好、声明式配额、CoS 概念清晰 | 无拓扑感知（依赖其他插件） | 与 Volcano 二选一，或 Kueue 管配额 + 设备插件管拓扑 |
+| **HAMi** | GPU 虚拟化/切分 | 显存与算力切分、多 Pod 共享单卡、限制显存不超卖 | 切分有轻微损失；社区规模中等 | 小模型/开发测试卡共享；**生产大模型不建议切分** |
+| **GPUStack** | 多节点推理管理面 | 面向"多机 vLLM 部署"的统一管理（模型分发/版本/监控） | 年轻项目；调度深度不及 Volcano | 中小规模快速起步可用；大规模仍建议 K8s 底座 |
+| **Slurm** | HPC 传统调度 | 大规模成熟、与 MPI 生态绑定 | 非云原生、服务化能力弱 | 已有 HPC 遗产的机房做训练/离线批；在线推理服务不建议 |
+| **device plugin + NFD** | K8s 原生 GPU 接入 | 简单、稳定 | 只认整卡，无队列/拓扑 | 底座，其他方案都依赖它 |
+
+**推荐组合（标准型）**：K8s（底座）+ Volcano（Gang + 拓扑 + 队列）+ HAMi（仅开发/小模型共享）+ GPUStack 可选（管理面尝鲜）。这个组合覆盖了推理服务的全部调度需求，且全部开源、社区活跃。
+
+## 实操一：Volcano 拓扑感知 + Gang 调度
+
+TP=8 的推理服务必须落在同一 NVLink 域。用 Volcano 的网络拓扑特性 + affinity 表达：
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: vllm-tp8
+spec:
+  minMember: 8              # Gang：8 个 Pod 齐了才调度
+  queue: inference-prod     # 所属队列（配额载体）
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-tp8
+spec:
+  replicas: 8
+  template:
+    spec:
+      schedulerName: volcano          # 关键：用 Volcano 而非默认调度器
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: nvidia.com/nvlink-domain   # 同一 NVLink 域内打散（按拓扑键）
+          whenUnsatisfiable: DoNotSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: gpu.model
+                    operator: In
+                    values: ["H100"]     # 代际域：大 EP 只去新卡
+```
+
+验证拓扑感知是否生效：
+
+```bash
+kubectl get pod -o wide | grep vllm-tp8        # 8 个 Pod 应在同一 node（或同域节点）
+kubectl describe pod <pod> | grep -A5 Events  # 看调度事件，Volcano 会写明 podgroup 状态
+kubectl get podgroup vllm-tp8 -o yaml         # phase 应为 Running，minMember 已满足
+```
+
+## 实操二：三级配额与抢占
+
+配额设计的核心是三級：**集群 → 队列（团队/业务） → 应用**。借用与抢占让空闲算力流动但不失控：
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: inference-prod
+spec:
+  weight: 3                    # 队列间按 weight 分配超售部分
+  capability:
+    gpu: 64                    # 该队列 GPU 上限（份数）
+    # reclaimable: true        # 允许被高优先级队列回收空闲配额
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: experiment
+spec:
+  weight: 1
+  capability:
+    gpu: 16
+  reclaimable: false           # 实验队列不可被抢占，保护探索性任务
+```
+
+配额设计原则（生产验证过的三条）：
+
+1. **生产队列给 guarantee，实验队列给 reclaimable**——生产任务永远不被实验挤掉；
+2. **超售比例从 1.0 开始**，观察一周 reclaim 事件频率再决定是否放到 1.2——GPU 超售的收益是利用率，代价是抢占重算；
+3. **抢占 = 重算，不是 swap**：推理引擎被抢占通常丢弃 KV 重新 prefill（见 [scheduler-deep-dive](/part2/scheduler-deep-dive)），所以抢占只适用于可丢失任务，在线服务要用**份额**而不是抢占来隔离。
+
+## 混部三难的工程答案
+
+机房一定会遇到"推理 + 离线批 + 训练"抢机器的问题。工程上的排序：
+
+| 优先级 | 负载 | 策略 |
+|---|---|---|
+| P0 | 在线推理（有 SLO） | 独占 guarantee 配额，节点打污点 `dedicated=inference` |
+| P1 | 定时批处理 | 错峰（夜间） + reclaimable 配额 |
+| P2 | 训练/实验 | 完全弹性，随时可被 P0/P1 抢占 |
+
+**不要尝试"智能混部"自动填充**：在线推理的延迟对干扰极度敏感（一次 5 秒的批任务就能让 ITL P99 翻倍），自动填充的收益远小于尾延迟劣化的代价。宁可留 15% 空置。
+
+## 节点健康自治
+
+掉卡、ECC 错误、降频的节点必须自动隔离，否则会被反复调度然后反复故障：
+
+```bash
+# 健康检查脚本骨架（由 Node Problem Detector 或 cron 触发）
+nvidia-smi --query-gpu=index,ecc.errors.pending,clocks_throttle_reasons.active --format=csv
+# 条件：pending ECC 非零 或 clocks_throttle 长时间 active → 打污点并摘除
+kubectl taint node <node> gpu.unhealthy=pending:NoSchedule
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+```
+
+修复后经确认（跑一遍 [engine-testing](/part2/engine-testing) 的数值对齐用例）再解除污点——**没验证过的"修复"只是把故障推迟到生产流量上**。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| TP 组被拆到两台机器 | 用了默认调度器（无 Gang/拓扑） | `schedulerName: volcano` + PodGroup |
+| 队列饿死（小团队抢不到卡） | 纯优先级无份额 | 配 weight + dominant resource fairness 思路 |
+| HAMi 切分卡上性能不稳定 | 算力隔离不完整 | 生产不用切分；开发测试才用 |
+| 节点反复故障反复调度 | 无健康隔离 | NPD + 自动污点 + 修复验证 |
+| 昇腾节点"幽灵空闲" | 资源名与 K8s device plugin 不匹配 | 检查 `kubectl describe node` 的 allocatable |
+## 本章小结
+
+- 调度需求分六维：整卡、切分、gang、队列、拓扑、健康；默认调度器只解决"节点内选卡"，其余靠 Volcano 加 HAMi。
+- 混部有明确答案：生产大模型不用切分卡，开发测试才用；队列饿死靠份额不靠纯优先级。
+- 节点健康自治：NPD 发现加自动污点，修复后必须跑数值对齐用例验证，没验证的修复只是推迟故障。
+
+## 参考资料
+
+- Volcano 官方文档：PodGroup / Queue / 网络拓扑感知
+- Kueue 文档：CoS（Class of Service）与配额模型
+- HAMi 文档：显存切分与限制
+- [heterogeneous-compute](/part2/heterogeneous-compute)：异构调度四层次
+- [multi-tenant-scheduling](/part3/multi-tenant-scheduling)：公平性算法

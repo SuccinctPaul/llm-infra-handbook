@@ -1,0 +1,112 @@
+---
+title: 5.9 多租户管理：隔离、配额与公平
+description: 自建机房 MaaS 的多租户体系：五个隔离维度（计算/显存/网络/缓存/数据）、三级配额与 borrow/抢占、公平性算法落地、 noisy neighbor 治理与配额逃逸防范。
+sidebar_position: 5.10
+---
+
+# 5.9 多租户管理：隔离、配额与公平
+
+自建机房一旦服务多个团队/客户，"多租户"就从加分项变成生死线：一个租户的长上下文任务把 KV 池吃光，其他租户的 TTFT 就会劣化——**推理平台的所有资源都是间接共享的，隔离设计比想象中难**。本章把多租户拆成可工程化的五层。
+
+## 隔离的五个维度
+
+| 维度 | 手段 | 强度 | 代价 |
+|---|---|---|---|
+| **计算** | 独立实例池（最彻底）/ MIG 切片 / 时间分片 / MPS | 实例池：完全隔离；切片：弱隔离 | 实例池：利用率低；切片：性能回退 |
+| **显存** | 独立实例天然隔离；共享卡需显存配额 | 实例池：完全；HAMi 配额：有漏洞 | 共享卡的显存隔离不完整（碎片、峰值） |
+| **网络** | NetworkPolicy、独立网关入口、独立限流桶 | 中（防误伤不防恶意） | 配置复杂 |
+| **缓存** | KV 池按租户分区、前缀键绑租户 | 中——**最容易被忽视** | 见 [multi-tenant-context](/part5/multi-tenant-context) |
+| **数据** | prompt/输出不落盘、KV 卸载归属管理、审计 | 安全红线 | 见 [security-governance](/part3/security-governance) |
+
+**务实结论**：对延迟敏感的大模型租户，**"独立实例池 + 网络/缓存/数据策略"是性价比最高的组合**；MIG/时间分片只用于小模型和开发测试。不要追求"完美共享"——推理的尾延迟特性决定了混排的收益远小于其风险。
+
+## 三级配额体系
+
+配额不是"限死"，而是"保证底线 + 允许借用"（实现细节在 [resource-management](/part5/resource-management) 的队列模型）：
+
+```yaml
+# 租户配额声明（控制面 API 的部署声明风格，见 control-plane-api）
+tenant: team-a
+tier: enterprise
+quota:
+  gpu_hours_daily: 200          # 每日 GPU 时长（计量联动）
+  max_concurrent_requests: 64   # 并发请求上限（防单租户占满连接）
+  max_context_tokens: 131072    # 单请求上下文上限（防 KV 池被打穿）
+  rate_limit:
+    requests_per_minute: 6000   # 网关级限流（见 ai-gateway）
+  borrow: true                  # 闲时可借用集群超售部分
+  preemptible: false            # 永不被抢占
+```
+
+三条设计原则：
+
+1. **`max_concurrent_requests` 比 QPS 限流更重要**：QPS 限流管"来多少"，并发上限管"占多久"——长上下文租户低 QPS 也能把 KV 池吃光，必须单独设上下文上限；
+2. **底线份额 + 老化（aging）**：每个租户有保证的 GPU 底线份额，排队过久的请求提升优先级，防饿死（[multi-tenant-scheduling](/part3/multi-tenant-scheduling) 的 DRF 实现）；
+3. **borrow 必须可回收**：借用配额的任务在债主回来时要能被优雅抢占——所以借用的任务必须是可丢弃的（抢占=重算）。
+
+## 公平性算法落地
+
+从 FIFO 到 SLO 驱动的谱系（理论见 [multi-tenant-scheduling](/part3/multi-tenant-scheduling)），自建机房的推荐组合：
+
+| 场景 | 算法 | 理由 |
+|---|---|---|
+| 内部团队共享集群 | 底线份额 + DRF + 老化 | 保证探索不被生产饿死 |
+| 对外商用 MaaS | SLO 驱动 + 分级抢占（enterprise 高于 free） | SLA 就是产品 |
+| 混合（内部+外部） | 域隔离：不同队列 + 独立池 | 避免内部任务挤兑付费 SLA |
+
+## noisy neighbor 治理
+
+推理场景的 noisy neighbor 有三个典型，各有对策：
+
+| 类型 | 现象 | 对策 |
+|---|---|---|
+| KV 饥饿型 | 一个租户跑满长上下文，KV 池见底 | 按租户的 KV 配额分区；上下文上限；KV 使用率告警 |
+| 抢占风暴型 | 大任务频繁抢占小任务 | preemptible 分级；抢占只对可丢弃任务 |
+| 连接占用型 | 长连接 + 慢客户端占满网关 | 每租户连接数上限 + 背压断流（[large-scale-connections](/part3/large-scale-connections)） |
+
+**KV 分区是自建机房最值得做的一项隔离投资**：把 KV 池按租户切分区，某租户打满只影响自己——这一项常把"全站 TTFT 劣化"事故降为"单租户劣化"。
+
+## 计量与配额联动
+
+配额的执行力来自计量：每日 GPU-hours、每千 token、缓存命中节省，都要能按租户归因（[metering-billing](/part3/metering-billing)）：
+
+```text
+# 每租户 GPU-hours（日）
+sum(increase(gpu_time_seconds_total{tenant="team-a"}[1d])) / 3600
+
+# 每租户缓存命中 token 占比（成本优化依据）
+sum(rate(vllm_prefix_cache_hit_tokens{tenant="team-a"}[1h]))
+  / sum(rate(vllm_prompt_tokens_total{tenant="team-a"}[1h]))
+```
+
+配额与计费同源（同一份指标），避免"限流说超了、计费说没超"的扯皮——这是自建平台公信力的基础。
+
+## 运营：租户自助
+
+多租户的日常运营靠自助（管理面 API 见 [control-plane-api](/part3/control-plane-api)）：
+
+- 租户门户：查看配额用量、SLO 达成率、缓存命中率、成本归属；
+- 自助扩容：在配额内自助申请副本/上下文上限（声明式 + 审批流）；
+- 用量日报：自动推送给租户负责人——**让租户自己看见浪费，比平台替他优化有效得多**。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 单租户拖垮全站 TTFT | 无 KV 分区/并发上限 | 五维隔离里至少上 KV 分区 + 并发上限 |
+| 配额形同虚设 | 限流在引擎侧而非网关侧 | 网关级限流 + 429 + Retry-After |
+| 租户间缓存互相驱逐 | 共享缓存无公平策略 | 按租户 KV 分区；LRU 加租户权重 |
+| 抢占导致生产任务失败 | 生产队列被标记为可抢占 | preemptible: false + 独立池 |
+| 配额申诉无数据 | 无按租户计量 | 计量先行，配额才有公信力 |
+## 本章小结
+
+- 五维隔离至少落地两维：KV 分区加并发上限是保命线；限流必须在网关侧做，配 429 加 `Retry-After`。
+- 计量先行：无按租户计量，配额就没有公信力；命中节省与成本归属到租户，运营才有抓手。
+- 日常运营靠自助：租户门户看用量、用配额内自助扩容、用量日报推送，让租户自己看见浪费。
+
+## 参考资料
+
+- [multi-tenant-scheduling](/part3/multi-tenant-scheduling)：公平性算法
+- [security-governance](/part3/security-governance)：数据安全与合规
+- [metering-billing](/part3/metering-billing)：计量计费
+- [control-plane-api](/part3/control-plane-api)：管理面 API 设计

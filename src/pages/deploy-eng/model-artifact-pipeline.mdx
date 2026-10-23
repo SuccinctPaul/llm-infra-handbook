@@ -1,0 +1,122 @@
+---
+title: 7.6 模型加工流水线：从 HF 权重到交付制品
+description: 交付给客户的不只是"能跑的模型"：safetensors 制品结构、量化生产流水线（校准集→PTQ→质量验证→验收阈值）、LoRA 合并、chat template 保全、完整性与签名。
+sidebar_position: 7.7
+---
+
+# 7.6 模型加工流水线：从 HF 权重到交付制品
+
+客户拿到的模型制品，质量责任有一半在加工过程：量化掉点、chat template 丢失、校准集偏域——这些问题的锅最后都算在平台方头上。本章把模型加工作为**有验收标准的生产流水线**，而不是“跑个脚本”。
+
+## 交付制品的标准结构
+
+```text
+models/<model>-<precision>/
+├── config.json                        # 架构配置
+├── tokenizer.json / tokenizer_config.json
+├── chat_template.jinja                # ★ 关键交付物（见下文）
+├── model-00001-of-0000N.safetensors   # 分片 + index.json
+├── quantization_config.json           # 量化参数（PTQ 方案/group size/desc_act）
+├── generation_config.json             # 默认采样参数（与交付验收一致）
+├── model-card.md                      # 来源、License、修改记录（量化/合并）
+└── MANIFEST.sha256                    # 全量校验和
+```
+
+**chat template 是第一公民**：量化/转换工具链弄丢或改错 chat template，模型输出格式全变而权重完全正常——这是最高频的静默事故。制品校验清单里必须包含“用交付的 chat template 渲染同一 prompt，与转换前输出结构一致”。
+
+## 量化生产流水线（五阶段，每阶段有出口）
+
+```text
+① 校准集构建 ──> ② PTQ 执行 ──> ③ 质量验证 ──> ④ 验收判定 ──> ⑤ 制品固化
+   领域代表性        按方案执行        三层测试        阈值决策          校验+登记
+```
+
+### ① 校准集构建
+
+校准集决定量化质量的上下限，规则：
+
+- **领域代表性优先于规模**：客户做金融问答，校准集就要有金融语料——通用语料校准的 FP8 在领域数据上掉点明显；
+- 规模经验值：128–512 条、覆盖任务类型（分类/摘要/生成/代码按客户实际负载配比）；
+- 语言配比与客户流量一致（中文场景用英文校准集是常见错误）；
+- **清洗**：去重、去 PII——校准集会进入制品记录，安全评审会看。
+
+### ② PTQ 执行
+
+| 方案 | 适用 | 工具 |
+|---|---|---|
+| FP8（E4M3） | Hopper/Blackwell；质量损失最小 | llm-compressor / vLLM 内置 |
+| GPTQ / AWQ（INT4） | 显存紧张、Ampere 及以前 | llm-compressor / AutoAWQ |
+| NVFP4 | Blackwell；MoE 大模型 | llm-compressor（支持列表以官方为准） |
+
+执行要点：校准 batch 与硬件匹配；保留一份未量化权重用于对照验证；记录随机种子与工具版本（复现性）。
+
+### ③ 质量验证（三层，缺一层不交付）
+
+```text
+L1 困惑度（PPL）      ：在领域验证集上对比 FP16 基线的增幅
+                       阈值：增幅 ≤ 2%（超出回到①换校准集）
+L2 业务 golden set    ：客户真实任务的 100–300 条样本，对比输出质量
+                       阈值：任务通过率不低于 FP16 的 95%
+L3 结构化与边界       ：JSON schema 遵循率、长上下文截断行为、空输出率
+                       阈值：与 FP16 无显著差异
+```
+
+### ④ 验收判定与记录
+
+```markdown
+量化验收报告：
+- 基线：Qwen3-32B FP16 @ 2×H100
+- 方案：FP8 block-wise，校准集 256 条（金融语料 60%/通用 40%）
+- L1：领域 PPL 8.91 → 9.04（+1.5%）✅
+- L2：golden set 通过率 96.2% → 95.1%（-1.1pct）✅
+- L3：JSON 遵循率 99.1% → 99.0% ✅
+- 收益：显存 64GB → 34GB；吞吐 +38%
+- 结论：通过，随制品交付本报告
+```
+
+**报告随制品走**——客户的质量团队会要这份东西，它也是你免责的关键证据（6.7 的责任切分：平台对“按流程加工的制品”负责，不对模型本身的能力负责）。
+
+### ⑤ 制品固化与登记
+
+```bash
+# 固化：校验 + 登记进模型仓库
+cd models/Qwen3-32B-FP8 && find . -type f -exec sha256sum {} \; > MANIFEST.sha256
+# 登记：名称/版本/来源/加工记录/验收报告 索引（模型注册表，5.11）
+```
+
+## LoRA 与多适配器交付
+
+- **合并 vs 运行时加载**：单客户单任务 → 合并进基座（制品简单）；一基座多任务 → 保留 adapter 运行时路由（[lora-adapter-serving](/part3/lora-adapter-serving)）；
+- 合并时必须连 `tokenizer_config.json` 一起保存（adapter 若改过模板）；
+- 多 adapter 交付：每个 adapter 独立制品条目 + 兼容的基座版本声明（版本错配是静默错误）。
+
+## 制品完整性
+
+- MANIFEST.sha256 必配；交付时给客户校验命令；
+- 可选 cosign 签名（客户有验签要求时）；
+- 模型 License 与来源登记进 model-card（Llama 等有限制条款的，6.7 的 License 审查清单过一遍）。
+
+## 常见陷阱（全部是真实事故类型）
+
+| 陷阱 | 后果 | 防线 |
+|---|---|---|
+| chat template 丢失/被改 | 输出格式全变，权重背锅 | 转换前后模板一致性校验 |
+| 校准集偏域 | 领域任务掉点超预期 | ①的领域代表性规则 + L2 验证 |
+| 只测 PPL 不测业务 | PPL 好看但任务失败率上升 | L2 golden set 必须项 |
+| 量化后忘改 generation_config | 默认参数变化导致行为差异 | 制品结构 checklist |
+| 合并 LoRA 后未固化 tokenizer | 同上 | 合并脚本强制带 tokenizer |
+| 制品无 MANIFEST | 传输损坏到现场才发现 | 固化⑤ 不可跳过 |
+
+## 交付物
+
+- [ ] 模型制品目录（标准结构 + MANIFEST）
+- [ ] 量化验收报告（L1/L2/L3 数据）
+- [ ] model-card（来源/License/加工记录）
+- [ ] 制品登记（模型注册表条目）
+
+## 参考资料
+
+- [quantization](/part1/quantization)：数值格式与方案原理
+- [moe-serving-deep-dive](/part2/moe-serving-deep-dive)：MoE 量化的验收次序
+- [lora-adapter-serving](/part3/lora-adapter-serving)：适配器服务形态
+- [container-and-artifacts](/deploy-eng/container-and-artifacts)：制品与镜像的分发

@@ -1,0 +1,158 @@
+---
+title: 5.7 AI 网关：选型、核心能力与生产陷阱
+description: 自建机房 MaaS 的统一入口：AI 网关职责边界、Envoy AI Gateway/Higress/LiteLLM/Kong 选型矩阵、六大核心能力配置、SSE 与超时级联等生产陷阱。
+sidebar_position: 5.8
+---
+
+# 5.7 AI 网关：选型、核心能力与生产陷阱
+
+AI 网关是 MaaS 的门面：所有流量（包括最挑剔的长连接和 SSE 流）都从这里经过。选错网关或配错一个参数，症状是"后端好好的，用户体感烂烂的"。本章先划清职责边界（这比选型更重要），再给选型矩阵与生产配置。
+
+## 职责边界：网关做什么、不做什么
+
+自建机房的网关设计第一原则：**管道非大脑**（详见 [service-mesh-llm](/part3/service-mesh-llm)）。
+
+| 网关**应该**做 | 网关**不应该**做 |
+|---|---|
+| 协议转换（OpenAI 兼容 ↔ 各引擎/各厂商 API） | 推理调度决策（那是引擎和路由层的事） |
+| 鉴权、租户配额、限流 | 缓存推理结果（语义缓存除外，且要谨慎） |
+| SSE 流式扇出与背压治理 | 自己调用模型做路由判断（多一跳延迟） |
+| 路由：模型/版本/PD 分流/级联 | 持久化业务数据 |
+| 可观测：trace_id 注入、指标、访问日志 | 重写业务语义 |
+
+判断标准：**网关挂了，服务应该不可用但不损坏**；如果网关承担了正确性职责（如缓存了错误的结果），它的故障就从"不可用"升级为"数据事故"。
+
+## 开源方案选型矩阵
+
+| 方案 | 定位 | 强项 | 弱项 | 适用 |
+|---|---|---|---|---|
+| **Envoy AI Gateway** | K8s 原生、Envoy 生态 | 数据面性能（C++）、与 Istio/Envoy 生态集成、基于 EPP 的可扩展处理 | 较新，AI 特性演进快 | **大规模生产主力推荐** |
+| **Higress** | 阿里开源云原生网关 | AI 能力开箱即用（多模型路由/缓存/限流）、WASM 插件生态、中文文档好 | 社区规模小于 Envoy | 中小规模、快速落地 |
+| **LiteLLM Proxy** | LLM 统一 API 层 | 100+ 提供商适配、虚拟 key/预算管理、Python 易扩展 | Python 数据面，高并发下延迟与资源是短板 | 多供应商混合、内部工具 |
+| **Kong AI Gateway** | 企业 API 网关的 AI 插件 | 企业生态、鉴权体系成熟 | 商业版功能多，AI 深度一般 | 已有 Kong 体系的组织 |
+| 自研（Nginx/Go） | 完全可控 | 无冗余、可深度定制 | 自担全部边缘 case（SSE、超时、重试） | 有强网关团队的超大规模 |
+
+**自建机房推荐路径**：标准型起步选 **Higress**（AI 能力开箱即用，少踩边缘 case）；规模上来后评估迁移 **Envoy AI Gateway**（数据面性能余量更大）。LiteLLM 适合放在"多供应商混合"的管理位，不适合放流量主路径。
+
+## 六大核心能力与配置
+
+### 1. 协议与模型路由
+
+OpenAI 兼容是事实标准——自建平台对外只暴露 `/v1/chat/completions` 与 `/v1/embeddings`，内部路由到不同引擎/池：
+
+```yaml
+# Envoy AI Gateway 路由示例（按模型名分流到不同后端）
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: model-routing
+spec:
+  rules:
+    - matches: [{path: {value: /v1/chat/completions}}]
+      backendRefs:
+        - name: vllm-decode-service     # 默认走 decode 池（PD 分离时由路由层引导）
+          port: 8000
+    - matches:
+        - path: {value: /v1/chat/completions}
+          headers: [{name: x-model, value: "deepseek-r1"}]
+      backendRefs:
+        - name: vllm-moe-service        # MoE 大模型独立池
+          port: 8000
+```
+
+更智能的路由（prefix-affinity / PD-aware / cascade）是网关之上的路由层职责，见 [gateway-routing-tenancy](/part3/gateway-routing-tenancy) 与 [model-routing-and-cascade](/part3/model-routing-and-cascade)。
+
+### 2. 鉴权与租户配额
+
+```yaml
+# 网关级配额：API key → 租户 → 限额（与 metering-billing 联动）
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata: {name: tenant-quota}
+spec:
+  rateLimit:
+    type: Global
+    global:
+      rules:
+        - clientSelectors: [{headers: [{name: x-api-key, value: "sk-enterprise-*"}]}]
+          limit: {requests: 6000, unit: Minute}
+```
+
+### 3. SSE 流式与背压（**最大的坑区**）
+
+LLM 响应是分钟级长连接。网关的缓冲配置直接决定流式体验：
+
+```text
+正确：token 到达网关 ──立即 flush──> 客户端（端到端流式）
+错误：网关攒批/缓冲 ──若干秒后──> 客户端（流式变批式，用户看到"卡住然后喷字"）
+```
+
+- Envoy：确认没有开 `response_buffering`，超时按流式单独设（`route.timeout` 要覆盖最长生成时间，不能用默认 15s）；
+- Nginx：`proxy_buffering off;` + `proxy_read_timeout 300s;`；
+- 背压三级治理：客户端读慢 → 网关缓冲区有界 → 满时**主动断流**而不是无限缓冲（内存会被慢客户端吃光，见 [large-scale-connections](/part3/large-scale-connections)）。
+
+### 4. 超时与级联防护
+
+```yaml
+# 超时预算分解（与 request-lifecycle 的 10 段时序对应）
+timeouts:
+  connect: 2s          # 到后端的连接
+  ttft: 10s            # 首字节（首 token 前的排队+prefill）
+  inter_token: 5s      # token 间（死流检测）
+  total: 300s          # 总时长（覆盖最长生成）
+retries:
+  num: 1               # 只对幂等的连接错误重试；5xx 不盲目重试
+  backoff: {base: 100ms, max: 2s}   # 必须加抖动，防重试风暴
+```
+
+**级联故障的经典路径**：decode 池变慢 → 网关 TTFT 超时 → 网关重试 → 压力加倍 → 全面雪崩。防线：重试只针对连接建立阶段；过载时返回 429 让客户端退避，绝不重试 5xx。
+
+### 5. 可观测注入
+
+```yaml
+# 网关统一注入 trace_id（贯穿三层观测的关键，见 observability）
+httpFilters:
+  - name: envoy.filters.http.lua
+    typedConfig:
+      inlineCode: |
+        function envoy_on_request(h)
+          if not h:headers():get("x-trace-id") then
+            h:headers():add("x-trace-id", generate_uuid())
+          end
+        end
+```
+
+### 6. 语义缓存（可选，谨慎）
+
+对"相同问题重复问"的内部工具场景，网关级语义缓存能省 30%+ 成本；但对开放域对话命中率低且引入一致性风险。默认关，按场景开（[prompt-cache-semantics](/part3/prompt-cache-semantics) 有计费与一致性细节）。
+
+## 生产陷阱清单
+
+| 陷阱 | 症状 | 根因 | 修复 |
+|---|---|---|---|
+| SSE 被缓冲 | 流式变批式 | 网关/反代默认缓冲 | 显式关缓冲 |
+| 默认 15s 超时 | 长回答中途断 | 未按流式改超时 | 分级超时（见上） |
+| 重试风暴 | 故障被放大 3 倍 | 对 5xx 盲目重试 | 只重试连接错误 + 退避抖动 |
+| 慢客户端吃内存 | 网关 OOM | 无界响应缓冲 | 有界缓冲 + 主动断流 |
+| 连接数打满 | 新请求被拒 | 长连接占满 fd/conntrack | [large-scale-connections](/part3/large-scale-connections) 专题 |
+| 网关自身成瓶颈 | 后端空闲但延迟高 | Python 网关高并发下 CPU 饱和 | 数据面换 C++（Envoy）或水平扩展 |
+
+## 上线检查清单
+
+- [ ] 流式关缓冲、分级超时已配置并有测试用例
+- [ ] trace_id 注入已生效（日志/追踪/trace 三处可关联）
+- [ ] 限流按租户分级生效，429 带 `Retry-After`
+- [ ] 网关延迟纳入 SLO（P50 增加小于 5 ms）
+- [ ] 过载演练做过一次（[chaos-lab](/labs/chaos-lab) 的 5× 过载）
+## 本章小结
+
+- 网关只做四件事：协议归一、模型路由、鉴权限流、可观测注入；业务逻辑（重试策略除外）一律下沉到引擎或上游。
+- SSE 生产有四类坑：链路缓冲、超时一刀切、重试风暴、无界缓冲；对策是全程禁缓冲、分级超时、只重试连接错误、有界缓冲加主动断流。
+- 上线门禁五项：流式关缓冲、trace 全链路可关联、租户限流带 `Retry-After`、网关延迟进 SLO、在 chaos-lab 做过一次过载演练。
+
+## 参考资料
+
+- [gateway-routing-tenancy](/part3/gateway-routing-tenancy)：网关内部设计
+- [gateway-traffic-control](/part3/gateway-traffic-control)：流量控制深入
+- [request-lifecycle](/part3/request-lifecycle)：请求全链路时序与超时预算
+- Envoy AI Gateway / Higress / LiteLLM 官方文档

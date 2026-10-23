@@ -1,0 +1,199 @@
+---
+title: 5.3 vLLM 部署与调试：从单卡到多卡
+description: 生产环境 vLLM 部署调试全流程：单卡 docker/systemd 完整命令、多卡 ray 与 NCCL 环境变量、IB 诊断、分布式故障模式表、调试工具箱与上线验证清单。
+sidebar_position: 5.4
+---
+
+# 5.3 vLLM 部署与调试：从单卡到多卡
+
+引擎层的所有优化（Part 2）都要通过"正确部署"才能兑现。部署错误不会报错，只会**让你的优化全部不生效**——本章把这些隐性陷阱逐个点名。所有命令以 vLLM V1 引擎（v0.11 之后 V0 已移除，见 [社区案例](/part4/community-cases-vllm)）为例，版本敏感参数以 `vllm --help` 与官方文档为准。
+
+## 单卡部署：从 docker 到 systemd
+
+最小可运行单卡服务：
+
+```bash
+docker run -d --name vllm \
+  --gpus all \
+  --ipc=host \                # 关键！TP/多进程通信需要（见下方"故障模式"）
+  --shm-size=16g \            # 若不设 --ipc=host，至少给够共享内存
+  -p 8000:8000 \
+  -v /data/models:/models:ro \
+  -e HF_HOME=/models/hf-cache \
+  vllm/vllm-openai:latest \
+  --model /models/Qwen3-32B \
+  --served-model-name qwen3-32b \
+  --dtype auto \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 32768 \
+  --max-num-seqs 128
+```
+
+三个参数的生产含义（不是能跑就行）：
+
+| 参数 | 含义 | 调参依据 |
+|---|---|---|
+| `--gpu-memory-utilization` | KV 池占总显存比例 | 权重固定后，剩余给 KV；设太高在激活峰值时 OOM，设太低浪费并发能力（[inference-math-toolkit](/part1/inference-math-toolkit) 的显存账本） |
+| `--max-model-len` | 上下文上限 | 决定单请求 KV 上限；不是模型标称值，按业务最长 prompt + 输出定 |
+| `--max-num-seqs` | 并发序列上限 | 决定批大小；过大 ITL 劣化，过小吞吐不足（[scheduler-deep-dive](/part2/scheduler-deep-dive)） |
+
+V1 引擎已默认开启的特性（不要再手动加旧 flag）：prefix caching、chunked prefill、continuous batching、torch.compile。
+
+**验证部署成功（三步，缺一步都不算验证过）**：
+
+```bash
+# 1. 功能：真实生成一次，检查输出合理
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "qwen3-32b", "messages": [{"role":"user","content":"用一句话解释 KV cache"}], "max_tokens": 64
+}'
+
+# 2. 健康与指标：/health 探针、/metrics 有 vllm: 前缀指标
+curl -s http://localhost:8000/health && curl -s http://localhost:8000/metrics | grep -c "^vllm:"
+
+# 3. 基线性能：立刻跑一次基准，记录 TTFT/ITL/吞吐（见 [benchmark-platform](/part5/benchmark-platform)）
+```
+
+生产用 systemd 托管（裸机部署时），关键在崩溃自愈与日志轮转：
+
+```text
+[Unit]
+Description=vLLM OpenAI-compatible server
+After=docker.service
+Requires=docker.service
+
+[Service]
+Restart=always
+RestartSec=10
+ExecStartPre=-/usr/bin/docker rm -f vllm
+ExecStart=/usr/bin/docker run --rm --name vllm --gpus all --ipc=host \
+  -p 8000:8000 -v /data/models:/models:ro \
+  vllm/vllm-openai:latest --model /models/Qwen3-32B --gpu-memory-utilization 0.90
+ExecStop=/usr/bin/docker stop vllm
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## 多卡部署：TP/PP/DP 与 ray
+
+单机多卡（TP=8 同 NVLink 域）：
+
+```bash
+docker run -d --gpus all --ipc=host -p 8000:8000 \
+  -v /data/models:/models:ro \
+  vllm/vllm-openai:latest \
+  --model /models/Llama-3.3-70B-Instruct \
+  --tensor-parallel-size 8 \
+  --gpu-memory-utilization 0.92 \
+  --max-model-len 65536
+```
+
+多机部署（ray 集群）。先起 ray，再起 vLLM：
+
+```bash
+# 头节点
+ray start --head --port=6379 --num-gpus=8 \
+  --resources='{"machine_type": "head"}'
+
+# 各工作节点（换成实际 IP）
+ray start --address=<head-ip>:6379 --num-gpus=8
+
+# 在头节点启动服务（ray 自动发现 worker）
+docker run --network host --gpus all --ipc=host \
+  -v /data/models:/models:ro \
+  vllm/vllm-openai:latest \
+  --model /models/DeepSeek-R1 \
+  --tensor-parallel-size 16 \        # 跨 2 台 8 卡机（16 卡在 2 个 NVLink 域内）
+  --distributed-executor-backend ray \
+  --pipeline-parallel-size 2          # PP=2 按层切分，减少跨机 TP 通信
+```
+
+多机通信调优环境变量（**这一组变量决定了多卡性能的上限**）：
+
+```bash
+# IB 环境（无 IB 的 RoCE 机房见 architecture 篇）
+export NCCL_DEBUG=INFO                      # 排障时开；生产 WARN
+export NCCL_IB_DISABLE=0                    # 允许走 IB
+export NCCL_IB_HCA=mlx5_0,mlx5_1            # 只用 IB 网卡，防止 NCCL 误选管理网
+export NCCL_SOCKET_IFNAME=eth0              # 控制面走 TCP 的网卡（ray 发现用）
+export NCCL_ALGO=Ring                       # 或 Tree/NVLS，按 collective-communication 篇判据选
+export NCCL_NET_GDR_LEVEL=5                 # GPUDirect RDMA，KV 传输关键
+# 心跳与超时（大模型加载慢，默认超时会误杀）
+export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=1800
+export NCCL_ASYNC_ERROR_HANDLING=1          # 出错时 dump flight recorder 便于定位
+```
+
+**为什么这些变量值比"跑起来"更重要**：`NCCL_SOCKET_IFNAME` 选错（选到管理网）的表现是"服务能起、吞吐只有 1/10"；`NCCL_IB_HCA` 不指定时 NCCL 可能遍历所有网卡导致初始化分钟级卡顿。这些都不报错——所以 [observability](/part5/observability) 里要把 NCCL 日志纳入采集。
+
+## 三种部署形态的选择
+
+| 形态 | 适用 | 优点 | 缺点 |
+|---|---|---|---|
+| 裸机 + systemd | 单机、小规模、存量机器 | 无容器开销、启动最快 | 无调度、无弹性、环境侵入 |
+| Docker + compose | 单机多组件（+Redis+Grafana） | 可复现、依赖隔离 | 同上 |
+| K8s | 生产标配 | 弹性、探针、拓扑调度（[resource-management](/part5/resource-management)） | 学习成本；需正确处理 IPC |
+
+K8s 部署的完整清单见 [实验 12 · 生产级 MaaS](/labs/deploy-production-maas)，其中两个部署期必修项：**`shareProcessNamespace`/`IPC` 处理**（多卡同节点）与 **preStop drain**（发布不中断在途请求）。
+
+## 调试工具箱
+
+按症状选工具（详细用法见 [debugging-toolchain](/part2/debugging-toolchain)）：
+
+| 症状 | 工具 | 看什么 |
+|---|---|---|
+| 吞吐不达标 | `nsys profile` + Roofline | 计算占比 vs 通信占比 vs 空白（CPU 等待） |
+| 偶发卡顿/挂起 | `py-spy dump --pid <pid>` | Python 栈停在哪（NCCL 等待？加载？） |
+| GPU 利用率低 | `dcgmi dmon` / `nvidia-smi dmon` | SM 活跃、显存带宽、功耗是否降频 |
+| 多卡不同步 | `NCCL_DEBUG=INFO` 日志 | 选网、算法、初始化耗时 |
+| IB 异常 | `ibv_devinfo` / `perfquery` / `ibdiagnet` | 链路状态、错误计数器、rail 连通性 |
+| 加载慢 | `iostat -x 2` + HF 下载日志 | NVMe 吞吐、是否重复下载 |
+
+引擎自身的调试开关：
+
+```bash
+--enforce-eager              # 关闭 CUDA Graph：定位"只有编译模式才出的问题"
+--load-format dummy          # 用随机权重启动：5 分钟验证部署链路，排除模型文件问题
+VLLM_LOGGING_LEVEL=DEBUG     # 调度决策全日志（生产用 INFO）
+```
+
+## 分布式故障模式表（按出现频率排序）
+
+| 故障 | 现象 | 根因 | 修复 |
+|---|---|---|---|
+| **`/dev/shm` 过小** | 多卡启动即挂或 ray worker 崩溃 | docker 默认 shm 64MB；NCCL/ray 共享内存不够 | `--ipc=host` 或 `--shm-size=16g` |
+| NCCL 选错网卡 | 能跑但慢 10×；或初始化卡数分钟 | `NCCL_SOCKET_IFNAME`/`NCCL_IB_HCA` 未指定 | 显式指定，见上文 |
+| NCCL timeout | 日志 `Watchdog caught collective operation timeout` | 某 rank 掉队（掉卡/降频/负载不均） | `NCCL_ASYNC_ERROR_HANDLING=1` 抓 flight recorder；查 straggler |
+| CUDA OOM | 启动即 OOM 或运行中 OOM | `gpu-memory-utilization` 过高 / 激活峰值 / 长请求集中 | 降利用率；查 [activation-memory-management](/part2/activation-memory-management) |
+| 权重加载分钟级 | 启动 10 分钟不 ready | 全量重复下载；NVMe 慢；pickle 格式 | safetensors；按 rank 切分；NVMe 缓存（[checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading)） |
+| 端口/防火墙 | 跨机 ray 连不上 | 6379 及动态端口段未开 | 开放 ray 端口范围；同机房信任域 |
+| 编译期崩溃 | torch.compile 首次启动失败 | 编译器版本/驱动不匹配 | 升级组合；`--enforce-eager` 临时回退 |
+
+## 升级与回滚
+
+推理引擎版本迭代极快（见 [trends-2026](/part4/trends-2026)），升级纪律比升级速度重要：
+
+1. **变更记录**：每次升级记录 版本号 + 参数 diff + 动机——事故复盘时"第一嫌疑永远是变更"（[incident-management](/part3/incident-management)）；
+2. **灰度**：新版本先上 1 个副本、5% 流量，跑 24 小时对照 [benchmark-platform](/part5/benchmark-platform) 的回归；
+3. **一键回滚**：镜像 tag 固定 + K8s 上一版本 replicaset 保留（Argo Rollouts 自动判据见 [model-release-canary](/part4/model-release-canary)）；
+4. **升级窗口**：避开流量高峰；升级后前 30 分钟盯 TTFT P99 与错误率。
+
+## 上线前检查清单
+
+- [ ] `/health` 与 `/metrics` 已接入探针与监控（[observability](/part5/observability)）
+- [ ] 基线报告已生成并归档（[benchmark-platform](/part5/benchmark-platform)）
+- [ ] 多卡拓扑已验证（`kubectl get pod -o wide` / NCCL 日志确认同域）
+- [ ] `/dev/shm`、IB 网卡、`HF_HOME` 持久化三项已确认
+- [ ] 回滚方案已演练过一次
+- [ ] 限流与超时已在网关侧配置（[ai-gateway](/part5/ai-gateway)）
+## 本章小结
+
+- 单卡走容器加 systemd，多卡按 TP/PP/DP 选形态；IB 环境调心跳与超时，大模型加载慢默认超时会误杀。
+- 升级纪律四条：变更记录、灰度对照、一键回滚、避开高峰；升级后前 30 分钟盯 TTFT P99 与错误率。
+- 上线六检查：探针监控、基线归档、拓扑验证、shm 与网卡与权重持久化、回滚演练、网关限流超时。
+
+## 参考资料
+
+- [engine-internals](/part2/engine-internals)：引擎内部机制
+- [engine-config-dictionary](/reference/engine-config-dictionary)：参数按决策意图速查
+- [single-gpu-tuning](/part2/single-gpu-tuning)：单卡极致调优七步
+- vLLM 官方文档：Distributed Inference and Serving 章节

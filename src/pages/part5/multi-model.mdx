@@ -1,0 +1,125 @@
+---
+title: 5.11 多模型异构部署
+description: 自建机房必然走向多模型：模型注册与元数据、按模型选引擎（vLLM/SGLang/TRT-LLM）、独立池与混部策略、冷启动与权重缓存、版本灰度与退役清理。
+sidebar_position: 5.12
+---
+
+# 5.11 多模型异构部署
+
+单一模型的平台是实验室；生产 MaaS 上线三个月内一定会多模型——业务方要 7B 做分类、32B 做摘要、MoE 大模型做推理，外加 embedding 和重排。多模型不是"多跑几个服务"，而是**一套模型生命周期管理体系**。本章覆盖注册、选型、资源、冷启动、灰度与退役六个环节。
+
+## 模型注册与元数据
+
+一切多模型能力的地基是一份**模型注册表**（控制面 API 的资源对象，见 [control-plane-api](/part3/control-plane-api)）：
+
+```yaml
+# ModelRegistry 条目示例（声明式，Git 管理）
+apiVersion: maas.internal/v1
+kind: ModelDeployment
+metadata:
+  name: qwen3-32b-fp8
+spec:
+  source:
+    repo: /mnt/models/Qwen3-32B      # 或 hf://Qwen/Qwen3-32B
+    revision: v3                    # 内部权重版本（防 HF 更新漂移）
+  engine: vllm                       # 按模型选引擎（见下文选型表）
+  engineArgs:                        # 每个模型自己的参数组合
+    tensor-parallel-size: 4
+    dtype: fp8
+    max-model-len: 32768
+    gpu-memory-utilization: "0.90"
+  resources:
+    pool: standard-h100              # 目标资源池（代际域，见 architecture）
+    replicas: 2
+  slo: {ttft_p99_s: 2.0, tpot_ms: 50}
+  serving:
+    modelName: qwen3-32b             # 对外 API 名（与内部版本解耦！）
+    versions: [v3, v2]               # 灰度：新旧版本同时在线
+```
+
+**两条铁律**：① 对外 `modelName` 与内部 `revision` 解耦——业务方永远只认 `qwen3-32b`，版本切换对业务透明；② 注册表即代码，全部进 Git——没有 Git 记录的模型是影子服务，事故复盘时第一个被怀疑。
+
+## 按模型选引擎
+
+不同模型在不同引擎上的表现差异可达 30%+（[engines-survey](/part4/engines-survey)），多模型平台的优势正是**每个模型用最快的引擎**：
+
+| 模型类型 | 推荐引擎 | 理由 |
+|---|---|---|
+| Dense 主流（Llama/Qwen） | vLLM 或 SGLang | 两者都成熟；多轮/RAG 负载 SGLang 的 RadixAttention 有优势 |
+| MoE 大模型（DeepSeek/Kimi 级） | vLLM（DeepEP + EPLB + Wide-EP）或 SGLang | EP 支持最完整；大规模数据见 [社区案例](/part4/community-cases-vllm) |
+| 长上下文为主 | SGLang（HiCache 三级缓存） | 存储分层卸载（[lmcache-cost](/part5/lmcache-cost)） |
+| 极限延迟（NVIDIA only） | TensorRT-LLM | kernel 最优，但编译摩擦大 |
+| embedding/rerank | vLLM pooling 或专用服务 | 注意实测 CPU 也可能更快（[embedding-rerank-serving](/part3/embedding-rerank-serving)） |
+| 多模态 | vLLM（VLM 支持持续演进） | encoder 缓存与调度（[multimodal-serving](/part3/multimodal-serving)） |
+
+网关按模型名路由到对应引擎后端（[ai-gateway](/part5/ai-gateway)）——**业务方无感，平台内部各用各的最优解**。
+
+## 资源分配：独立池 vs 混部
+
+| 策略 | 适用 | 优点 | 缺点 |
+|---|---|---|---|
+| **按模型独立池** | 生产主力模型 | 隔离彻底、SLO 可承诺 | 利用率低（碎片） |
+| 小模型混部（MIG/分时） | embedding、分类小模型 | 利用率高 | 隔离弱、尾延迟互扰 |
+| 按需加载（冷模型） | 长尾模型（月调用几次） | 极低常驻成本 | 冷启动秒级（见下） |
+| 异构池隔离 | 国产卡/旧代际卡 | 各跑各的软件栈 | 两套运维 |
+
+**务实路径**：头部 3–5 个模型独立池 + 小模型混部 + 长尾按需加载。不要追求全混部的"高利用率"——推理的尾延迟特性会惩罚每一次混排（[multi-tenant](/part5/multi-tenant) 的 noisy neighbor）。
+
+## 冷启动与权重缓存
+
+多模型的最大成本不是推理，是**冷启动时的权重加载**（[checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading) 的五段分解）。体系化做法：
+
+```text
+权重分发链路：
+S3 对象存储 ──按需──> NVMe 本地缓存（S1）──按 TP 度切分──> 各 rank 并行加载
+                              │
+                    TTL 管理：热模型常驻，冷模型 LRU 淘汰
+```
+
+- **按需加载的预热策略**：定时任务（业务上班前）+ 首请求触发 + HPA 缩容延迟（防"加载完就缩掉"的抖动）；
+- **长尾模型的替代方案**：模型打包进容器镜像（[edge-inference](/part2/edge-inference) 的 OCI 思路反用），节点本地即有，省去分发；
+- **冷启动预算**：32B 模型 FP8 + NVMe 约 1–3 分钟（取决于 IO 与 TP 度）——这个数字决定 HPA 的扩容提前量（[scheduling-autoscaling](/part3/scheduling-autoscaling)）。
+
+## 版本管理与灰度
+
+多模型平台的发布对象是"模型 × 版本"的组合（[model-release-canary](/part4/model-release-canary) 有完整流程）：
+
+1. **权重版本 pin**：`revision: v3` 锁定内部版本，防止上游仓库更新导致"什么都没做但输出变了"；
+2. **新旧版本同时在线**：`versions: [v3, v2]`，网关按流量权重分流（95/5 起步）；
+3. **灰度判据自动回滚**：质量指标（[eval-quality-loop](/part4/eval-quality-loop) 的在线评估）+ 性能指标（goodput 回归）双门禁；
+4. **KV 缓存随版本隔离**：版本切换必须清/隔缓存——否则命中旧版本 KV 是静默质量事故（[multi-tenant-context](/part5/multi-tenant-context)）。
+
+## 模型退役与权重清理
+
+被遗忘的模型是三重负担：占 NVMe、占注册表、占安全面（旧权重可能含未修补的依赖）：
+
+```bash
+# 退役流程（季度审查）
+1. 查调用量：近 30 天零调用的模型进入退役候选
+2. 通知：向模型负责人发退役通知（14 天异议期）
+3. 下架：从注册表移除（API 返回 404，网关路由摘除）
+4. 清理：NVMe 缓存删除；对象存储归档（合规保留期后彻底删除）
+5. 记录：退役进审计日志（谁批的、何时、数据去向）
+```
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 输出莫名变化 | 未 pin 权重 revision，上游更新 | 注册表 pin + 变更走评审 |
+| 新模型上线拖垮旧模型 | 共享 KV 池/连接池 | 独立池；网关按模型限流 |
+| 冷启动把 NVMe 打满 | 无 TTL/LRU 管理 | 权重缓存容量上限 + LRU |
+| 版本灰度后质量回归 | 无在线质量门禁 | eval-quality-loop 接入灰度判据 |
+| 模型数量失控 | 无注册/退役流程 | 注册表 + 季度退役审查 |
+## 本章小结
+
+- 模型全生命周期走注册表：pin 权重 revision，变更走评审，退役走"通知—下架—清理—记录"四步。
+- 资源隔离按模型分池：独立池防互相拖垮，网关按模型限流，权重缓存设容量上限加 LRU。
+- 发布必须带质量门禁：灰度判据接评测闭环，模型数量靠注册加季度退役审查控制。
+
+## 参考资料
+
+- [engines-survey](/part4/engines-survey)：引擎对比
+- [model-release-canary](/part4/model-release-canary)：发布灰度
+- [checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading)：权重工程
+- [eval-quality-loop](/part4/eval-quality-loop)：质量评估闭环

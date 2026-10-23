@@ -1,0 +1,124 @@
+---
+title: 7.2 镜像工程与内网制品分发
+description: 交付现场的物料工程：模型不入镜像原则、多阶段构建与瘦身、Harbor 内网仓库、模型作为 OCI artifact、SBOM 与镜像安全基线、气隙环境的 save/load 分发。
+sidebar_position: 7.3
+---
+
+# 7.2 镜像工程与内网制品分发
+
+私有化交付 90% 的环境访问不了公网。镜像与制品怎么进内网、怎么管理、怎么满足安全评审，是施工第一道关。本章把制品工程固化为可复用流程。
+
+## 核心原则：模型不入镜像
+
+```text
+镜像（软件，约 8-15 GB，版本化）  ──┐
+                                    ├──> 容器 = 镜像 + 权重卷（挂载）
+模型权重（数据，32-200 GB，按模型）──┘
+```
+
+理由：① 权重比镜像大一个量级且更新频率不同；② 权重入镜像会让每次模型更新都重推 15 GB+；③ 安全评审时软件与数据分开审更清晰。权重通过 NFS/对象存储/PVC 挂载（见 [rag-private-infra](/deploy-eng/rag-private-infra) 的模型仓库部分）。
+
+## 多阶段构建：生产镜像模板
+
+```dockerfile
+# ---------- Stage 1: builder（编译依赖，不进入最终镜像） ----------
+FROM nvcr.io/nvidia/pytorch:25.10-py3 AS builder
+WORKDIR /build
+RUN pip wheel --no-cache-dir --wheel-dir /wheels vllm==0.11.* \
+ && find /wheels -name "*.dist-info" -prune -o -name "*.whl" -print | xargs -I{} sh -c 'true'
+
+# ---------- Stage 2: runtime（只留运行必需） ----------
+FROM nvcr.io/nvidia/pytorch:25.10-py3
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels vllm \
+ && rm -rf /wheels /root/.cache /tmp/*
+# 安全基线：非 root 运行
+RUN useradd -m -u 1000 vllm && chown -R vllm:vllm /home/vllm
+USER vllm
+EXPOSE 8000
+ENTRYPOINT ["python3", "-m", "vllm.entrypoints.openai.api_server"]
+```
+
+瘦身手段清单（按收益排序）：① 删 pip 缓存与 wheel 中间产物；② 不在镜像内放任何模型/数据；③ 合并 RUN 层减少 layer 数；④ 剔除编译工具链（builder 阶段隔离）；⑤ 用 `--no-install-recommends`（apt）。
+
+**注意**：不要把 vLLM 装进“自研基础镜像”里做深度定制——升级时要连基础镜像一起重验。定制用环境变量与启动参数，不用改镜像。
+
+## 内网分发：三种形态选型
+
+| 形态 | 适用 | 做法 |
+|---|---|---|
+| **Harbor 仓库**（推荐） | 客户有或愿意建 Harbor | 交付时导入 tag；日常更新走 push；带漏洞扫描与 RBAC |
+| docker save/load | 客户完全没有仓库、一次性交付 | `docker save \| gzip` 分卷 + SHA256；导入脚本 |
+| **模型作为 OCI artifact** | 想把权重也纳入版本管理 | `oras push` 模型 tar + manifest，与镜像同仓库版本对齐 |
+
+Harbor 关键配置（交付时帮客户建好）：
+
+```yaml
+# harbor.yml 要点
+proxy:                      # 内网拉公网镜像的代理缓存（构建期用，运行期不需要）
+  core_url: https://harbor.internal
+project: inference          # 按项目隔离：inference-prod / inference-test
+vulnerability:
+  severity: high            # 高危漏洞阻断拉取（安全评审的硬指标）
+garbage_collection:         # 定期 GC，否则磁盘被旧 layer 吃满
+  schedule: weekly
+```
+
+## 模型制品：结构与校验
+
+```text
+models/Qwen3-32B-FP8/
+├── config.json
+├── tokenizer.json / tokenizer_config.json / chat_template.jinja   # chat template 是关键交付物！
+├── model.safetensors（或分片 + index.json）
+├── quantization_config.json        # 量化参数（FP8/GTQ/AWQ）
+└── MANIFEST.sha256                 # 每个文件校验和 + 生成命令
+```
+
+`MANIFEST.sha256` 是气隙交付的信任锚：客户拿到物料先跑校验，我们也用它证明交付完整性（6.3 的物料包规范）。
+
+## SBOM 与安全评审物料
+
+```bash
+# 镜像 SBOM（安全评审常规索要项）
+syft packages vllm:0.11 -o spdx-json > sbom-vllm.spdx.json
+# 漏洞扫描（Harbor 内置 Trivy，或手动）
+trivy image --severity HIGH,CRITICAL vllm:0.11
+```
+
+扫描出高危漏洞时的处理顺序：升级基础镜像补丁 → 引擎版本是否已修 → 都不行则出**风险接受单**（写明漏洞、影响面、补偿措施、客户签字）——这是流程，不是瑕疵。
+
+## 镜像安全基线（过客户安全评审的常见要求）
+
+| 项 | 配置 |
+|---|---|
+| 非 root 运行 | `USER vllm`（uid 1000） |
+| 只读根文件系统 | `readOnlyRootFilesystem: true` + emptyDir 挂 /tmp |
+| 丢弃 capabilities | `capabilities: drop: [ALL]` |
+| seccomp | RuntimeDefault |
+| 镜像签名（可选） | cosign 签名 + 客户侧验签 |
+
+K8s 侧用 Pod Security Standards `restricted` 落这些要求（配置见 [k8s-gpu-production](/deploy-eng/k8s-gpu-production)）。
+
+## 常见陷阱
+
+| 陷阱 | 后果 | 防线 |
+|---|---|---|
+| 模型打进镜像 | 每次模型更新推 50 GB+；安全评审混乱 | 权重卷分离 |
+| 层数过多/缓存未清 | 镜像 30 GB，内网导入 2 小时 | 多阶段 + 清理清单 |
+| 无 MANIFEST 校验 | 物料损坏到现场才发现 | 导入前必跑校验 |
+| chat template 丢失 | 量化/转换后模型输出格式全变（高频！） | 转换流水线强制保留（model-artifact-pipeline） |
+| 高危漏洞无处置记录 | 安全评审卡住项目 | 升级/接受单二选一，必留痕 |
+
+## 交付物
+
+- [ ] Dockerfile（多阶段，含安全基线）
+- [ ] Harbor 项目结构 + 漏洞扫描策略
+- [ ] 模型制品目录 + MANIFEST.sha256
+- [ ] SBOM + 漏洞扫描报告（或风险接受单）
+
+## 参考资料
+
+- [enterprise-deployment](/delivery/enterprise-deployment)：气隙物料总清单
+- [model-artifact-pipeline](/deploy-eng/model-artifact-pipeline)：模型制品的生产流程
+- [stack-version-matrix](/deploy-eng/stack-version-matrix)：镜像内引擎版本的选择

@@ -1,0 +1,177 @@
+---
+title: 5.4 可观测平台：指标、日志与追踪
+description: 自建机房可观测体系三层搭建：Prometheus+DCGM 指标、Loki 结构化日志（trace_id 贯穿、prompt 脱敏）、OTel 全链路追踪、告警分层与基数成本控制。
+sidebar_position: 5.5
+---
+
+# 5.4 可观测平台：指标、日志与追踪
+
+推理平台的可观测性有个特殊之处：**瓶颈往往不在 GPU，而在你看不见的地方**——排队、KV 传输、网关缓冲、慢客户端。没有三层观测，调优就是盲飞（[performance-playbook](/part4/performance-playbook) 的每一步都依赖它）。本章给出一套在自建机房被反复验证的开源组合。
+
+## 总体架构
+
+```text
+  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
+  │  vLLM Pod   │   │  AI 网关    │   │  Redis/L3   │   │  节点/IB    │
+  │  /metrics   │   │  /metrics   │   │  exporter   │   │  node_exp   │
+  └──────┬──────┘   └──────┬──────┘   └──────┬──────┘   └──────┬──────┘
+         └───────────────┬─┴─────────────────┴──────────────────┘
+                    ┌────▼─────────────────────────┐
+                    │  指标：Prometheus（联邦/分区）  │  ← 查询/PromQL/告警规则
+                    └────┬─────────────────────────┘
+         ┌───────────────┼────────────────┐
+         ▼               ▼                ▼
+  ┌─────────────┐ ┌──────────────┐ ┌─────────────┐
+  │ DCGM Exporter│ │ kube-state   │ │ 自研业务指标 │
+  │（GPU 级）    │ │ -metrics     │ │（业务/成本） │
+  └─────────────┘ └──────────────┘ └─────────────┘
+
+  日志：vLLM/网关/中间件 ──JSON──> Promtail ──> Loki（按 trace_id 检索）
+  追踪：网关/引擎 ──OTLP──> OTel Collector ──> Tempo（trace_id 关联指标与日志）
+```
+
+**核心设计原则：trace_id 是贯穿三层的唯一线索**。网关生成 trace_id，随请求头透传到引擎日志、KV 传输、指标 exemplar——没有它，跨层定位一次尾延迟异常要翻几个小时日志。
+
+## 第一层：指标（Prometheus + DCGM）
+
+### 采集配置
+
+```yaml
+# prometheus.yml 关键片段
+scrape_configs:
+  - job_name: vllm
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['vllm-headless:8000']
+    # 推理指标标签基数极高，只保留必要的
+    metric_relabel_configs:
+      - source_labels: [model_name]
+        target_label: model
+  - job_name: dcgm
+    static_configs:
+      - targets: ['dcgm-exporter:9400']
+  - job_name: node
+    static_configs:
+      - targets: ['node-exporter:9100']
+```
+
+DCGM Exporter 必采字段（GPU 侧真相）：
+
+```yaml
+# dcp-metrics 配置（DCGM_EXPORTER 的字段清单节选）
+DCGM_FI_PROF_GR_ENGINE_ACTIVE     # SM 活跃度：低于 30% 说明卡在等（IO/通信/CPU）
+DCGM_FI_PROF_PIPE_TENSOR_ACTIVE   # Tensor Core 活跃：prefill 的硬指标
+DCGM_FI_PROF_DRAM_ACTIVE          # 显存带宽活跃：decode 的硬指标（应为高位）
+DCGM_FI_DEV_GPU_TEMP              # 温度
+DCGM_FI_DEV_XID_ERRORS            # 致命错误：非零即隔离节点
+DCGM_FI_PROF_NVLINK_TX_BYTES      # NVLink 流量：验证 TP 是否真的在同域通信
+```
+
+### 指标域清单（按域组织，与告警一一对应）
+
+| 域 | 关键指标 | 异常含义 |
+|---|---|---|
+| 业务 | QPS、TTFT P50/P99、ITL/TPOT、每请求 token、错误率 | 用户体验直接度量 |
+| 引擎 | 运行/等待队列深度、批大小、KV 使用率、抢占次数、前缀命中率、投机接受率 | 调度健康度 |
+| GPU | SM/Tensor/Dram Active、温度、功耗、XID、ECC | 物理健康与瓶颈定位 |
+| 网络 | IB 端口计数器（错误/重传）、NVLINK 流量、TCP 重传 | rail 故障、通信瓶颈 |
+| 存储 | NVMe 利用率与延迟、Redis QPS 与内存 | KV 卸载瓶颈 |
+| 成本 | 每千 token 成本、缓存命中率、GPU-hours 按租户 | 计费与优化依据 |
+
+vLLM 自带指标已覆盖引擎域（`vllm:num_requests_running/waiting`、`vllm:gpu_cache_usage_perc`、`vllm:prefix_cache_queries/hits`、TTFT/ITL 直方图）；**生产第一件事是确认它们在采**（`curl /metrics | grep -c "^vllm:"` 应为几十条）。
+
+### 告警规则分层
+
+指标只是原料，告警规则才产生价值。三层原则（详细展开见 [alerting-oncall](/part3/alerting-oncall)）：
+
+1. **症状告警**（用户可感知，page）：TTFT P99 超 SLO 5 分钟、错误率超 1%、服务不可用；
+2. **原因告警**（ticket，不 page）：GPU 温度高、磁盘将满、单副本指标劣化但整体 SLO 正常；
+3. **抑制规则**：症状告警触发时自动抑制其下层原因告警——避免一次故障打出 50 条告警。
+
+```yaml
+# 症状告警示例（PrometheusRule）
+- alert: TTFT_P99_SLO_Violation
+  expr: |
+    histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))
+    > 2
+  for: 5m
+  labels: {severity: page}
+  annotations:
+    summary: "TTFT P99 超过 2s（{{ $labels.model }}）"
+    runbook: "https://wiki.internal/runbook/ttft-high"
+```
+
+**每条 page 级告警必须挂 runbook 链接**——凌晨被叫醒的人没有精力现场推理（[troubleshooting](/part3/troubleshooting) 的案例库就是 runbook 库）。
+
+## 第二层：日志（Loki + 结构化规范）
+
+推理日志的三大纪律：
+
+1. **JSON 结构化**：每条日志必须带 `trace_id`、`tenant_id`、`model`、`latency_ms` 字段——否则无法按租户/按请求聚合；
+2. **prompt 与输出内容禁止落盘**（默认策略）：日志里只放长度、hash、token 数——这是安全红线，见 [security-governance](/part3/security-governance)；
+3. **分级**：vLLM 默认 INFO；排障时按副本灰度到 DEBUG，**不要全集群开**（日志量差两个数量级）。
+
+```json
+{"ts":"2026-10-22T14:03:11Z","level":"INFO","trace_id":"a1b2c3","tenant_id":"team-a",
+ "model":"qwen3-32b","event":"request_done","prompt_tokens":1830,"output_tokens":412,
+ "ttft_ms":380,"total_ms":8420,"prefix_hit_tokens":1600,"status":"ok"}
+```
+
+Loki 查询示例（一次尾延迟请求的跨层定位）：
+
+```text
+{app="vllm"} |= "a1b2c3"                    # 引擎侧：该请求的调度与抢占记录
+{app="gateway"} |= "a1b2c3"                 # 网关侧：路由决策、重试、客户端断开
+{namespace="inference"} |= "straggler"      # 同时段是否有 NCCL 掉队告警
+```
+
+## 第三层：追踪（OTel + Tempo）
+
+一次 MaaS 请求的 span 结构（跨层归因的关键）：
+
+```text
+request (网关入口)
+├── auth (鉴权)
+├── route (路由决策：prefix-affinity / PD-aware / cascade)
+├── prefill (P 池，TTFT 主要来源)
+│   └── kv_load (LMCache L2/L3 读取，若有)
+├── kv_transfer (PD 分离时：NIXL/Mooncake RDMA 传输)
+└── decode (D 池，逐 token)
+    └── stream_send (SSE 扇出，受慢客户端影响)
+```
+
+落地要点：vLLM 与网关通过 OTLP exporter 上报，Collector 做尾部采样（只留慢 trace 与全部错误 trace，控制成本），Tempo 里用 trace_id 与 Loki 日志、Prometheus exemplar 互跳。
+
+## 数据保留与成本控制
+
+自建机房的可观测成本常被低估，三条控制线：
+
+| 控制点 | 做法 | 效果 |
+|---|---|---|
+| 基数 | 指标标签只留 `model/tenant/zone`，禁止把 `request_id` 放进标签 | 序列数从百万降到万级 |
+| 采样 | trace 尾部采样 1% + 全量错误；日志按副本采样 | 存储降 90% |
+| 保留 | 指标 15 天 / 日志 30 天 / trace 7 天；长期指标用 Recording Rules 预聚合 | 兼顾排障与容量复盘 |
+
+**基数是成本第一杀手**：一个把 `user_id` 写进 Prometheus 标签的团队，一个月后 Prometheus 内存会吃掉整台机器——见 [observability-data-pipeline](/part3/observability-data-pipeline)。
+
+## 常见问题
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 指标有但查不到业务数据 | vLLM `/metrics` 未纳入采集或标签被 relabel 丢掉 | 检查 scrape 与 relabel 规则 |
+| GPU 利用率 90% 但吞吐低 | 看 SM Active 而非 Utilization：前者才是活跃度 | DCGM PROF 字段 |
+| 日志爆炸磁盘满 | 全集群 DEBUG | 分级 + 采样 + 保留策略 |
+| trace 断链 | 网关未透传 trace_id 给引擎 | 网关注入 + 请求头约定 |
+| 告警风暴 | 无抑制规则 | 症状/原因分层 + 抑制 |
+## 本章小结
+
+- 三层加成本控制：指标（Prometheus 加 DCGM）、日志（分级采样保留）、追踪（网关注入 trace_id）；基数、采样、保留三招控成本。
+- 看 GPU 要看 SM Active 而非 Utilization；告警按症状与原因分层加抑制，防告警风暴。
+- 数据保留分级：指标 15 天、日志 30 天、trace 7 天，长期趋势用 Recording Rules 预聚合。
+
+## 参考资料
+
+- [observability-slo](/part3/observability-slo)：SLO 定义与错误预算
+- [observability-data-pipeline](/part3/observability-data-pipeline)：三管道分工与数据质量
+- [alerting-oncall](/part3/alerting-oncall)：告警工程与 On-call
+- Prometheus / DCGM Exporter / Loki / OTel 官方文档

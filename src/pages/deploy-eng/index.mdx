@@ -1,0 +1,64 @@
+---
+title: 部署工程篇 · 交付现场的完整技术参考
+description: Part 5 讲架构决策，本篇讲施工与运维的工程细节：版本矩阵、镜像制品、端口清单、TLS/PKI、K8s 生产配置、模型加工、RAG 三件套、备份恢复、现场诊断、文档体系——附问题反查表。
+sidebar_position: 7.1
+---
+
+# 部署工程篇 · 交付现场的完整技术参考
+
+Part 5 回答“架构怎么设计”，服务商篇回答“商务怎么运转”，本篇回答第三个问题：**施工和运维的工程细节卡住人时，翻哪里？**
+
+目标很具体：**交付私有化推理平台时遇到的任何技术问题，都能在本篇定位到解法**。为此每页都是“硬交付物”形态——端口表、镜像脚本、配置清单、剧本模板，拿到现场就能用。
+
+## 本篇解决的问题地图
+
+```text
+客户机房交给你 ──> 环境适配 ──> 制品分发 ──> 网络打通 ──> 安全加固 ──> 平台运行 ──> 持续运营
+     │                │            │            │            │            │            │
+  版本矩阵         镜像工程      端口清单     TLS/PKI     K8s 配置     模型加工    备份/诊断/文档
+```
+
+## 问题反查表（按现场遇到的现象索引）
+
+| 遇到的问题 | 读这一页 |
+|---|---|
+| 客户网络团队要“你们需要开哪些端口” | [network-and-ports](/deploy-eng/network-and-ports) —— 完整端口表 + 网络需求文档模板 |
+| 内网传不进去镜像/装不上依赖 | [container-and-artifacts](/deploy-eng/container-and-artifacts) —— 全离线物料与镜像工程 |
+| 驱动/CUDA/CANN 与引擎版本对不上，起不来 | [stack-version-matrix](/deploy-eng/stack-version-matrix) —— 全栈兼容矩阵与症状表 |
+| 客户安全要求“全链路加密/国密” | [tls-and-pki](/deploy-eng/tls-and-pki) —— 企业 CA、cert-manager、各段 TLS |
+| Pod 调度不理想/探针误杀/资源怎么给 | [k8s-gpu-production](/deploy-eng/k8s-gpu-production) —— 生产配置全解 |
+| 客户要 FP8/INT4 模型，怕掉点 | [model-artifact-pipeline](/deploy-eng/model-artifact-pipeline) —— 量化生产流水线与验收阈值 |
+| 客户要接知识库/RAG | [rag-private-infra](/deploy-eng/rag-private-infra) —— 向量库 + 文档解析 + embedding |
+| “集群挂了怎么恢复/备份做了没有” | [backup-and-dr-runbook](/deploy-eng/backup-and-dr-runbook) —— 备份分级与恢复剧本 |
+| 到客户现场 4 小时要给出诊断结论 | [on-site-tuning](/deploy-eng/on-site-tuning) —— 现场版诊断 SOP |
+| 客户要运维手册/应急预案/API 文档 | [ops-documentation](/deploy-eng/ops-documentation) —— 交付文档七件套模板 |
+| GPU 报 XID/ECC、掉卡、性能越来越慢 | [gpu-hardware-ops](/deploy-eng/gpu-hardware-ops) —— 判定表、自动隔离与 RMA |
+| RAG 答非所问、客户投诉检索质量 | [rag-retrieval-quality](/deploy-eng/rag-retrieval-quality) —— 分块/混合检索/重排/评测 |
+
+## 与其他篇的分工
+
+| 篇 | 回答 | 粒度 |
+|---|---|---|
+| Part 5（自建 Capstone） | 架构怎么设计、选什么 | 决策级 |
+| 服务商篇（第 6 章） | 单怎么接、怎么收费 | 商业级 |
+| **部署工程篇（本篇）** | **现场怎么施工、怎么排障** | 操作级 |
+| Labs | 从零学会原理 | 教学级 |
+
+使用方式：交付项目按 6.2 的六阶段推进，每个阶段遇到的具体技术问题，用上表反查落到本篇对应页；每页末尾都有“交付物清单”，做完打勾即出工。
+
+## 三条现场铁律
+
+1. **先探针后施工**：到现场第一件事是跑环境探针（6.3），本篇所有配置都以探针输出为输入——**没有环境事实的配置是猜测**；
+2. **版本以客户现状为准**：除新建环境外，一切版本选择服从客户既有栈（版本矩阵用于“评估能不能动”，不是“必须最新”）；
+3. **每个动作可回退**：本篇所有剧本都有回退步骤——交付现场没有“试试看”，只有“可回退地改”。
+
+## 交付物总览（整个交付项目结束时）
+
+- [ ] 网络需求文档（端口/带宽/DNS/TLS 终止点）
+- [ ] 制品包（镜像 + 模型 + SBOM + 校验清单）
+- [ ] 版本清单（stack manifest，含每层版本与选择理由）
+- [ ] K8s 配置仓库（Helm + 客户 overlay）
+- [ ] 模型制品（量化报告 + 验收记录）
+- [ ] RAG 组件部署与索引运维手册（如适用）
+- [ ] 备份恢复剧本 + 演练记录
+- [ ] 交付文档七件套
