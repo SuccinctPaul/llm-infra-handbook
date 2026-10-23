@@ -98,22 +98,24 @@ curl localhost:8000/v1/models
 
 ## 3. 看板（四指标最小集）
 
+指标名为 vLLM V1 下划线风格（`vllm_*`）；旧版本冒号风格（`vllm:*`）已废弃，全书统一用 V1 命名，两套不可混用。
+
 ```json
 {
   "title": "推理服务最小看板",
   "panels": [
     {"title": "QPS / 在途 / 排队", "type": "timeseries",
-     "targets": [{"expr": "rate(vllm:request_success_total[1m])"},
-                 {"expr": "vllm:num_requests_running"},
-                 {"expr": "vllm:num_requests_waiting"}]},
+     "targets": [{"expr": "rate(vllm_request_success_total[1m])"},
+                 {"expr": "vllm_num_requests_running"},
+                 {"expr": "vllm_num_requests_waiting"}]},
     {"title": "TTFT P50/P99", "type": "timeseries",
-     "targets": [{"expr": "histogram_quantile(0.5, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"},
-                 {"expr": "histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"}]},
+     "targets": [{"expr": "histogram_quantile(0.5, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le))"},
+                 {"expr": "histogram_quantile(0.99, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le))"}]},
     {"title": "ITL P50/P99", "type": "timeseries",
-     "targets": [{"expr": "histogram_quantile(0.9, sum(rate(vllm:time_per_output_token_seconds_bucket[5m])) by (le))"}]},
+     "targets": [{"expr": "histogram_quantile(0.9, sum(rate(vllm_time_per_output_token_seconds_bucket[5m])) by (le))"}]},
     {"title": "KV 使用率 / 抢占率", "type": "timeseries",
-     "targets": [{"expr": "vllm:gpu_cache_usage_perc"},
-                 {"expr": "rate(vllm:num_preemptions_total[5m])"}]}
+     "targets": [{"expr": "vllm_gpu_cache_usage_perc"},
+                 {"expr": "rate(vllm_num_preemptions_total[5m])"}]}
   ]
 }
 ```

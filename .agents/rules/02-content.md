@@ -82,7 +82,7 @@ vllm serve model --tensor-parallel-size 8 --enable-prefix-caching --max-num-seqs
 
 ## 6. 空话黑名单
 
-以下表达一律删除（校验器 CT-004 会命中）：
+以下表达一律删除（校验器 TXT-001 会命中）：
 
 ```text
 众所周知 / 需要注意的是 / 显而易见 / 不难看出 / 不言而喻
@@ -92,7 +92,7 @@ vllm serve model --tensor-parallel-size 8 --enable-prefix-caching --max-num-seqs
 
 ---
 
-## 7. 中文排版（详见 rules/04-format-mdx.md）
+## 7. 中文排版（详见 .agents/rules/04-format-mdx.md）
 
 - 中文与英文/数字之间留**一个空格**：`GPU 数量`、`第 3 章`、`16 GB 显存`。
 - 中文语境用全角标点；括号、破折号用全角（`（`、`——`）。

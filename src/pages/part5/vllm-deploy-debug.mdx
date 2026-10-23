@@ -6,7 +6,9 @@ sidebar_position: 5.4
 
 # 5.3 vLLM 部署与调试：从单卡到多卡
 
-引擎层的所有优化（Part 2）都要通过"正确部署"才能兑现。部署错误不会报错，只会**让你的优化全部不生效**——本章把这些隐性陷阱逐个点名。所有命令以 vLLM V1 引擎（v0.11 之后 V0 已移除，见 [社区案例](/part4/community-cases-vllm)）为例，版本敏感参数以 `vllm --help` 与官方文档为准。
+引擎层的所有优化（Part 2）都要通过"正确部署"才能兑现。部署错误不会报错，只会**让你的优化全部不生效**——本章把这些隐性陷阱逐个点名。所有命令以 vLLM V1 引擎（v0.11 之后 V0 已移除，见 [社区案例](/part4/community-cases-vllm)）为例，版本敏感参数以 `vllm --help` 为准（以官方文档为准）。
+
+> 口径说明：本页数字为生产实测经验值与回归流程示例，如 5 % 灰度流量与 24 小时对照为升级纪律起点而非测量结论；性能基线以实际压测为准，落地前按第 5.5 章压测方法自测校准。
 
 ## 单卡部署：从 docker 到 systemd
 
@@ -103,9 +105,9 @@ docker run --network host --gpus all --ipc=host \
   -v /data/models:/models:ro \
   vllm/vllm-openai:latest \
   --model /models/DeepSeek-R1 \
-  --tensor-parallel-size 16 \        # 跨 2 台 8 卡机（16 卡在 2 个 NVLink 域内）
+  --tensor-parallel-size 8 \        # TP 组必须在同一 NVLink 域（单机 8 卡），TP 不跨机
   --distributed-executor-backend ray \
-  --pipeline-parallel-size 2          # PP=2 按层切分，减少跨机 TP 通信
+  --pipeline-parallel-size 2          # PP=2 跨机按层切分（或改 DP 做数据并行）
 ```
 
 多机通信调优环境变量（**这一组变量决定了多卡性能的上限**）：

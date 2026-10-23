@@ -1,7 +1,7 @@
 # Harness 说明书
 
 > 面向**人**：想知道"这个仓库靠什么保证质量"时读这一页。
-> 面向 **agent**：先读根目录 `AGENTS.md`，再按需读 `rules/` 与 `skills/`。
+> 面向 **agent**：先读根目录 `AGENTS.md`，再按需读 `.agents/rules/` 与 `.agents/skills/`。
 
 ## 一句话
 
@@ -9,8 +9,8 @@
 
 | 层 | 回答 | 位置 | 谁执行 |
 |---|---|---|---|
-| **rules** | 必须遵守什么 | `rules/*.md` | 人和 agent 都要读 |
-| **skills** | 怎么做完一件事 | `skills/*/SKILL.md` | agent 按需加载 |
+| **rules** | 必须遵守什么 | `.agents/rules/*.md` | 人和 agent 都要读 |
+| **skills** | 怎么做完一件事 | `.agents/skills/*/SKILL.md` | agent 按需加载 |
 | **scripts** | 怎么机械验证 / 生成 | `scripts/*.mjs` | 机器跑 |
 
 ## 目录
@@ -18,16 +18,17 @@
 ```text
 llm-infra-handbook/
 ├── AGENTS.md               # 唯一入口：地图 + 硬约束 + 流程 + skills 索引
-├── rules/                  # 约束（常驻）
-│   ├── 01-architecture.md   #   信息架构：归属、类型、骨架、命名、导航编号
-│   ├── 02-content.md       #   表达：语气、可扫读、可验证结果、空话黑名单
-│   ├── 03-sources.md       #   数据来源：分级、引用、口径、单一事实来源
-│   ├── 04-format-mdx.md    #   格式：frontmatter、MDX 安全、链接锚点、排版
-│   └── 05-validation.md    #   校验：规则 ID 表 + 提交前人工清单
-├── skills/                 # 流程（按需加载，Agent Skills 标准格式）
-│   ├── write-page/SKILL.md
-│   ├── review-page/SKILL.md
-│   └── fact-check/SKILL.md
+├── .agents/                  # agent 约束与流程（本仓库唯一正本）
+│   ├── rules/               #   约束（常驻，opencode.jsonc → instructions 自动加载）
+│   │   ├── 01-architecture.md   #   信息架构：归属、类型、骨架、命名、导航编号
+│   │   ├── 02-content.md       #   表达：语气、可扫读、可验证结果、空话黑名单
+│   │   ├── 03-sources.md       #   数据来源：分级、引用、口径、单一事实来源
+│   │   ├── 04-format-mdx.md    #   格式：frontmatter、MDX 安全、链接锚点、排版
+│   │   └── 05-validation.md    #   校验：规则 ID 表 + 提交前人工清单
+│   └── skills/              #   流程（按需加载，Agent Skills 标准格式，opencode.jsonc → skills 声明）
+│       ├── write-page/SKILL.md
+│       ├── review-page/SKILL.md
+│       └── fact-check/SKILL.md
 ├── scripts/                # 执行（零依赖 Node ≥18）
 │   ├── validate.mjs        #   主校验器：23 条规则，分级，error 阻断
 │   ├── new-page.mjs        #   页面脚手架 + 自动登记侧边栏
@@ -54,7 +55,7 @@ node scripts/stats.mjs                # 站点统计
 
 ## 校验规则一览
 
-23 条规则，5 组。完整说明见 `rules/05-validation.md`。
+46 条规则，6 组。完整说明见 `.agents/rules/05-validation.md`。
 
 | 组 | 覆盖 |
 |---|---|
@@ -69,30 +70,31 @@ node scripts/stats.mjs                # 站点统计
 **配置**：级别、阈值、忽略项、页面类型 profile 全在 `harness.config.json`；
 改规则先想清楚是**页面缺内容**还是**规则定错了**。
 
-## Skills 为什么放在根目录
+## Skills 与 rules 为什么放在 `.agents/`
 
-`skills/<id>/SKILL.md` 用的是 [Agent Skills](https://agentskills.io) 开放标准（frontmatter `name` / `description` + Markdown 正文），
-**不绑任何工具目录**：
+`.agents/skills/<id>/SKILL.md` 用的是 [Agent Skills](https://agentskills.io) 开放标准（frontmatter `name` / `description` + Markdown 正文），
+`.agents/rules/*.md` 通过 `opencode.jsonc` 的 `instructions` 常驻加载：
 
-| 工具 | 自动发现 | 说明 |
-|---|---|---|
-| OpenCode / Claude Code / Codex / Cursor… | 视工具而定 | 都读根 `AGENTS.md`，由其中的索引表指向 `skills/` |
-
-想让某个工具**原生自动发现**（按 description 自动加载），加薄壳即可，不必改 skill 内容：
-
-```text
-.claude/skills/write-page/SKILL.md   # 3 行：frontmatter + "正文见 ../../skills/write-page/SKILL.md"
-opencode.jsonc                        # "skills": ["./skills"]
+```jsonc
+// opencode.jsonc
+{
+  "instructions": [".agents/rules/*.md"],
+  "skills": [".agents/skills"]
+}
 ```
+
+`.agents/skills` 经 `skills` 字段显式声明，OpenCode 按 `description` 按需加载；
+根 `AGENTS.md` 的索引表指向 `.agents/skills/`，其他工具（Claude Code / Codex / Cursor）同样可读。
+本仓库只有一份正本，不放薄壳，不做多目录同步。
 
 ## 与既有内容的关系
 
-- `rules/` 的规则来自本书的既有实践（页面骨架、引用惯例、版本标注口径）与 `~/ai/prompts-and-skills` 的 reth.rs 标准清单。
+- `.agents/rules/` 的规则来自本书的既有实践（页面骨架、引用惯例、版本标注口径）。
 - 校验器在现有 64 页上的首跑结果：**0 error / 19 warn**，其中 19 条全部是真实问题，已在落地时逐条修复（标题不一致、缺章节、缺版本标注、`sidebar_position` 与侧边栏顺序不一致）。
 - 仓库目前**没有 CI**，校验靠本地执行；接入 CI 只需在 `npm run check` 之上加一步。
 
 ## 演进约定
 
-- 加规则：在 `scripts/validate.mjs` 实现 → 在 `DEFAULT_SEVERITY` 定级别 → 在 `rules/05-validation.md` 补一行 → 跑全量确认无误报。
-- 加 skill：新建 `skills/<id>/SKILL.md` → 在 `AGENTS.md` 的索引表加一行。
+- 加规则：在 `scripts/lib/rules.mjs` 实现 → 在底部 RULES 注册 → 在 `.agents/rules/catalog.json` 加条目 → 在 `scripts/selftest.mjs` 加用例 → 在 `.agents/rules/05-validation.md` 补一行 → 跑全量确认无误报。
+- 加 skill：新建 `.agents/skills/<id>/SKILL.md` → 在 `AGENTS.md` 的索引表加一行。
 - 改规则先想清楚是**页面缺内容**还是**规则定错了**。

@@ -34,6 +34,9 @@ sidebar_position: 3.24
 ## 3. Burn Rate 多窗口（错误预算）
 
 ```yaml
+# 前提：slo="met" 标签由网关按请求打出（TTFT≤目标 AND ITL≤目标 AND 格式合法三条件同时满足），
+# 经 access log / OTel spanmetrics 聚合成 request_success_total{slo="met|violated",...}。
+# 若网关尚未打该标签，先用三路 burn 代替（TTFT P99 / ITL P90 / 成功率各一条），不要对着不存在的标签配告警。
 # 14.4 倍 burn rate（1 小时窗口）+ 6 倍（6 小时窗口）→ page
 - alert: ErrorBudgetBurnFast
   expr: |
@@ -56,12 +59,12 @@ sidebar_position: 3.24
 |---|---|---|---|
 | SLO burn | 见上 | page | [SLO 设计](/part3/slo-design) |
 | TTFT P99 破线 | 持续 10m | page | 案例 1 |
-| 抢占风暴 | `rate(num_preemptions_total[5m]) > 1` | page | 案例 3 |
+| 抢占风暴 | 5m 内被抢占请求占比 > 1%（> 5% 才 page；`>0` 只适合 ticket） | ticket | 案例 3 |
 | 错误率 | 5xx > 1% 持续 5m | page | 案例库 |
 | 缓存命中骤降 | < 30% 持续 15m | ticket | 案例 4 |
 | 队列深度 | waiting > 阈值 × 2 | ticket | 扩容 |
 | KV 使用率 | > 95% 持续 10m | ticket | 容量 |
-| 掉卡/Xid | Xid 错误出现 | page | 案例 8 |
+| 掉卡/Xid | Xid ∈ `48,79,95` → page；throttle/ECC 可纠正增长 → ticket；其余记录+趋势（以 NVIDIA 官方文档为准） | 分级 | 案例 8 |
 | 冷启动超时 | ready 时间 > 预算 | ticket | 第 2.11 篇 |
 | 存储不可用 | Redis 探测失败 | ticket | 降级路径 |
 

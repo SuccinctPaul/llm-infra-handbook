@@ -1,12 +1,46 @@
 ---
 title: 5.10 多租户上下文管理：KV、会话与缓存污染
-description: 上下文是多租户环境里最贵的共享状态：prefix cache 的跨租户碰撞风险、KV 卸载的租户归属、会话粘性与断线重建、上下文三级预算与长上下文公平性。
+description: 多租户三层隔离、配额模型、亲和路由、缓存键规范与污染防护：KV、会话与缓存污染的决策与工程做法。
 sidebar_position: 5.11
 ---
 
 # 5.10 多租户上下文管理：KV、会话与缓存污染
 
-"上下文"在推理平台里有三个层次，管理难度递增：**KV Cache（计算状态）→ 会话（路由状态）→ 业务上下文（数据）**。多租户环境下，前两者的共享与隔离直接决定安全边界和成本结构——本章处理两个高频事故源：缓存污染与粘性失效。
+> 多租户不是"多个 API Key"，而是三件事同时成立：配额可执行、故障可隔离、账单可归因。再加上多轮对话的上下文管理：亲和路由做对了，缓存命中率翻倍；做错了，租户之间互相污染。
+
+> 分工：租户配额 tier 与总体蓝图见 [5.9 多租户管理](/part5/multi-tenant)；公平性算法见[延伸 · 多租户调度公平性算法](/part3/multi-tenant-scheduling)；计量账本见[延伸 · 计量、计费与多租户账本](/part3/metering-billing)；服务商多客户视角见 [6.6 多客户运营](/delivery/provider-multi-tenant)。本章是隔离、配额、路由、缓存键与污染防护的完整做法。
+
+## 租户的三层隔离：身份、容量、数据
+
+| 层 | 内容 | 最小实现 | 反模式 |
+|---|---|---|---|
+| 身份隔离 | 认证、鉴权、审计 | API Key + 租户 ID 全链路透传（含缓存键） | 网关鉴权了，缓存层裸奔（KV 服务端无认证先例） |
+| 容量隔离 | 配额、限流、公平调度 | 按 token 的配额 + 队列权重 + 早拒绝 | 只限请求数不限 token：长上下文租户吃掉整池 |
+| 数据隔离 | 缓存键命名空间、日志脱敏、残留清理 | 缓存键强制带租户维度；KV 卸载加密/清理 | 跨租户读到对方 KV（多起静默污染案例） |
+
+身份是 2、3 的前提：租户 ID 必须从网关一路透传到缓存键，否则容量与数据隔离都是空话。
+
+## 配额模型：按 token，不按请求
+
+```text
+租户配额 = TPM（每分钟 token）+ RPM（每分钟请求）+ 并发上限，三者缺一不可
+- TPM 防长上下文吞噬；RPM 防小请求风暴；并发上限防排队传染
+- 突发桶按 P99 突发量标定，不要拍一个整数
+- 超限返回 429 + Retry-After；网关排队等超时等于把过载传染给全池
+```
+
+超售（oversubscribe）是允许的，但必须是显式的：承诺配额总和可以大于容量，前提是有优先级与抢占规则（高优可抢占低优的队列位置），且低优租户的 SLO 在合同里写清楚。见[延伸 · 容量规划方法论](/part3/capacity-planning)的分层容量。
+
+**配额标定（数字为方法演示）。** 租户画像 50 QPS，ISL P99 2000，OSL P99 500：
+
+```text
+TPM 需求 = 50 × (2000 + 500) × 60 = 750 万 token/分钟
+突发按 P99 的 2 倍取桶容量；超限 429 + Retry-After
+```
+
+## 公平调度：队列里也要讲道理
+
+引擎内多租户共享同一调度器时，先到先得等于"大租户饿死小租户"。生产验证过的公平机制（[多租户调度公平性算法](/part3/multi-tenant-scheduling)）：按租户权重的公平排队、底线份额保证、长请求防饥饿。集群层面 Volcano 的队列 `deserved` 与 Kueue 的借用配额是同一思想的不同实现（[专题 · GPU 集群资源管理与调度](/part4/gpu-resource-management)）。验收标准：单租户突发时，其他租户的 P99 抖动有界。
 
 ## 上下文的三个层次
 
@@ -16,26 +50,19 @@ sidebar_position: 5.11
 | 会话 | 请求间的路由亲和关系 | 路由状态 | 重建会话：缓存 miss + 首字延迟 |
 | 业务上下文 | 对话历史、工具结果 | 业务数据（平台不存） | 用户体验断裂 |
 
-## prefix cache 的跨租户风险：键设计是第一道防线
+## 亲和路由与会话管理
 
-前缀缓存的命中判据是**前缀 hash 匹配**。生产环境的真实风险不是 hash 碰撞（密码学上可忽略），而是：
+多轮对话、Agent 循环、RAG 模板都有巨大的共享前缀。路由分层：
 
-1. **公共前缀的意外共享**：多个租户使用相同的系统提示模板（如同一个开源 chat template），他们的前缀天然相同——这本身不是泄露（内容公开），但**计费与归属会错乱**：租户 B 命中租户 A 写入的缓存，省下的算力算谁的？
-2. **缓存键未绑版本**：模型升级/量化策略变更后，旧的 KV 与新权重不匹配——命中旧 KV = 静默质量事故（[kv-compression-and-eviction](/part1/kv-compression-and-eviction) 的三大一致性陷阱之一）；
-3. **KV 卸载后的数据残留**：卸载到 Redis/NVMe 的 KV 是**用户 prompt 的数学副本**——严格说属于用户数据，租户隔离、TTL 清理、加密传输缺一不可（[security-governance](/part3/security-governance) 反复强调的易漏点）。
+| 层级 | 粘什么 | 代价 |
+|---|---|---|
+| 会话粘实例 | 同一 conversation_id 固定实例 | 实例故障时整会话重建（可接受，低频） |
+| 租户粘机房 | 同一租户固定机房/池 | 故障迁移以租户为单位整片走（见容灾页） |
+| 模型粘池 | 同一模型固定池 | 换模型即换池，缓存键天然隔离 |
 
-**键设计规范**（生产强制）：
+亲和与负载均衡的冲突用"有界亲和"解决：亲和目标实例过载超过阈值即打散，宁可丢命中不丢 SLO。路由决策必须进日志，否则命中率掉了无从归因。
 
-```text
-cache_key = hash(model_version + precision_policy + tenant_id + prefix_tokens)
-                  ── 版本维度防错位      ── 归属维度防串账
-```
-
-注意 `tenant_id` 进键的代价：跨租户共享公共模板的命中没了。折中：**公开模板用 `tenant_id="public"` 的共享键（内容本来就公开），私有内容用租户键**——模板本身由平台维护白名单，租户不能自定义"public"。
-
-## 会话管理：粘性、失效与重建
-
-Agent 类场景（[agentic-rl-inference](/part4/agentic-rl-inference)）会话长达几分钟到几小时，粘性路由的收益（缓存命中）与代价（故障切换重建）必须一起算：
+Agent 类长会话（[agentic-rl-inference](/part4/agentic-rl-inference)）的策略对比：
 
 | 策略 | 命中率 | 故障切换代价 | 适用 |
 |---|---|---|---|
@@ -46,9 +73,31 @@ Agent 类场景（[agentic-rl-inference](/part4/agentic-rl-inference)）会话�
 
 **工程建议：默认 prefix 亲和，不要一上来就粘性**——亲和只要求"相同前缀去同一副本"，不需要"相同会话去同一副本"，故障切换时代价小一个量级。真正需要粘性的场景，配合**上下文三级预算**（见下）控制重建成本。
 
+## 缓存键设计：把租户与版本钉死在键里
+
+前缀缓存的命中判据是**前缀 hash 匹配**。生产环境的真实风险不是 hash 碰撞（密码学上可忽略），而是：
+
+1. **公共前缀的意外共享**：多个租户使用相同的系统提示模板（如同一个开源 chat template），他们的前缀天然相同——这本身不是泄露（内容公开），但**计费与归属会错乱**：租户 B 命中租户 A 写入的缓存，省下的算力算谁的？
+2. **缓存键未绑版本**：模型升级/量化策略变更后，旧的 KV 与新权重不匹配——命中旧 KV = 静默质量事故（[kv-compression-and-eviction](/part1/kv-compression-and-eviction) 的三大一致性陷阱之一）；
+3. **KV 卸载后的数据残留**：卸载到 Redis/NVMe 的 KV 是**用户 prompt 的数学副本**——严格说属于用户数据，租户隔离、TTL 清理、加密传输缺一不可（[security-governance](/part3/security-governance) 反复强调的易漏点）。
+
+**键设计规范**（生产强制，字段顺序固定，分隔符固定）：
+
+```text
+<tenant>:<model>@<weight-rev>:<quant>:<page_size>:<prefix-hash>
+- 缺租户维度 → 跨租户污染（读到别人的答案、错误的事实）
+- 缺版本向量 → 权重/量化/tokenizer 更新后读到旧 KV（静默错误）
+- 缺布局标签 → page_size、KV 精度变化后索引错位
+- 动态内容（时间戳、请求 ID、随机种子）绝不能进前缀 → 否则命中率恒为零
+```
+
+注意 `tenant_id` 进键的代价：跨租户共享公共模板的命中没了。折中：**公开模板用 `tenant_id="public"` 的共享键（内容本来就公开），私有内容用租户键**——模板本身由平台维护白名单，租户不能自定义"public"。
+
+三条铁律：任何绕过 lookup 的请求也不得 insert（不对称即投毒）；任何写失败的键必须原子撤回（失败写可见即污染）；prompt 里的时间戳类动态内容后置或外置（见[延伸 · Prompt 缓存语义与计费](/part3/prompt-cache-semantics)）。
+
 ## 上下文三级预算
 
-每个请求的上下文是稀缺资源，按租户和场景分级（与 capstone 一致的做法，见 [capstone-agentic-stack](/labs/capstone-agentic-stack)）：
+每个请求的上下文是稀缺资源，按租户和场景分级：
 
 ```text
 总上下文预算（max_context_tokens，租户级上限）
@@ -61,12 +110,32 @@ Agent 类场景（[agentic-rl-inference](/part4/agentic-rl-inference)）会话�
 
 ## 长上下文租户的公平性
 
-长上下文是"合法但昂贵"的负载：128k 上下文的请求，KV 占用是 8k 请求的 16 倍，prefill 计算量是 256 倍（O(n²)）。公平性设计：
+长上下文是"合法但昂贵"的负载：128k 上下文的请求，KV 占用是 8k 请求的 16 倍，prefill 计算量是 256 倍（注意力 O(n²)）。公平性设计：
 
 1. **上下文上限按 tier 分级**：free 8k / pro 64k / enterprise 256k——写入配额（[multi-tenant](/part5/multi-tenant)）；
 2. **KV 池按租户分区**：长上下文租户的分区更大，但打满只影响自己；
 3. **排队优先级与上下文长度挂钩**：长请求让出队头（否则一批长请求能让后续所有请求的 TTFT 雪崩——[scheduler-deep-dive](/part2/scheduler-deep-dive) 的饥饿问题）；
 4. **计费按 prompt token 线性计价 + 缓存命中折扣**：让租户自己看见长上下文的价格（[prompt-cache-semantics](/part3/prompt-cache-semantics)）。
+
+## 计费归因：共享前缀算谁的
+
+命中缓存的 token 按折扣价（cached_tokens 单独计价）、共享前缀的归属按"客户实际获得的服务"而非"平台消耗的算力"、幂等去重防止重试 double-count。口径一旦对外承诺极难更改，上线前冻结三价（输入价、输出价、缓存命中价）与归属规则。
+
+## 安全与合规：KV 是数据，不是缓存
+
+KV 卸载到磁盘/远端后，prompt 内容以张量形态躺在存储里：数据残留（淘汰后未清理）、跨租户读、跨境传输是三个合规风险。对应措施：卸载加密、租户级密钥、淘汰即清理、审计日志。语义缓存（近似匹配）还有一类特有风险：缓存碰撞攻击（精心构造的 prompt 命中别人的缓存条目），上线前做对抗评估（[延伸 · 语义缓存](/part3/semantic-caching)、[安全与合规治理](/part3/security-governance)）。
+
+## 配置与命令参考
+
+```bash
+# 租户透传冒烟（header 名以网关文档为准）
+curl -s http://<gateway>/v1/chat/completions -H "Authorization: Bearer <tenant-key>" -d '{...}' > /dev/null
+# 应看到：网关日志、引擎日志、缓存键前缀出现同一租户 ID；任一层缺失即修透传
+
+# 命中率分租户观测（指标名以部署版本为准）
+# 应看到：分租户命中率曲线；某租户恒为零 → 查其 prompt 动态内容或路由打散
+# 某租户命中率异常高于理论上限 → 查跨租户键污染，立即隔离
+```
 
 ## 常见问题
 
@@ -78,15 +147,22 @@ Agent 类场景（[agentic-rl-inference](/part4/agentic-rl-inference)）会话�
 | 长上下文租户打满 KV 池 | 无上下文上限/分区 | tier 分级上限 + KV 分区 |
 | 输入占满无法输出 | 未预留输出 token | 网关校验输入+输出总和 |
 | KV 卸载引发数据合规质疑 | 卸载副本无 TTL/加密/归属 | 卸载策略纳入安全审查（security-governance） |
+| 某租户命中率恒为零 | prompt 含动态内容或路由打散 | 动态内容后置/外置；查路由日志 |
+| 某租户命中率异常高于理论上限 | 跨租户键污染 | 立即隔离，查键的租户维度 |
+| 权重更新后全量 miss | 版本维度生效的正常现象 | 确认新版本命中回升即可 |
+
 ## 本章小结
 
-- 上下文分三层：会话亲和、租户分区、全局淘汰；prefix 亲和优先，粘性目标消失配上下文续传。
-- 缓存键是跨租户第一道防线：绑定版本、租户与精度，发布即清；动态内容禁入前缀。
-- 长上下文要配额化：tier 分级上限、KV 按租户分区、排队优先级与长度挂钩；KV 卸载纳入安全审查。
+- 配额按 token 不按请求（TPM + RPM + 并发）；超售必须显式加优先级并写进合同；公平调度保证单租户突发不饿死他人。
+- 上下文管理用有界亲和路由（会话粘实例、租户粘机房），默认 prefix 亲和；缓存键钉死租户、版本、hash、布局四维。
+- 动态内容禁入前缀；不对称 lookup/insert 即投毒；写失败键原子撤回；cached_tokens 单独计价，三价上线前冻结。
+- KV 是数据：卸载加密、淘汰清理；语义缓存上线前做对抗评估。
 
 ## 参考资料
 
+- [SGLang #27472：embeddings 污染 radix 缓存](https://github.com/sgl-project/sglang/issues/27472)
+- [SGLang #8726：投机解码与 radix 缓存互扰](https://github.com/sgl-project/sglang/issues/8726)
+- [LMCache #5507：跨租户无认证读写](https://github.com/LMCache/LMCache/issues/5507)｜[LMCache #4385：磁盘层跨请求污染](https://github.com/LMCache/LMCache/issues/4385)
+- [延伸 · 多租户调度公平性算法](/part3/multi-tenant-scheduling)｜[延伸 · 计量、计费与多租户账本](/part3/metering-billing)
+- [延伸 · Prompt 缓存语义与计费](/part3/prompt-cache-semantics)｜[延伸 · 故障排查案例库](/part3/troubleshooting)
 - [kv-compression-and-eviction](/part1/kv-compression-and-eviction)：一致性三陷阱
-- [prompt-cache-semantics](/part3/prompt-cache-semantics)：缓存语义与计费
-- [multi-tenant-scheduling](/part3/multi-tenant-scheduling)：公平性算法
-- [security-governance](/part3/security-governance)：KV 卸载的数据残留风险

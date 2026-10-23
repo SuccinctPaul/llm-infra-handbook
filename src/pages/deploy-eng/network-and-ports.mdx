@@ -18,7 +18,7 @@ sidebar_position: 7.4
 | AI 网关 | Prefill/Decode 池 | 8000/tcp | OpenAI 兼容 API | 必需 |
 | 网关 | Redis | 6379/tcp | 限流/语义缓存 | 按方案 |
 | **K8s 控制面** | 全部节点 | 6443/tcp | API server | K8s 环境 |
-| 节点间（ray） | ray head | 6379/tcp | ray GCS | 多机必需 |
+| 节点间（ray） | ray head | 6379/tcp（默认；见下注 4） | ray GCS | 多机必需 |
 | 节点间（ray） | ray worker 段 | 10001-19999/tcp | ray 动态端口 | 多机必需 |
 | 节点间（NCCL/TP/EP） | 全部 GPU 节点 | 通信段/IB | NCCL/DeepEP | 多卡多机 |
 | 引擎节点 | 监控 | 9090/3000/3100/3200 | Prometheus/Grafana/Loki/Tempo | 可观测 |
@@ -28,11 +28,12 @@ sidebar_position: 7.4
 | 运维 | 节点 | 22/tcp | 运维通道（建议跳板机） | 按客户策略 |
 | 模型分发 | NFS/对象存储 | 2049/443 | 权重访问 | 按方案 |
 
-三个必须向网络团队强调的点：
+四个必须向网络团队强调的点：
 
 1. **ray 动态端口段要整段开**（10001-19999），不能逐个开——ray 按需分配，逐个开等于没开；
 2. **IB/RoCE 不走 TCP 防火墙**，但需要：网络团队配置好子网/GID/分区（PKey），并在 RDMA 网卡驱动上放行——这是“不开端口但要在设备层放权”；
 3. **SSE 长连接需要 LB 的空闲超时大于最长生成时间**（默认 60s 会切断长回答）——这是最容易被漏的一条。
+4. **ray GCS 默认 6379 与 Redis 默认 6379 冲突**：同机或同网段混部时必须改一端（`ray start --port=<其它>` 或 Redis 换端口），否则后起的服务抢不到端口。
 
 ## 带宽估算（给网络团队的容量依据）
 
@@ -46,9 +47,9 @@ sidebar_position: 7.4
 KV 传输带宽的算法（写进文档，网络团队会问）：
 
 ```text
-KV 传输带宽 ≈ 并发 prefill 数 × 每 token KV 大小 × prefill token 吞吐
+KV 传输带宽 ≈ 聚合 prefill token 吞吐(token/s) × 每 token KV 字节
 例：MLA 模型每 token KV ≈ 70KB（DeepSeek 级压缩后）
-    8 并发 prefill × 70KB × 5000 tok/s ≈ 2.8 GB/s  → 需要 25GbE 以上专线或 IB
+    8 并发 × 5000 tok/s/个 × 70KB ≈ 2.8 GB/s  → 需要 25GbE 以上专线或 IB
 ```
 
 这个数字决定了 PD 分离是“同机跨池”还是“跨机柜”——架构上要在方案阶段就算（[pd-disaggregation](/part2/pd-disaggregation)）。

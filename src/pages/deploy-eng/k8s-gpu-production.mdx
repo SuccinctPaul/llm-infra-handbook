@@ -6,7 +6,9 @@ sidebar_position: 7.6
 
 # 7.5 K8s GPU 生产配置全解
 
-[实验 12](/labs/deploy-production-maas) 给了可跑的清单，本章讲**每个配置项为什么这么配**——交付现场客户平台团队会挑战每一个决定，你需要能答上“依据是什么”。所有字段以 K8s 与引擎当前版本文档为准。
+[实验 12](/labs/deploy-production-maas) 给了可跑的清单，本章讲**每个配置项为什么这么配**——交付现场客户平台团队会挑战每一个决定，你需要能答上“依据是什么”。字段语义与默认值随版本变化，配置时以官方文档为准。
+
+> 口径说明：本页的 1.7× 引自社区 V1 案例记录，10–20% 为跨 NUMA 场景的经验区间，均为交付基线快照；现场以实测为准。
 
 ## Helm values 结构化：模板 + 客户 overlay
 
@@ -82,13 +84,13 @@ readinessProbe:    # 负责"能不能接流量"——灵敏，失败即摘除
   httpGet: {path: /health, port: 8000}
   periodSeconds: 5
   failureThreshold: 3         # 15 秒摘除
-livenessProbe:     # 负责"要不要重启"——迟钝，宁可慢不可错杀
-  httpGet: {path: /health, port: 8000}
+livenessProbe:     # 负责"要不要重启"——迟钝，宁可慢不可错杀；信号源必须穿透引擎主循环
+  httpGet: {path: /health, port: 8000}   # 前提：所用版本 /health 已是深检查（往返 ping）；浅检查版本（EngineCore 死后仍 200，见 community-cases-vllm #19849）必须换深端点，否则探针全绿、请求全 hang
   periodSeconds: 15
   failureThreshold: 6         # 90 秒才重启
 ```
 
-设计逻辑：**加载期失败交给 startup（不触发重启），服务期失败交给 readiness（摘流量），真死透才交给 liveness（重启）**。三者混用（全用同一个阈值）是“模型加载中被重启 / 假死时流量打进黑洞”两类事故的根源。
+设计逻辑：**加载期失败交给 startup（不触发重启），服务期失败交给 readiness（摘流量），真死透才交给 liveness（重启）**。三者混用（全用同一个阈值）是“模型加载中被重启 / 假死时流量打进黑洞”两类事故的根源。readiness 只摘流量不重启——"假死检测→重启"是 liveness 的职责，不要标反。
 
 ## topology keys：让调度器懂硬件
 

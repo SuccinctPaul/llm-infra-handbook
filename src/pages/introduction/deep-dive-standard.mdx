@@ -43,7 +43,7 @@ sidebar_position: 4
 | 多模态推理 | [multimodal-serving](/part3/multimodal-serving) | encoder cache 命中 | [multimodal-kernels](/part2/multimodal-kernels) | EPD 三分离 | 预处理陷阱 | [vLLM 故障库](/part4/community-cases-vllm) |
 | 网关与智能路由 | [gateway-routing-tenancy](/part3/gateway-routing-tenancy) | 路由决策日志 | [ai-gateway-selection](/part4/ai-gateway-selection) | 四级路由选型 | SSE 缓冲 | [平台故障库](/part4/community-cases-platform) |
 | 弹性与冷启动 | [scheduling-autoscaling](/part3/scheduling-autoscaling) | 扩缩指标 | [checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading) | 冷启动预算 | 加载抖动 | — |
-| 多租户与隔离 | [multi-tenant-scheduling](/part3/multi-tenant-scheduling) | 配额指标 | [multitenant-context](/part4/multitenant-context) | DRF/底线份额 | noisy neighbor | [跨租户污染](/part4/community-cases-cache) |
+| 多租户与隔离 | [multi-tenant-scheduling](/part3/multi-tenant-scheduling) | 配额指标 | [multi-tenant-context](/part5/multi-tenant-context) | DRF/底线份额 | noisy neighbor | [跨租户污染](/part4/community-cases-cache) |
 | 可观测体系 | [observability-slo](/part3/observability-slo) | 指标/日志/追踪 | [observability-platform](/part4/observability-platform) | 症状/原因分层 | 基数爆炸 | [平台故障库](/part4/community-cases-platform) |
 | 成本工程 | [cost-optimization](/part3/cost-optimization) | 每 token 成本账 | [lmcache-cost-engineering](/part4/lmcache-cost-engineering) | 缓存即计费 | 命中率虚高 | [KV 传输故障库](/part4/community-cases-cache) |
 | 高可用/容灾 | [reliability-and-failover](/part3/reliability-and-failover) | 故障矩阵 | [ha-dr-multiactive](/part4/ha-dr-multiactive) | 多活分级 | 脑裂/缓存错位 | [平台故障库](/part4/community-cases-platform) |
@@ -75,7 +75,7 @@ part4 落地链按从机房到 Goodput 的依赖顺序读（每页头部有"分�
 | 6. 容灾 | [延伸 · 高可用、容灾与多活设计](/part4/ha-dr-multiactive) | 故障分级、演练清单 |
 | 7. 网关 | [专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection) | 选型、SSE 坑、错误透传 |
 | 8. 缓存降本 | [专题 · LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering) | 盈亏点、九条红线、salt 验收 |
-| 9. 租户 | [专题 · 多租户与上下文管理](/part4/multitenant-context) | 隔离、配额、缓存键 |
+| 9. 租户 | [5.10 多租户上下文管理](/part5/multi-tenant-context) | 隔离、配额、缓存键 |
 | 10. 多模型 | [专题 · 多模型异构部署](/part4/multi-model-heterogeneous-deploy) | 分池、版本向量、拼盘 |
 | 证据 | [三座社区故障库](/part4/community-cases-vllm) | 引擎、KV、平台共 60+ 可检索案例 |
 

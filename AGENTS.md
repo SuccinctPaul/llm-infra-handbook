@@ -11,7 +11,7 @@
 2. **不跳过校验** —— 说「做完了」之前必须 `npm run check` 通过（exit 0）。
 3. **不改门禁来让它通过** —— 改 `harness.config.json` 绕过等于删掉规则。
 4. **不写占位符引用** —— `xxxx` / 截断的 DOI 是伪造指纹，比没引用更糟（SRC-004）。
-5. **不改规则只改一处** —— `rules/catalog.json`（机器读）与 `rules/05-validation.md`（人读）必须同步改，`VAL-002` 会拦住漂移。
+5. **不改规则只改一处** —— `harness.config.json`（机器读）与 `.agents/rules/05-validation.md`（人读）必须同步改，`VAL-002` 会拦住漂移。
 6. **每一页必须登记进 sidebar** —— Vocs 不自动收录页面，漏登记等于该页不存在（ARC-002）。
 7. **章节号连续** —— 一个目录下的 `chapter-N.md` 编号不能跳号（ARC-004）。
 
@@ -61,15 +61,15 @@ npm run stats          # 内容统计
 
 ## 3 · 规则（常驻，必须遵守）
 
-`rules/` 是符号链接到共享 kit，五个文件，每次会话自动加载：
+`.agents/rules/` 五个文件，每次会话自动加载（`opencode.jsonc` → `instructions`）：
 
 | 文件 | 管什么 | 规则 ID |
 |---|---|---|
-| `rules/01-architecture.md` | 放哪、叫什么、怎么登记 | ARC-* |
-| `rules/02-content.md` | 怎么写、怎么让读者能验证 | TXT-* |
-| `rules/03-sources.md` | 数字从哪来、同一指标口径是否一致 | SRC-* |
-| `rules/04-format-mdx.md` | 怎么写才能构建通过 | MDX-* |
-| `rules/05-validation.md` | 规则 ID 总表 + 人工清单 | VAL-* |
+| `.agents/rules/01-architecture.md` | 放哪、叫什么、怎么登记 | ARC-* |
+| `.agents/rules/02-content.md` | 怎么写、怎么让读者能验证 | TXT-* |
+| `.agents/rules/03-sources.md` | 数字从哪来、同一指标口径是否一致 | SRC-* |
+| `.agents/rules/04-format-mdx.md` | 怎么写才能构建通过 | MDX-* |
+| `.agents/rules/05-validation.md` | 规则 ID 总表 + 人工清单 | VAL-* |
 
 **本仓库的页面骨架**（`harness.config.json` → `pageTypes`）：
 
@@ -96,7 +96,7 @@ npm run stats          # 内容统计
 
 ### 写一页
 
-1. 读 `rules/02-content.md` 与 `rules/04-format-mdx.md`
+1. 读 `.agents/rules/02-content.md` 与 `.agents/rules/04-format-mdx.md`
 2. `npm run new chapter <slug> --title "标题" --dir partN`
 3. 填 frontmatter（`title` / `description` / `sidebar_position`）+ 骨架段落
 4. `npm run sync-nav --write` 登记 sidebar

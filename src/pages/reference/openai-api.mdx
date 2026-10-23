@@ -129,7 +129,7 @@ curl http://gateway:8000/v1/chat/completions \
 | 413 | `request_too_large` | 超上下文/超 max_tokens | 截断或换长上下文模型 |
 | 422 | `unprocessable_entity` | 结构化输出约束无法满足 | 放宽 schema |
 | 429 | `rate_limit_exceeded` | 配额耗尽 | 指数退避，读 `Retry-After` |
-| 500 | `internal_server_error` | 引擎异常 | 重试并上报 |
+| 500 | `internal_server_error` | 引擎异常 | 仅幂等（带 `request_id` 且未产生部分输出）时重试，否则上报 |
 | 503 | `model_overloaded` | 排队超时/过载早拒绝 | 降级或切模型 |
 
 错误体结构（与 OpenAI 一致）：
@@ -153,6 +153,8 @@ def chat_with_retry(**kwargs):
         except RateLimitError:
             time.sleep(min(2 ** attempt, 30))
         except APIStatusError as e:
+            # 只对"未产生部分输出"的失败重试：non-streaming 500 可带 request_id 幂等重试；
+            # 流式中断、过载 5xx/503 一律不透明重试（续传或明确失败，见可靠性章节）
             if e.status_code >= 500:
                 time.sleep(min(2 ** attempt, 30))
             else:

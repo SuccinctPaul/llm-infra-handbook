@@ -95,10 +95,10 @@ decode 池：带宽密集、容量紧张
 prefill 池：QPS × ISL ≤ prefill 池总 prefill token/s
 decode 池：QPS × OSL ≤ decode 池总 decode token/s
 
-→ prefill 节点数 / decode 节点数 = (decode 单节点 token/s) / (prefill 单节点 token/s)
+→ prefill 节点数 / decode 节点数 = (ISL / OSL) × (decode 单节点 token/s) / (prefill 单节点 token/s)
 ```
 
-**注意这个式子的方向**：decode 单节点产出越快，需要配的 prefill 节点越少。实际还要在式子外乘一个余量（利用率目标通常定在 60–70%，因为 prefill 的长尾会拖累整池）。
+**注意这个式子的方向**：decode 单节点产出越快，需要配的 prefill 节点越少；ISL/OSL 是主导因子——漏掉它，长输入短输出与短输入长输出的配比会差几十倍。实际还要在式子外乘一个余量（利用率目标通常定在 60–70%，因为 prefill 的长尾会拖累整池）。
 
 **动态配比**：ISL/OSL 比例随时间变化时，固定配比必然一边过载一边闲置。Mooncake 的 Conductor 式调度器按实时流量动态分配 prefill 与 decode 实例，这是它相对静态配比方案的核心优势。
 

@@ -3,6 +3,7 @@
   "contentDir": "src/pages",
   "sidebarConfig": "vocs.config.ts",
   "structureSpec": "structure.md",
+  "rulesCatalog": ".agents/rules/catalog.json",
 
   "pageTypes": {
     "deep": {

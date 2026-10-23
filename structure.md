@@ -489,7 +489,7 @@ part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部�
    七网关对照、SSE 四坑、错误透传、token 预算；对应 [5.7](/part5/ai-gateway)
 8) 专题 · LMCache 降本工程与生产红线（part4/lmcache-cost-engineering）
    盈亏平衡命中率、九条红线、salt 对比验收；对应 [5.8](/part5/lmcache-cost)
-9) 专题 · 多租户与上下文管理（part4/multitenant-context）
+9) 专题 · 多租户与上下文管理（已合并至 part5/multi-tenant-context，part4 路径废弃）
    三层隔离、配额模型、亲和路由、缓存键四维；对应 [5.9](/part5/multi-tenant) 与 [5.10](/part5/multi-tenant-context)
 10) 专题 · 多模型异构部署（part4/multi-model-heterogeneous-deploy）
     五池划分、LoRA 纪律、版本向量、拼盘容量；对应 [5.11](/part5/multi-model)
@@ -514,19 +514,19 @@ part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部�
    9 个正文章节 < 120 行。
    → 含义：读者按 1→23 章顺序读时，每一章都薄于它引用的附录页。
    → 修复：第七、八轮把第 12/13/15/16/19/8 章补到 165–227 行，
-     并把"正文章节不得比它引用的延伸篇更薄"写进 rules/01。
+     并把"正文章节不得比它引用的延伸篇更薄"写进 .agents/rules/01-architecture.md。
 
 2) 页面类型在 frontmatter 里不可机器识别
    7 个页面的 title 缺 "延伸 · / 实战 · " 前缀，与侧边栏文案不一致
-   （rules/04 要求 title == 侧边栏文案）。
-   → 修复：统一 title 与 H1；rules/01 增补"新增前缀必须同时改三处"。
+   （.agents/rules/04-format-mdx.md 要求 title == 侧边栏文案）。
+   → 修复：统一 title 与 H1；.agents/rules/01-architecture.md 增补"新增前缀必须同时改三处"。
 
 3) 新增类型前缀逃过全部结构校验
    深读 / 综合 / 前沿 三种前缀未进 harness.config.json 的 profiles，
    校验器匹配不到 → 落到 default → requiredSections 为空 → 这些页
    的必备章节从未被检查过。
-   → 修复：补 profiles 三个 nav 正则，并在 rules/01 写明"新增前缀
-     必须同时改 harness.config.json / rules/01 / 两处导航表"。
+   → 修复：补 profiles 三个 nav 正则，并在 .agents/rules/01-architecture.md 写明"新增前缀
+     必须同时改 harness.config.json / .agents/rules/01-architecture.md / 两处导航表"。
    → 同时把骨架从"三套并存且未说明"改为明确选型：A 语义骨架（入口页）、
      B 编号骨架（可跳查的深挖）、C 边界骨架（易混淆的延伸篇）。
 

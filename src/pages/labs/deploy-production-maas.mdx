@@ -112,13 +112,13 @@ spec:
             httpGet: {path: /health, port: 8000}
             periodSeconds: 5
             failureThreshold: 3
-          livenessProbe:                            # 假死检测
+          livenessProbe:                            # 真死才重启：信号源必须穿透主循环（浅 /health 版本会探针绿但请求 hang，见 deploy-eng）
             httpGet: {path: /health, port: 8000}
             periodSeconds: 15
             failureThreshold: 4
           lifecycle:
-            preStop:                                # drain：先摘流量再退出
-              exec: {command: ["/bin/sh", "-c", "sleep 10"]}
+            preStop:                                # drain ≥ P99 生成时长 + 余量（本仓基线 90s；10s 会断流式长请求）
+              exec: {command: ["/bin/sh", "-c", "sleep 90"]}
 ```
 
 ### 3.3 Decode 池（带宽型配置）
@@ -164,9 +164,9 @@ spec:
             limits: {nvidia.com/gpu: 4}
           startupProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 10, failureThreshold: 60}
           readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 5, failureThreshold: 3}
-          livenessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 15, failureThreshold: 4}
+          livenessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 15, failureThreshold: 4}  # 须穿透主循环，见上
           lifecycle:
-            preStop: {exec: {command: ["/bin/sh", "-c", "sleep 20"]}}   # decode drain 更长（流式在途）
+            preStop: {exec: {command: ["/bin/sh", "-c", "sleep 90"]}}   # decode drain 与最长生成时间对齐
 ---
 apiVersion: v1
 kind: Service

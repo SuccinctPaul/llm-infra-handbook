@@ -57,7 +57,7 @@ MIG 的关键事实（以 NVIDIA 官方 MIG 用户指南为准）：每个实例
 | 7B 级轻量/embedding | MIG 或 HAMi 切分池 | 整卡利用率过低；延迟 SLO 宽松可接受弱隔离 |
 | PD 分离的 P/D 池 | 独立队列 + gang，以 P:D 配比联动扩缩 | P 池与 D 池单边扩容等于浪费 |
 | 离线批任务 | 最低优先级 + 可抢占 + Spot/闲置卡 | 隔离方向必须是"批任务借用在线空闲"，反了在线就变慢 |
-| 多租户在线 | 队列配额 + 限流 + 会话亲和路由 | 见[专题 · 多租户与上下文管理](/part4/multitenant-context) |
+| 多租户在线 | 队列配额 + 限流 + 会话亲和路由 | 见[5.10 多租户上下文管理](/part5/multi-tenant-context) |
 
 拓扑感知落到 YAML 里就是三件套：`nodeAffinity` 选亲和域、`topologySpreadConstraints` 跨机架打散、`nvidia.com` 资源声明。不要把拓扑要求写进应用代码，它是调度器的事。
 

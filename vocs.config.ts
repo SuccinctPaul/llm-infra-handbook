@@ -167,7 +167,6 @@ export default defineConfig({
         { text: '延伸 · 高可用、容灾与多活设计', link: '/part4/ha-dr-multiactive' },
         { text: '专题 · AI 网关选型与生产实践', link: '/part4/ai-gateway-selection' },
         { text: '专题 · LMCache 降本工程与生产红线', link: '/part4/lmcache-cost-engineering' },
-        { text: '专题 · 多租户与上下文管理', link: '/part4/multitenant-context' },
         { text: '专题 · 多模型异构部署', link: '/part4/multi-model-heterogeneous-deploy' },
         { text: '案例 · vLLM 与 SGLang 生产故障库', link: '/part4/community-cases-vllm' },
         { text: '案例 · KV 缓存与传输故障库', link: '/part4/community-cases-cache' },
