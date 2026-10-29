@@ -1,7 +1,7 @@
 ---
 title: 实战实验室
 description: 从零实现系列与部署实验的总入口：环境准备、目录约定、验收标准与使用方式。
-sidebar_position: 7.0
+sidebar_position: 8.0
 ---
 
 # 实战实验室
@@ -22,22 +22,35 @@ sidebar_position: 7.0
 | 8 | [MoE 部署实战](/labs/capstone-moe-serving) | 综合 | 1 天 | 第 9 章 / MoE 工程 |
 | 9 | [Agentic 栈实战](/labs/capstone-agentic-stack) | 综合 | 1 天 | Agentic 篇 / 级联路由 |
 | 10 | [练习题库](/labs/exercises) | 自测 | 持续 | 全书 |
+| 11 | [团队项目库](/labs/project-ideas) | 团队 | 1–6 周 | 全书 |
+| 12 | [生产级 MaaS 部署](/labs/deploy-production-maas) | 集成 | 3–5 天 | 第五部分 Capstone / 部署工程篇 |
+| 13 | [GEMM Kernel 阶梯](/labs/gemm-kernel-lab) | 实现 + 度量 | 1 天 | 第 2.26 篇 |
+| 14 | [FlashAttention 与 FlashDecoding](/labs/flash-attention-lab) | 实现 + 度量 | 1 天 | 第 2.28 篇 |
+| 15 | [Nsight 定位与优化](/labs/nsight-profiling-lab) | 度量 | 半天 | 第 2.26/2.28 篇 |
+| 16 | [RDMA 集合通信微基准](/labs/rdma-collective-lab) | 度量 + 调优 | 1 天 | 第 2.30 篇 / 第 9 章 |
+| 17 | [引擎特性落地](/labs/engine-feature-lab) | 工程闭环 | 2–3 天 | 第 2.33 篇 / 源码地图 |
+| 18 | [计算通信 Overlap 微基准](/labs/overlap-benchmark-lab) | 度量 + 调优 | 1 天 | 第 2.34 篇 / 第 9 章 |
+| 19 | [低比特与稀疏 Kernel 验收](/labs/lowbit-sparse-kernel-lab) | 实现 + 度量 | 1 天 | 第 2.35 篇 / 第 6 章 |
 
 ## 环境准备
 
 ```bash
 # 基础环境（实验 1–3、6）
 python3.11+ && pip install torch fastapi uvicorn httpx pytest
-# 部署实验（实验 4–9）
+# 部署实验（实验 4–9、12）
 docker + docker compose + nvidia-container-toolkit
+# 实验 12 另需：K8s 1.28+、Ingress Controller、cert-manager、metrics-server、Redis
 # 有 GPU 最佳；实验 1–3 用 CPU 也能跑（模型极小）
+# 引擎实验（13–15）必须：1× NVIDIA Ampere 或更新架构、CUDA 12.x、Triton 3.x
+# 通信与引擎实验（16–17）另需：2 节点 IB/RoCE 或 1–8 卡，见各实验页
 
 # 目录约定
 labs/
 ├── mini_engine.py        # 实验 1（单文件）
 ├── mini_spec.py          # 实验 2
 ├── mini_radix.py         # 实验 3
-├── deploy/               # 实验 4/5/8 的 compose 与清单
+├── deploy/               # 实验 4/5/8/9 的 compose 与清单
+├── k8s/                  # 实验 12 的完整 K8s 清单
 ├── bench/                # 实验 6 脚本
 ├── chaos/                # 实验 7 脚本
 └── tests/                # 各实验的测试
@@ -64,14 +77,27 @@ labs/
 | 故障注入 | 每类故障有检测信号与恢复动作记录 |
 | MoE 实战 | EP 度扫描曲线 + 负载比 < 1.3 |
 | Agentic 实战 | 会话亲和使命中率 > 60%；上下文预算生效 |
+| 练习题库 | 定量题答案误差 < 10%；错题能指回具体章节 |
+| 团队项目库 | 每个项目有可演示的交付物与验收记录 |
+| 生产级 MaaS 部署 | 一套清单起全栈；杀 Pod 不中断；HPA 按队列深度扩容；灰度与回滚判据生效 |
+| GEMM Kernel 阶梯 | 四版均对齐；64×64 ≥ 50% cuBLAS；autotune ≥ 70% |
+| FlashAttention | prefill 4k ≤ 1.2× SDPA；decode batch=1/8k split-KV ≥ 1.5× |
+| Nsight 定位 | 瓶颈分类有 2 个指标佐证；修复后 kernel 时间 ≥ 30%；端到端 ITL/吞吐达标 |
+| RDMA 集合通信 | 单流带宽 ≥ 线速 85%；8 点带宽-延迟曲线；ALGO/PROTO 对照表 + 归因 |
+| 引擎特性落地 | 数值/paged/e2e 测试全绿；吞吐 ≥ -2%、ITL P99 ≤ +3%；可提交 PR |
+| 计算通信 Overlap | 串行 vs 重叠曲线 + comm/compute 归因；重叠版 nsys 可见时间重叠 |
+| 低比特与稀疏 Kernel | INT4 dequant 数值 atol ≤ 1e-2；FP8 ≥ 1.6× 或 2:4 ≥ 1.5×（三项至少两项） |
 
 ## 使用建议
 
 ```text
 自学路线：实验 1 → 2 → 3 → 6（先懂内核再学度量）
-部署路线：实验 4 → 5 → 8 → 9（先跑起来再上架构）
+部署路线：实验 4 → 5 → 8 → 9 → 12（先跑起来再上架构，最后合成为生产级全套）
 团队培训：实验 1 + 6 + 7（一天工作坊：实现、度量、可靠性）
+交付彩排：实验 12 + [部署工程篇](/deploy-eng)（按交付现场的工序走一遍）
 面试准备：实验 1 + 题库
+引擎入门路线：实验 13 → 14 → 15（先写 kernel，再做 profiling）
+引擎进阶路线：实验 13 → 14 → 15 → 16 → 17 → 18 → 19（写 → 调 → 定位 → 通信 → overlap → 低比特/稀疏 → 提交 PR）
 ```
 
 ## 与手册的关系
@@ -79,9 +105,10 @@ labs/
 ```text
 实验是理论的"执行验证"：
   第 3 章讲 PagedAttention → 实验 1 实现它并测量收益
-  第 1.10 篇讲 S(k) → 实验 2 测 α 并验证公式
+  深挖 · 投机解码的数学讲 S(k) → 实验 2 测 α 并验证公式
   第 16 章讲 goodput → 实验 6 产出第一份 goodput 报告
   第 10 章讲 PD 分离 → 实验 5 搭出来并量化
+  第五部分 Capstone 讲生产级蓝图 → 实验 12 给出可 apply 的施工图
 ```
 
 ## 开始
@@ -90,7 +117,7 @@ labs/
 
 ## 小结
 
-十二个实验按"地基 → 部署 → 度量 → 可靠性 → 综合"排列：**实验 1–3 是实现地基（不做完，后面的数字不可信），实验 4–5 是部署形态，实验 6–7 是度量与可靠性，实验 8–9 是综合实战，实验 10–12 是题库与团队工程**。从零到一的最短路径是 1 → 4 → 6 → 12。
+实验按"地基 → 部署 → 度量 → 可靠性 → 综合 → 引擎与算子"排列：**实验 1–3 是实现地基（不做完，后面的数字不可信），实验 4–5 是部署形态，实验 6–7 是度量与可靠性，实验 8–9 是综合实战，实验 10–12 是题库与团队工程，实验 13–19 是引擎与算子实现**。从零到一的最短路径是 1 → 4 → 6 → 12。
 
 ## 参考资料
 

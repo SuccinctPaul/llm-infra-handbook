@@ -1,6 +1,6 @@
 ---
 title: 深挖 · 推理 Kernel 优化
-description: GPU 执行模型、FlashAttention 的 tile 与 online softmax、GEMM/CUTLASS、融合算子、MoE GroupGEMM 与通信 kernel。
+description: GPU 执行模型、FlashAttention 三代演进的瓶颈账（FA3 异步与 FP8、FA4 的 SFU 地板与 TMEM）、GEMM/CUTLASS、融合算子、MoE GroupGEMM 与通信 kernel。
 sidebar_position: 2.7
 ---
 
@@ -20,16 +20,39 @@ sidebar_position: 2.7
 
 推理的真相：**decode 是带宽受限**，优化目标是"每个字节多做点事"，而非"多算"。
 
-## 2. FlashAttention：为什么快
+## 2. FlashAttention：四代各自解决什么
+
+### 2.1 主线：每一代把瓶颈往下推了一层
+
+本节的重点不是"FA 很快"，而是**每一代都在解上一代留下的那个瓶颈**——所以"要不要升版本"取决于你的瓶颈落在哪一层。
+
+| 代次 | 年份 | 硬件 | 当时的瓶颈 | 手段 | 绝对吞吐 | 峰值利用率 |
+|---|---|---|---|---|---|---|
+| v1 | 2022 | A100 | HBM 流量（物化 L×L 分数矩阵） | 分块 + online softmax | 120 TF/s | 38% |
+| v2 | 2023 | A100 | 块内工作划分与并行度不足 | Q 走外循环、序列维并行、减少非 GEMM 通信 | 225 TF/s | 72% |
+| v3 | 2024 | H100 | 依赖同步（GEMM 之间串着 softmax） | warp specialization + TMA/WGMMA 异步 + FP8 | 740 TF/s | 75% |
+| v4 | 2026 | B200 | 非 GEMM 单元（SFU、共享内存带宽） | 多项式 exp + 条件重缩放 + TMEM / 2-CTA MMA | 1613 TF/s | 71% |
+
+> 口径：峰值按 A100 312 / H100 989 / B200 2250 TF/s（FP16/BF16 稠密）；利用率为论文自报值，形状与序列长度相关，**以官方仓库与论文为准**。
+
+三条读法：
+
+- **v1→v2 是算法内部问题**：同一张卡，只改工作划分就拿到 1.9×；
+- **v2→v3 是硬件特性问题**：换到 Hopper 并用上 TMA/WGMMA，3.3×（其中一部分来自制程；FA3 论文的同硬件口径是 1.5–2.0×，跨代对比与同代对比不要混引）；
+- **v3→v4 是非 GEMM 资源问题**：Tensor Core 吞吐翻倍只贡献了 2.2× 的一部分，剩下要靠把 softmax 搬离 SFU。
+
+利用率四代都停在 72–75% 附近，这不是"撞到同一堵墙"，而是**每一代把分子和难题一起换掉了**。
+
+### 2.2 分块与 online softmax：降流量与显存，不降算力
 
 核心思想两条：
 
 ```text
-1) 分块（tiling）：把 Q/K/V 切成小块放进共享内存，避免把 L×L 的注意力矩阵写回 HBM
-2) online softmax：流式更新 running max 与 running sum，保证单遍扫描即可得到精确结果
+1) 分块（tiling）：把 Q/K/V 切成小块放进共享内存，避免物化 L×L 的注意力矩阵
+2) online softmax：流式更新 running max 与 running sum，保证单遍扫描即得精确结果
 ```
 
-online softmax 递推（数值稳定的关键）：
+online softmax 递推（数值稳定的关键）。**注意第三式的 `exp(m_old − m_new)` 是老结果的重缩放系数**，它把"最大值变了"这件事补回到已经累加的输出上：
 
 ```text
 对新块 S_i：
@@ -38,29 +61,189 @@ online softmax 递推（数值稳定的关键）：
   O_new = exp(m_old − m_new) · O_old + exp(S_i − m_new) · (P_i · V_i)
 ```
 
-推理侧的变体：
+**省下的到底是什么，值得算一次。** 朴素实现要对 L×L 的 S 与 P 各写读一趟，共 4 趟；分块实现里每个 Q 块扫一遍 K 与 V：
 
-- **prefill**：标准 FlashAttention（compute-bound），长序列可 split-KV 并行；
-- **decode**：Q 长度为 1（GEMV 形态，memory-bound），需要 paged 版本按 block table gather K/V；
-- **paged 版要点**：block 内 token 连续 → 合并访存；block table 小 → 可常驻共享内存/L2；
-- **GQA 友好**：同一 KV 头被多个 Q 头复用，算术强度提升（见深挖·注意力第 3 节）。
+```text
+朴素：  4 · L² · b          字节            b = 每元素字节
+分块：  (L / Br) · 2Ld · b  字节            Br = tile 行数，受 SMEM 限制
 
-## 3. GEMM 与 CUTLASS
+比值 = 2·Br / d     ← 与 L 无关！d=128、Br=128 时只有 2×；Br=256 时 4×
+```
+
+这个估法很保守（只数 S/P 的写读趟数，没算 L2 命中的帮助）；论文给的渐进界更乐观。但**两种算法的结论一致：量级没变，改进的是常数**。
+
+所以 FlashAttention 带来的是**常数因子级的访存改善，不是数量级改善**；显存倒是真的从 O(L²) 降到 O(L)。这条推论很硬：**它不能让你"免费支持 1M 上下文"**，prefill 的 O(L²) 计算与 KV 的 O(L) 存储一个都不少（[长上下文](/part1/long-context) 5.3 的同一结论）。
+
+推理侧的形态差异：
+
+| 形态 | 计算形态 | 受限资源 | kernel 要点 |
+|---|---|---|---|
+| prefill | 大 GEMM（M=L） | 算力 | 标准 FA，长序列可 split-KV 并行 |
+| decode（小 batch） | GEMV（M=1） | 带宽 | paged 版按 block table gather K/V |
+| decode（大 batch） | 中等 GEMM（M=B） | 见 2.5 的转折点 | 同一 kernel，靠 batch 把算术强度抬起来 |
+
+paged 版的两个要点：block 内 token 连续 → 合并访存；block table 小 → 可常驻共享内存/L2。GQA 则是白拿的算术强度：同一份 KV 头被多个 Q 头复用（[深挖 · 注意力](/part1/attention-and-rope-deep-dive) 第 3 节）。
+
+### 2.3 FA3：把 softmax 藏到 GEMM 后面
+
+出发点是一个尴尬的事实（FA3 论文口径）：**FA2 在 H100 上只跑到 35% 的峰值利用率**。原因不是访存——FA2 已经把访存压到很低——而是**依赖同步**：QK^T 算完才能算 softmax，softmax 算完才能算 PV。三个单元（Tensor Core、SFU、CUDA core）轮流空转。
+
+FA3 的三条改动对应三个空转：
+
+| 改动 | 解决谁的闲置 |
+|---|---|
+| warp specialization：生产者 warp 发 TMA 搬运，消费者 warp 跑 WGMMA | 搬运与计算的串行 |
+| 块间 ping-pong / 块内两阶段流水：一个块的 softmax 与下一个块的 GEMM 重叠 | softmax 把 GEMM 顶住 |
+| FP8 + 块量化 + 非相干处理（随机正交变换摊平离群） | Tensor Core 只用了一半精度档位 |
+
+**这里要先算一笔账，才知道为什么"把 softmax 藏起来"值得专门做一代。** 处理一个 tile 时，每产生一个分数元素要付 `4d` FLOP 的 GEMM（QK^T 与 PV 各 `2d`），而 softmax 要付 **1 次 exp**。两者的时间比只取决于硬件：
+
+```text
+exp 时间 / GEMM 时间 = (1 / SFU_rate) ÷ (4d / TC_rate)
+                     = TC_rate / (4 · d · SFU_rate)
+
+H100：TC_rate 4269 FLOP/cycle/SM、SFU_rate 16 → d=128 时 4269 / (4·128·16) = 52%
+B200：TC_rate 7737 FLOP/cycle/SM、SFU_rate 16 → d=128 时 7737 / 8192 = 94%
+```
+
+| head_dim | H100 上 exp / GEMM | B200 上 exp / GEMM |
+|---|---|---|
+| 64 | **104%** | **189%** |
+| 128 | 52% | **94%** |
+| 256 | 26% | 47% |
+
+读法：**head_dim 越小，softmax 占比越高**；到 Blackwell 上 d=128 时 exp 已经与 GEMM 打平、d=64 时反超。这就是 2.4 里 FA4 必须动 exp 的直接原因。
+
+> 口径：SFU 按 16 exp/cycle/SM、Tensor Core 按 989 TF/s ÷ 132 SM ÷ 1.755 GHz（H100）、2250 ÷ 148 ÷ 1.965（B200）估算。SFU 吞吐随架构不同，**这组数用来看趋势与量级，不要当绝对性能**。
+
+**FP8 注意力的真相，比宣传复杂。** 论文自己给了一个脚注级但极重要的结论：
+
+| 条件 | FP8 vs FP16 |
+|---|---|
+| head_dim = 64 | FP8 领先 |
+| head_dim = 128 / 256，无因果掩码 | 基本持平 |
+| head_dim = 128 / 256，**有因果掩码** | FP8 **落后** |
+
+而**推理的 prefill 永远带因果掩码**。所以"开 FP8 注意力就能快一倍"是错的：FP8 只把 GEMM 那一半的时间减半，exp、量化/反量化与布局转换都不跟着减；head_dim 越大、累加器越宽，寄存器压力越重，FP8 操作数的布局约束还会额外吃掉流水线空档。
+
+这两件事必须分清，它们经常被混为一谈：
+
+| | FP8 KV Cache | FP8 注意力（FA3） |
+|---|---|---|
+| 量化对象 | 存下来的 K/V | 计算时的 Q/K/V/P |
+| 主要收益 | **显存减半 → 并发翻倍** | 算力档位翻倍 |
+| 时延收益 | 当前实现不融合反量化，**基本没有** | 有，但受 head_dim 与因果掩码限制 |
+| 精度风险 | 见 [第 6 章 6.5](/part1/quantization) 的粒度账 | 需块量化 + 非相干处理才可控 |
+
+### 2.4 FA4：非对称扩展，softmax 成了新地板
+
+Blackwell 把稠密 Tensor Core 从约 1 PFLOPS 推到 2.25 PFLOPS（+125%），但 **SFU 吞吐没涨、共享内存带宽也没涨**。论文把这叫 asymmetric hardware scaling——上一节那张表就是它的后果：d=128 时 exp 与 GEMM 打平。
+
+FA4 的三个手段正好各打一个不涨的资源：
+
+| 手段 | 打的资源 | 收益（论文口径） |
+|---|---|---|
+| 在 FMA 单元上多项式近似 exp | SFU | 把 exp 从 16 lane 的窄流水线搬到 128 lane 的宽流水线 |
+| 条件式 softmax 重缩放 | SFU + FMA | 跳过约 90% 的重缩放（Hot Chips 口径） |
+| S/P/O 存进 TMEM + 2-CTA MMA | 共享内存带宽 | 中间结果不过 SMEM；dQ 的原子归约减半 |
+
+第一条要泼一点冷水：SFU 与 FMA 的宽度比约 8:1，而一次多项式近似 exp 通常要 6–8 条 FMA 指令——**两者大致相当，所以这不是"免费的加速"**。真正的收益来自把两条流水线解耦：SFU 不再串在 softmax 的关键路径上，宽流水线也能被喂满。
+
+**条件重缩放为什么能跳过 90%？** 因为 online softmax 只在"running max 被刷新"时才需要重缩放旧结果，而第 i 个元素成为新最大值的概率是 1/i —— 期望的刷新次数是调和级数 `H(n) − 1`，而不是 n：
+
+| 序列长度 | KV 块数（Bc=128） | 期望重缩放次数 | 可跳过 |
+|---|---|---|---|
+| 4k | 32 | 3.1 | 90.4% |
+| 32k | 256 | 5.1 | 98.0% |
+| 128k | 1024 | 6.5 | 99.4% |
+
+跳过率随长度上升——**长上下文反而更适合这套优化**，和"版本升级只对新场景有用"的直觉相反。工程上要加一个保底：只有当 max 的变化超过阈值时才跳，否则数值不稳。
+
+**TMEM 与 2-CTA 也解释了一个配置约束。** B200 每个 SM 有 256 KB TMEM，直连 Tensor Core，专门存 MMA 的累加器与中间结果；`tcgen05.mma` 全异步、单线程发起，最大 UMMA tile 128×256×16（约为 Hopper 最大 WGMMA 原子块的 2 倍）。而 SMEM 仍然只有 228 KB/SM：
+
+| head_dim | K tile | V tile | Q tile | 单缓冲合计 | K/V 双缓冲 |
+|---|---|---|---|---|---|
+| 64 | 16 KB | 16 KB | 16 KB | 48 KB | 80 KB |
+| 128 | 32 KB | 32 KB | 32 KB | 96 KB | 160 KB |
+| 256 | 64 KB | 64 KB | 64 KB | 192 KB | **320 KB（放不下）** |
+
+（BF16、Br=Bc=128，SMEM 上限 228 KB/SM）
+
+`head_dim = 256` 时双缓冲直接超出 SMEM 容量，只能单缓冲、tile 不能再长——这就是 [后端兼容矩阵](/part2/backend-compatibility) 里"Blackwell 上 head_size=256 的 FA 走专用 FA4 kernel，要求 KV block size = 128"的来处。**把 `--block-size` 钉成非 128 的倍数，FlashAttention 会直接失去资格。**
+
+收益口径也要摆清：B200 BF16 前向 1613 TF/s（71% 利用率）、比 cuDNN 9.13 快 1.1–1.3×、比 Triton 快 2.1–2.7×，**序列长度 ≥ 4k 时收益最明显**；短序列和小 head 数收益会显著缩水。另外 FA4 用 CuTe-DSL（Python 内嵌）实现，单 kernel 编译从 55 s 降到约 2.5 s——对"改一版测一版"的调优流程是实打实的效率差。
+
+### 2.5 decode 侧：换 FA4 不会让 decode 变快
+
+这是最容易被误判的一处。**FA 的版本升级优化的是"算术组织"，不改变"要读多少字节"。** decode 每步要读的 KV 字节数由模型结构和上下文长度决定，与 kernel 代数无关。
+
+decode 注意力自己的算术强度可以直接写出来（只算注意力 kernel 内部，KV 只读一遍、被 B 个 query 复用）：
+
+```text
+AI = B × (h_q / h_kv)   FLOP/byte
+转折 batch = 脊线 / (h_q / h_kv)      H100 FP16 脊线 = 989e12 / 3.35e12 ≈ 295
+```
+
+| 注意力形态 | 复用倍数 | 转折 batch |
+|---|---|---|
+| MHA（h_q = h_kv） | 1 | 295 |
+| GQA 4:1 | 4 | 74 |
+| GQA 8:1 | 8 | 37 |
+
+低于转折 batch 时，decode 注意力是**带宽受限**，此时谈 FA3/FA4 的异步流水没有意义（算术单元本来就在等数据）；只有越过转折点，tile 效率与 softmax 开销才重新变成主要矛盾，大 tile 与异步重叠才开始起作用。
+
+所以 FA4 在服务侧的收益形式是**"同显存下能开更大的 batch / 更长的上下文"**，而不是"同一 batch 的 ITL 变短"。如果 decode 是瓶颈，调优顺序应该是 KV 布局（paged 连续性）、KV 精度、batch 与 chunk 预算（[Prefill 优化专题](/part2/prefill-optimization)），最后才是 kernel 代数。
+
+### 2.6 选型与陷阱
+
+| 场景 | 建议 | 理由 |
+|---|---|---|
+| Hopper、head_dim ≤ 128、prefill 为主 | FA3（BF16） | exp 占比 52%，异步重叠收益最大 |
+| Hopper、head_dim = 64、质量允许 | 可试 FP8 | 唯一"FP8 稳赚"的档位 |
+| Hopper、head_dim ≥ 128 且带因果掩码 | **先跑 BF16 基线** | 论文口径下 FP8 落后 |
+| Blackwell | FA4 | exp 与 GEMM 打平，必须换掉 SFU 路径 |
+| 序列普遍 < 4k | 升级收益小 | FA4 的收益在 ≥ 4k 才明显 |
+| decode 主导 | 先动 KV 布局与 batch | 带宽受限，kernel 代数不是矛盾 |
+
+| 陷阱 | 表现 | 根因 |
+|---|---|---|
+| 把 FP8 KV 当 FP8 注意力 | 显存减半了，ITL 没变 | 两者量化对象不同，且当前不融合反量化 |
+| 以为升 FA 就能加速 decode | 压测无变化 | decode 带宽受限，字节数不变 |
+| 钉死 `--block-size` 非 128 倍数 | FlashAttention 直接失格 | head_dim=256 的 tile/SMEM 约束 |
+| 带 sink / 软上限 / 窗口化配置 | 实际跑的是 FA2 | 这些特性会"透明回退"到旧版 |
+| 看版本号判断实际路径 | 报错或性能与预期不符 | 后端是优先级表 + 逐项校验选出来的 |
+
+### 2.7 从读到写：最小闭环
+
+前面四代演进是"读"；把其中任何一段变成"写"，需要一条可测量的阶梯，而不是直接打开编辑器手写：
+
+```text
+naive GEMM（能跑对）→ tiled（SMEM + 寄存器分块）
+→ cp.async 双缓冲（把访存藏到计算后面）→ TMA / warp specialization（Hopper+）
+每一步都测 TFLOPS 与 %cuBLAS，而不是"感觉快了"
+```
+
+- [深挖 · Kernel 编程入门：从 GEMM 到流水线](/part2/kernel-programming-deep-dive)：执行模型、occupancy、bank conflict、`cp.async`、warp specialization
+- [深挖 · CUTLASS / CuTe / Triton 底层](/part2/cutlass-cute-triton-deep-dive)：五层抽象、CuTe layout、tiled MMA、Triton autotune
+- [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)：四级阶梯跑分，硬验收 tiled ≥ 50% cuBLAS、流水线 ≥ 70%
+
+注意力同理：[深挖 · FlashAttention 实现与调优](/part2/flash-attention-implementation-deep-dive) + [实验 14 · FlashAttention 与 FlashDecoding](/labs/flash-attention-lab)。
+
+## 3. GEMM 与 CUTLASS：选型结论
 
 ```text
 标准 GEMM 优化套路：
-  分块（tile M×N×K）→ 共享内存 stage → 寄存器累加 → double buffering 掩盖加载延迟
-  → 向量化加载（128-bit）→ 避免 bank conflict（padding/swizzle）→ 写回合并
+  分块（tile M×N×K）→ 共享内存 stage → 寄存器累加 → double buffering
+  → 向量化加载（128-bit）→ 避免 bank conflict → 写回合并
 ```
 
-为什么手写 kernel 常比 cuBLAS/CUTLASS 慢：库里已经处理了
+手写常比 cuBLAS/CUTLASS 慢，因为库里已经处理了形状特化（heuristic）、swizzle、异步拷贝（`cp.async` / TMA）与 split-k/stream-k 负载均衡。**结论：先用库，profile 确认瓶颈后再定制，且只改占比最高的那一个算子。**
 
-1. 不同形状/对齐的 kernel 特化选择（heuristic）；
-2. swizzle 消除 bank conflict；
-3. 软件流水与异步拷贝（T4/A100+ 的 `cp.async`、Hopper 的 TMA）；
-4. split-k、stream-k 的负载均衡。
+详细内容已迁出，按需要跳转：
 
-**实践建议**：先用 CUTLASS/cuBLAS，profile 确认瓶颈后再定制；定制时只改最关键的那一个算子。
+- 自己写：[深挖 · Kernel 编程入门：从 GEMM 到流水线](/part2/kernel-programming-deep-dive)
+- 读懂库：[深挖 · CUTLASS / CuTe / Triton 底层](/part2/cutlass-cute-triton-deep-dive)
+- 动手跑：[实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)
 
 ### 3.1 后端选择：写 kernel 之前的"能力协商"
 
@@ -156,11 +339,22 @@ MoE 层的关键不是矩阵乘本身，而是**路由带来的不规则性**：
 | 动态 shape | CUDA graph 频繁重捕获 | 形状分桶、自研动态 kernel |
 | 精度不一致 | 输出分布漂移（影响投机解码） | 统一累加精度（FP32）与比较精度 |
 
+## 9. 配套实验
+
+| 实验 | 硬件前提 | 硬验收 | 对应节 |
+|---|---|---|---|
+| [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab) | 1× Ampere+ | tiled ≥ 50% cuBLAS；流水线 ≥ 70% | §2.7 / §3 |
+| [实验 14 · FlashAttention 与 FlashDecoding](/labs/flash-attention-lab) | 1× Ampere+ | prefill 4k ≤ 1.2× SDPA；batch=1 split-KV ≥ 1.5× | §2 |
+| [实验 15 · Nsight 定位与优化](/labs/nsight-profiling-lab) | 1× NVIDIA GPU | 瓶颈分类 + 2 个指标佐证；ITL ≥ 20% 或吞吐 ≥ 15% | §7 |
+
 ## 小结
 
-Kernel 优化的信条是：**先确认瓶颈类型，再动刀**。推理侧绝大多数收益来自"减少 HBM 访问"（融合、分页、复用），而不是"算得更快"。
+Kernel 优化的信条是：**先确认瓶颈类型，再动刀**。推理侧大多数收益来自"减少 HBM 访问"（融合、分页、复用）；但注意力 kernel 走到 FA3/FA4 这一层时，瓶颈已经从 HBM 移到了**非 GEMM 单元**（SFU 的 exp、共享内存带宽），此时降低的就不是访存而是"把 softmax 藏起来"。判断自己在哪一层：看 `exp 时间 / GEMM 时间` 这个比值——远小于 1 是访存问题，接近 1 就已经是 softmax 问题了。
 
 ## 参考资料
 
-- [FlashAttention](https://arxiv.org/abs/2205.14135)
+- [FlashAttention](https://arxiv.org/abs/2205.14135)（v1：I/O 感知分块）
+- [FlashAttention-2](https://arxiv.org/abs/2307.08691)（工作划分与序列并行）
+- [FlashAttention-3](https://arxiv.org/abs/2407.08608)（Hopper 异步与 FP8）
+- [FlashAttention-4](https://arxiv.org/abs/2603.05451)（Blackwell 的 exp 与 TMEM）
 - [CUTLASS](https://github.com/NVIDIA/cutlass)｜[Triton](https://triton-lang.org/)

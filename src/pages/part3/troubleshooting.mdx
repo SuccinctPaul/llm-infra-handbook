@@ -41,8 +41,8 @@ sidebar_position: 3.9
 
 ```text
 num_requests_waiting                     # 排队是否堆积
-histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))
-sum(rate(gpu_prefix_cache_hits_total[5m])) / (sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])))
+histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))
+sum(rate(vllm:prefix_cache_hits_total[5m])) / (sum(rate(vllm:prefix_cache_hits_total[5m])) + sum(rate(vllm:prefix_cache_queries_total[5m])))
 ```
 
 **处置**：排队堆积 → 扩 prefill 池/副本；命中率降 → 查案例 4；长 prompt → 限流 + 截断 + 单独池。

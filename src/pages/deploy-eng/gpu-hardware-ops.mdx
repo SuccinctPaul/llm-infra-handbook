@@ -1,7 +1,7 @@
 ---
 title: 7.11 GPU 硬件运维：故障判定、隔离与 RMA
 description: 订阅运营的硬件侧日常：XID 错误码判定表、ECC 与坏点、掉卡自动隔离、降频对 SLA 的影响、备件与混部策略、RMA 流程与更换后验证。
-sidebar_position: 7.12
+sidebar_position: 7.11
 ---
 
 # 7.11 GPU 硬件运维：故障判定、隔离与 RMA
@@ -17,6 +17,8 @@ nvidia-smi -q | grep -i xid          # 查看历史 XID
 dmesg | grep -i xid                  # 内核日志中的 XID
 cat /var/log/nvidia-fabricmanager.log # NVSwitch/多卡系统的 fabric 错误
 ```
+
+应该看到什么：`nvidia-smi -q` 的 Xid Errors 段在无故障时是 `N/A`（不是 `0`——显示 0 说明命令没读到该字段，换 `-q -d ECC` 复核）。dmesg 里出现 XID 行时，行首时间戳要与客户报障时间对齐；对不上说明是历史遗留，先排除"这次故障与它无关"再处置。
 
 常见 XID 的判读（以 NVIDIA 官方文档为准）：
 
@@ -34,6 +36,8 @@ cat /var/log/nvidia-fabricmanager.log # NVSwitch/多卡系统的 fabric 错误
 ```bash
 nvidia-smi -q -d ECC                 # 聚合与分项 ECC 计数
 ```
+
+应该看到什么：`SRAM Correctable` / `DRAM Correctable` 有小数字且长期不动 = 正常；`DRAM Uncorrectable` 出现非零（哪怕 1）即立即隔离。`Aggregate` 与分项对不上时，以分项为准（聚合可能被驱动缓存）。
 
 - **可纠正（SRAM/DRAM 单位翻转）**：计数持续增长要警惕（劣化前兆），写进巡检项；
 - **不可纠正（双位）**：立即隔离——该显存位置的数据已不可信，继续用就是静默计算错误（表现为偶发乱码输出，极难定位）；
@@ -60,6 +64,25 @@ kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
 ```
 
 时间目标：**发现到摘除 5 分钟内**（告警 + 脚本自动化）；**发现到服务恢复 = 副本重建 + 模型加载时间**（这就是 5.11 冷启动预算要实测的原因）。
+
+## 显存剩余信息清理（多租户合规）
+
+等保"剩余信息保护"落到 GPU 上的要求：租户切换后，下一任租户不能读到上一任的显存残留（激活值 / KV 片段）。这点在多租户共享 GPU 的私有化场景是测评常见失分点（6.9 三个特失分点之一）。
+
+**隔离边界先说清**：CUDA 提供 per-context 显存隔离——进程正常退出时上下文销毁、显存回收，新租户进程无法读取上一租户显存内容，这是驱动保证的。真正的残留风险点在三处：
+
+- **MPS / 共享上下文**：时间切片多进程若共享同一 CUDA context（开启 MPS），隔离被打破，务必禁用；
+- **KV 卸载到主机内存 / 磁盘**：这部分属主机侧，按 5.9 的"显存维"隔离 + 主机侧清理，不归 GPU 驱动管；
+- **异常退出窗口**：进程被 SIGKILL / 崩溃时，驱动回收显存存在时延窗口，Pod 退出后需确认显存已释放。
+
+**落地动作**：
+
+- 优先用 **MIG 实例隔离**：每租户 / 每 Pod 独立 instance，销毁即硬件级回收，是剩余信息保护最干净的形态；
+- 非 MIG 卡用时间切片但**禁用 MPS 共享上下文**；
+- KV 池按租户隔离分配、禁止跨 Pod 共享显存（5.9 五维隔离的显存维）；
+- Pod 退出后确认显存归零：`nvidia-smi -q -d MEMORY` 的 `Used` 回到空闲值。
+
+`nvidia-smi --gpu-reset <gpu_id>` 是整卡强制回收手段，但会中断该卡**全部**计算——只在确认该卡无其他租户占用时使用，不适合多租户在线共享卡。
 
 ## 备件与混部策略
 
@@ -94,11 +117,13 @@ ibv_devinfo / perfquery                                 # IB 链路与错误计�
 ipmitool sensor list                                    # 电源/风扇（整机健康）
 ```
 
+应该看到什么：`dcgmi diag -r 3` 结尾是 `PASS`（任一 `FAIL`/`WARN` 都要看是哪个 test，memory/PCIe 类 FAIL 直接进隔离流程）；`ibv_devinfo` 的 `state: PORT_ACTIVE`，`perfquery` 的 `PortXmitDiscards`/`SymbolErrorCounter` 相对上次巡检无跳变；`ipmitool sensor list` 无 `uc`（upper critical）阈值告警。三项中任一异常 → 进异常表，不进"观察一下"。
+
 巡检输出三张表：**异常表**（立即处置）、**趋势表**（ECC 增长、温度爬升、retired 增长——劣化预警）、**基线表**（更换/升级后刷新）。
 
 ## 与 SLA 的联动
 
-- 硬件故障导致的不可用计入 SLA（7.4 的口径）——所以备件策略直接影响赔付；
+- 硬件故障导致的不可用计入 SLA（6.4 [service-catalog-sla](/delivery/service-catalog-sla) 的口径）——所以备件策略直接影响赔付；
 - **性能衰减不计入 SLA 但影响续约**：客户看到越来越慢，续约谈判就难——趋势表要在月报里主动呈现（6.4 月报第 4 节：“XX 卡 ECC 增长中，已走 RMA，预计两周内恢复基线”）；
 - 大促/客户业务高峰前一周做一次全集群 dcgmi diag——**别在客户最关键的时刻第一次发现硬件问题**。
 
@@ -118,6 +143,13 @@ ipmitool sensor list                                    # 电源/风扇（整机
 - [ ] 自动隔离脚本 + 污点流程
 - [ ] RMA 七步流程 + 证据收集模板
 - [ ] 硬件巡检三张表（异常/趋势/基线）
+
+## 本章小结
+
+- XID 判定表是第一现场信息：48/95 类（不可纠正 ECC）立即隔离，继续用就是静默计算错误。
+- 降频是 SLA 的隐形杀手：吞吐掉 20–40% 而监控不报错——throttle 原因码必须进巡检，性能基线注明时钟状态。
+- 时间目标：发现到摘除 5 分钟内（自动污点），发现到恢复 = 副本重建 + 模型加载（冷启动预算实测的依据）。
+- RMA 七步的⑥不能省：没验证的"修好的卡"上生产，是把故障推迟到 SLA 里爆发。
 
 ## 参考资料
 

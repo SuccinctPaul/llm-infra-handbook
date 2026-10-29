@@ -1,0 +1,141 @@
+---
+title: 实验 16 · RDMA 集合通信微基准
+description: 从 ib_write_bw 到 all_reduce_perf 的双机通信实验：测带宽-延迟曲线，做 NCCL ALGO/PROTO 对照，并用一份记录模板把"通信慢"拆到链路、算法与应用三层。
+sidebar_position: 8.16
+---
+
+# 实验 16 · RDMA 集合通信微基准
+
+> 目标：把"通信慢"从一句感觉，变成一条可复现的曲线和一张对照表。
+>
+> 前置：读[深挖 · RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive)与[集合通信](/part2/collective-communication)。
+>
+> **口径**：本实验的带宽与延迟都是本机/本集群实测值；不同网卡、交换机、MTU 与拓扑不可直接比较，报告里必须带环境。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | 2 节点，IB 或 RoCE，每节点 ≥1 张 GPU；节点间可免密 SSH |
+| 链路 | `ib_write_bw` 单流带宽达到标称线速的 85% 以上 |
+| 曲线 | 输出消息大小 8 B–8 GB 的带宽-延迟曲线（至少 8 个点） |
+| 对照 | 用两组 `NCCL_ALGO` / `NCCL_PROTO` 跑同一 all-reduce，给出差异 |
+| 归因 | 能判断瓶颈在链路、集合通信算法，还是应用层消息切分 |
+| 报告 | 一页：拓扑、命令、曲线、结论、下一步 |
+
+**降级规则**：如果没有第二台机器，改为"单机 2 卡 NCCL"，并在报告里显式标注“未覆盖跨机”；此时链路层验收改为检查 `nvidia-smi topo -m` 的 NVLink 拓扑。
+
+## 环境与版本
+
+```bash
+# 两端都执行，版本必须一致
+ibv_devinfo | head -20
+nvidia-smi topo -m
+python -c "import torch; print(torch.__version__, torch.cuda.nccl.version())"
+```
+
+应看到：`ibv_devinfo` 输出至少一个 `state: PORT_ACTIVE` 的端口；`nvidia-smi topo -m` 里 GPU 与网卡为 `PIX`/`PXB`，而不是 `SYS`。
+
+若不符合：端口 `PORT_DOWN` → 查光模块/交换机端口；拓扑为 `SYS` → 调整 PCIe 插槽或更换绑定 GPU。
+
+## 步骤 1：裸链路微基准
+
+```bash
+# 服务端（节点 B）
+ib_write_bw -d <dev> -F --report_gbits
+
+# 客户端（节点 A），<peer_ip> 为节点 B 的 IP
+ib_write_bw -d <dev> -F --report_gbits -n 100 <peer_ip>
+
+# 延迟
+ib_write_lat -d <dev> -F <peer_ip>
+```
+
+记录三个数字：带宽（GB/s 或 Gb/s，务必标单位）、平均延迟、P99 延迟。**先确认这两个数字正常，再往上测 NCCL**；链路层不正常时，后面所有结论都不可信。
+
+判据：
+
+```text
+200G 单流：24–26 GB/s 属正常（理论 25 GB/s）
+100G 单流：11–12 GB/s 属正常
+显著低于上述值：先查 MTU、QP 数量与 PCIe 拓扑
+```
+
+## 步骤 2：NCCL 集合通信
+
+```bash
+# 编译 nccl-tests（版本与 NCCL 对齐）
+git clone https://github.com/NVIDIA/nccl-tests.git
+cd nccl-tests && make MPI=1 MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
+
+# 双机 8 卡 all-reduce 扫描
+mpirun -np 16 -H nodeA:8,nodeB:8 \
+  ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1
+```
+
+输出里关注三列：`algbw`（算法带宽）、`busbw`（总线带宽）、`#wrong`。`#wrong` 必须为 0；非 0 说明数据被破坏，先停下查链路与内存。
+
+## 步骤 3：ALGO / PROTO 对照
+
+```bash
+# 固定大消息，比较算法
+NCCL_ALGO=Ring NCCL_PROTO=Simple mpirun -np 16 -H nodeA:8,nodeB:8 \
+  ./build/all_reduce_perf -b 1G -e 1G -f 2 -g 1
+NCCL_ALGO=Tree NCCL_PROTO=LL mpirun -np 16 -H nodeA:8,nodeB:8 \
+  ./build/all_reduce_perf -b 1G -e 1G -f 2 -g 1
+
+# 固定算法，比较协议（小消息）
+NCCL_ALGO=Ring NCCL_PROTO=LL     mpirun ... -b 64K -e 64K -f 2 -g 1
+NCCL_ALGO=Ring NCCL_PROTO=LL128  mpirun ... -b 64K -e 64K -f 2 -g 1
+```
+
+把四组结果填进下表（**示例结构，不是实测值**）：
+
+| 消息大小 | ALGO/PROTO | algbw | busbw | 结论 |
+|---|---|---|---|---|
+| 1 GB | Ring/Simple | 待填 | 待填 | 大消息基线 |
+| 1 GB | Tree/LL | 待填 | 待填 | 大消息下通常不如 Ring |
+| 64 KB | Ring/LL | 待填 | 待填 | 小消息基线 |
+| 64 KB | Ring/LL128 | 待填 | 待填 | 中消息折中 |
+
+## 预期结果
+
+- 曲线形状：小消息由延迟主导（带宽随消息增大而上升），大消息趋于平台（受链路带宽限制）。
+- 大消息：Ring 的 busbw 通常高于 Tree；小消息：Tree 的延迟通常低于 Ring。
+- 双机 8 卡：busbw 不应超过单卡链路带宽 × 0.9；超过说明统计口径有问题（例如把双向算成单向）。
+
+## 常见失败
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| `ib_write_bw` 连不上 | 端口未 ACTIVE / GID 选错 | `ibv_devinfo`、指定 `-x` GID |
+| 带宽只有一半 | 单 QP 测多流 / 跨 NUMA | 加 `-q` 多 QP；查拓扑 |
+| `#wrong` 非 0 | 内存越界或链路误码 | 查 MR 大小、交换机 CRC 计数 |
+| NCCL 卡在 init | 节点间 hostname/IP 不通 | `NCCL_DEBUG=INFO` 看握手 |
+| 容器里算法变差 | 拓扑不可见 | 透传 `/dev/infiniband` 与拓扑 |
+
+## 记录模板
+
+```markdown
+## RDMA 集合通信报告：<集群名> @ <日期>
+拓扑：<节点数> × <GPU 型号> × <网卡型号>，<IB/RoCE>，MTU=<值>
+链路：ib_write_bw __ GB/s，ib_write_lat __ µs（P99 __ µs）
+NCCL：<版本>，nccl-tests <commit>
+all-reduce 8B–8GB：busbw 峰值 __ GB/s @ __ 消息
+ALGO/PROTO 对照：Ring/Simple __，Tree/LL __，LL128 __
+结论：瓶颈在 <链路/算法/应用>，证据是 <指标>
+下一步：<一个动作>
+```
+
+## 小结
+
+- 通信排查的顺序是**链路 → 集合通信 → 应用**，跳步会把应用问题误判成网络问题。
+- 200G 单流 24–26 GB/s 是正常值；先做对单位换算，再谈优化。
+- ALGO 与 PROTO 是正交维度：小消息看延迟，大消息看带宽，NVSwitch 优先 NVLS。
+- 一份带环境的记录，比一句"网络没问题"有用得多。
+
+## 参考资料
+
+- [perftest](https://github.com/linux-rdma/perftest)｜[nccl-tests](https://github.com/NVIDIA/nccl-tests)
+- [NCCL 文档](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/overview.html)
+- [深挖 · RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive)

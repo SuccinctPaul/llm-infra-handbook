@@ -1,7 +1,7 @@
 ---
 title: 7.5 K8s GPU 生产配置全解
 description: 把推理负载正确地放进 K8s：Helm values 结构化与客户 overlay、GPU 资源语义、priorityClass 分级、NUMA 与 CPU manager、startup/readiness/liveness 分层设计原理、topology keys、共享内存与安全上下文。
-sidebar_position: 7.6
+sidebar_position: 7.5
 ---
 
 # 7.5 K8s GPU 生产配置全解
@@ -97,14 +97,14 @@ livenessProbe:     # 负责"要不要重启"——迟钝，宁可慢不可错杀
 ```yaml
 topologySpreadConstraints:
   - maxSkew: 1
-    topologyKey: nvidia.com/nvlink-domain     # TP 组同域（7.1 的亲和域落地）
+    topologyKey: nvidia.com/gpu.product     # 副本按卡型打散（避免全挤同一代际卡）
     whenUnsatisfiable: DoNotSchedule
   - maxSkew: 1
     topologyKey: topology.kubernetes.io/rack   # 副本跨机柜（5.6 的容灾落地）
     whenUnsatisfiable: ScheduleAnyway
 ```
 
-关键 key 的可用性依赖 device plugin/NFD 暴露的标签——**交付时先验证标签存在**（`kubectl get node -L nvidia.com/nvlink-domain`），不存在就用 nodeAffinity 按节点粒度兜底。
+注意：**spread 是打散副本，不是聚合 TP 组**——TP=8 的同域由"单 Pod 请求 8 卡"（下文 `limits: nvidia.com/gpu: 8`）保证；把 spread 理解成聚合是反的。key 的可用性依赖 device plugin/NFD 暴露的标签——**交付时先验证标签存在**（`kubectl get node -L nvidia.com/gpu.product`），不存在就用 nodeAffinity 按节点粒度兜底。
 
 ## 共享内存与 IPC（多卡 Pod 必修）
 
@@ -164,6 +164,10 @@ spec:
       volumes:
         - name: models
           persistentVolumeClaim: {claimName: model-store-pvc}
+# 注意：权重 PVC 必须是 local-path provisioner（本机盘），不能是共享网络 PVC——
+# 共享 PVC 会让多副本冷启动同时打满存储平面（运行时只读本地盘，
+# 见 [数据中心架构](/part4/datacenter-architecture) 第 3 节与冷启动工程页）。
+# 用共享 PVC 的前提：显式声明 local-path，且接受节点必须先有 weights 目录。
 ```
 
 ## 常见配置错误表
@@ -183,6 +187,13 @@ spec:
 - [ ] priorityClass 定义（三级）
 - [ ] 节点级配置清单（kubelet/device plugin/标签验证）
 - [ ] 配置决策记录（ADR：每项非常规配置的理由）
+
+## 本章小结
+
+- 探针分层：加载期失败归 startup、服务期劣化归 readiness、真死透才归 liveness——三者同阈值是两类事故的根源。
+- TP=8 的同域由"单 Pod 请求 8 卡"保证；topologySpread 是打散副本，理解反了就会精确制造"TP 组被拆"事故。
+- 多卡 Pod 必配 hostIPC 或大 shm：/dev/shm 默认 64MB 会让 NCCL 随机崩，这是故障表第一位。
+- 安全上下文按 Pod Security Standards restricted 落：安全评审要的是"例外可见"，不是"没有例外"。
 
 ## 参考资料
 

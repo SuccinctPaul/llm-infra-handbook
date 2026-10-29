@@ -1,0 +1,292 @@
+---
+title: 深挖 · CUTLASS / CuTe / Triton 底层
+description: 从 CUTLASS 五层抽象到 CuTe 的 Layout 代数、tiled MMA 与 mainloop，再到 Triton 的块级编程与 autotune；给出选型决策、vLLM/SGLang 中的实际落点与可运行对照。
+sidebar_position: 2.27
+---
+
+# 深挖：CUTLASS / CuTe / Triton 底层
+
+> 目标读者：能看懂 GEMM 阶梯，但还说不清“CUTLASS 的 tile 为什么这么选、Triton 的 autotune 为什么抖”的工程师。
+>
+> 版本快照：CUTLASS 3.x、Triton 3.x、CUDA 12.x。API 与目录结构随版本变化，以官方仓库与文档为准（具体参数以官方文档为准）。
+>
+> **口径**：本页的加速比都是"相对 cuBLAS / SDPA 的比值"，来自公开文档与作者复现的混合；不同 GPU、CUDA、CUTLASS 版本不可直接比较。
+
+## 0. 一张图看懂三者分工
+
+```text
+cuBLAS      闭源，形状标准时最快，不可改
+CUTLASS     开源 C++ 模板库，可改 tile/pipeline/epilogue，编译期展开
+CuTe        CUTLASS 3.x 的布局与张量代数层，描述“数据怎么排、指令怎么切”
+Triton      Python DSL，块级编程，运行时 JIT，改起来最快，极限性能略低
+```
+
+选择顺序通常是：**cuBLAS → CUTLASS → Triton → 手写 CUDA**。越往后越自由，也越容易把时间花在错误的地方。
+
+## 1. CUTLASS 的五层抽象
+
+CUTLASS 3.x 的 GEMM 不是“一个 kernel”，而是一组可组合的层次：
+
+| 层 | 职责 | 典型类型 |
+|---|---|---|
+| Collective | 把 MMA、copy、epilogue 组织成一个主循环 | `CollectiveMma`、`CollectiveBuilder` |
+| Kernel | 绑定 threadblock 形状、调度策略、共享存储 | `GemmUniversal`、`GemmKernel` |
+| Threadblock | 一个 CTA 内的 tile 形状与 warp 分工 | `ThreadblockShape` |
+| Warp | warp 级 MMA 与寄存器布局 | `MmaWarp` |
+| Instruction | 单条 PTX MMA / copy 指令 | `SM80_16x8x16_F32F16F16F32_TN` |
+
+**为什么分层重要**：当性能不对时，你可以定位到“是 tile 选错、pipeline 深度不够，还是 epilogue 没融合”，而不是只会改一个 `--tile` 参数。
+
+## 2. CuTe：Layout 是一张坐标到地址的映射
+
+### 2.1 三个基本量
+
+```text
+Shape:  每个模式有多少个元素
+Stride: 每个模式走一步，地址增加多少
+Layout: (Shape, Stride) 的组合，本质是一个函数 f(coord) -> index
+```
+
+```cpp
+// 行主序 4×8：坐标 (i,j) → i*8 + j
+Layout<Shape<_4,_8>, Stride<_8,_1>>   row_major;
+
+// 列主序 8×4：坐标 (i,j) → i + j*8
+Layout<Shape<_8,_4>, Stride<_1,_8>>   col_major;
+```
+
+CuTe 的 `Layout` 可以嵌套，用来同时描述“线程怎么排、值怎么排”：
+
+```cpp
+// (M,N) 分成 (M/128, 128) × (N/128, 128)，再按 warp 切
+auto tiled = logical_divide(layout, Tile<_128,_128>{});
+```
+
+`logical_divide` 把一个大布局切成“tile 索引 + tile 内索引”；`composition` 把两个布局串起来；`Swizzle<B,M,S>` 用异或重排 bank。CUTLASS 的“无 bank conflict”不是手写 padding，而是这几步组合出来的。
+
+### 2.2 一个手算例子
+
+```text
+布局：Shape (4,8), Stride (8,1)
+坐标 (2,3) → 2*8 + 3 = 19
+
+切成 Tile (2,4)：
+  tile 坐标 (1,0)，tile 内坐标 (0,3)
+  原坐标 = (1*2 + 0, 0*4 + 3) = (2,3) → 19
+```
+
+这就是 `logical_divide` 的直观含义：**不改变数据，只改变“你怎么索引它”**。CUTLASS 的 tile 形状、warp 分工、copy atom，都是在这个代数上做组合。
+
+### 2.3 tiled MMA
+
+```cpp
+using Mma = SM80_16x8x16_F32F16F16F32_TN;
+auto tiled_mma = make_tiled_mma(Mma{});
+// 一个 warp 负责的 tile：16×8×16 的整数倍
+auto thr_mma = tiled_mma.get_slice(threadIdx.x);
+auto frag_A = thr_mma.partition_fragment_A(sA);
+auto frag_B = thr_mma.partition_fragment_B(sB);
+auto frag_C = thr_mma.partition_fragment_C(sC);
+gemm(tiled_mma, frag_A, frag_B, frag_C);
+```
+
+`TN` 不是“转置”，而是 A 行主、B 列主的指令布局约定。**布局不匹配是 CUTLASS 报错的第一大来源**：A 的 stride、B 的 stride、smem 的 swizzle 必须和 MMA 的 atom 对上。
+
+## 3. mainloop 与 pipeline
+
+### 3.1 一个 mainloop 的四件事
+
+```text
+1) global → shared：cp.async / TMA
+2) shared → register：ldmatrix / LDSM
+3) register → tensor core：mma.sync / wgmma
+4) 跨 stage 同步：cp.async.commit/wait 或 mbarrier
+```
+
+CUTLASS 把这些封装成 `PipelineMainloop` 或 `PipelineTmaAsync`。你只需要给：
+
+```text
+StageCount、TileShape、ClusterShape、是否 TMA、是否 multicast
+```
+
+### 3.2 tile 形状怎么选
+
+约束先摆出来：
+
+```text
+SMEM = stages × (BM×BK + BK×BN) × dtype_bytes ≤ 每 SM 可用 SMEM / 驻留 Block 数
+寄存器 = 每线程累加器 + 操作数 ≤ 255
+```
+
+A100 BF16、3 stage、BM=BN=128、BK=32：
+
+```text
+SMEM = 3 × (128×32 + 32×128) × 2B = 49 KB
+```
+
+4 个 Block 驻留需要 196 KB，超过 164 KB，所以只能 3 个 Block；occupancy 约 37.5%（3×8/64，按 256 线程/Block 估算）。把 BK 降到 16，SMEM 减半，可以换更高 occupancy，但每轮的有效计算变少。
+
+| 目标 | 调整 | 代价 |
+|---|---|---|
+| 提高 occupancy | 减小 BM/BN/BK 或 stage | 单轮计算少、同步多 |
+| 提高单轮效率 | 增大 tile | SMEM/寄存器压力、尾块浪费 |
+| 掩盖加载 | 增加 stage | SMEM 线性增长 |
+| 减少发射开销 | TMA + warp specialization | 复杂度、动态 shape 支持差 |
+
+**没有通用最优 tile**。CUTLASS 的 heuristic 也是按形状查表；最终要在目标形状上扫一遍。
+
+## 4. epilogue：最容易被忽略的一半
+
+GEMM 的 epilogue 不是“写回”这么简单：
+
+```text
+C = alpha × (A×B) + beta × C_source
+→ 可选 bias、activation、dtype 转换、layout 转换、split-K 归约
+```
+
+融合 epilogue 的价值：省掉一次 HBM 往返。以 128×128 fp16 输出为例，写回再读回是 64 KB 的额外流量；在 decode 的瘦 GEMM 上，这可能就是主要成本。
+
+CUTLASS 用 `LinearCombination` 或 `EpilogueVisitorTree` 描述；Triton 则直接在 kernel 末尾做 `acc * alpha + bias`。**先确认 epilogue 是否融合，再谈主循环优化**，顺序反了会白忙。
+
+## 5. Triton：块级编程的取舍
+
+### 5.1 一个最小 matmul
+
+```python
+import torch, triton, triton.language as tl
+
+@triton.jit
+def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
+                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BK, other=0.0)
+        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BK, other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BK
+        b_ptrs += BK * N
+
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(tl.float16), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+```
+
+启动：
+
+```python
+grid = lambda META: (triton.cdiv(M, META["BM"]), triton.cdiv(N, META["BN"]))
+matmul_kernel[grid](a, b, c, M, N, K, BM=128, BN=128, BK=32)
+```
+
+### 5.2 autotune 的正确用法
+
+```python
+@triton.autotune(
+    configs=[
+        triton.Config({"BM": 128, "BN": 128, "BK": 32}, num_stages=3, num_warps=8),
+        triton.Config({"BM": 128, "BN": 64,  "BK": 64}, num_stages=4, num_warps=8),
+        triton.Config({"BM": 64,  "BN": 128, "BK": 64}, num_stages=4, num_warps=4),
+    ],
+    key=["M", "N", "K"],
+)
+```
+
+三个坑：
+
+1. `key` 只包含运行时形状，不包含 dtype；换 dtype 会复用错误配置。
+2. 第一次运行包含编译与 autotune 开销，基准测试要预热。
+3. autotune 在真实服务里可能触发编译抖动；生产上应把选好的配置写成固定值。
+
+### 5.3 Triton 与 CUTLASS 的差异
+
+| 维度 | CUTLASS | Triton |
+|---|---|---|
+| 抽象 | 布局代数 + 模板组合 | 块级张量 + 编译器生成 |
+| 极限性能 | 更高，能精确控制 pipeline 与指令 | 接近，但受编译器调度限制 |
+| 开发速度 | 慢，编译期错误难读 | 快，Python 内联 |
+| 动态 shape | 需实例化多套 kernel | 天然支持 |
+| 适合 | 固定形状、追求最后 20% | 新算子、快速验证、形状多变 |
+
+## 6. 选型决策
+
+| 场景 | 首选 | 理由 |
+|---|---|---|
+| 标准 GEMM、形状固定 | cuBLAS | 厂商调优，通常最快 |
+| 需要融合 epilogue / 特殊布局 | CUTLASS | 可改 epilogue 与 mainloop |
+| 新算子、研究原型、形状多变 | Triton | 开发快，动态 shape 友好 |
+| 需要 warp specialization / TMA 精细控制 | CUTLASS 或手写 CUDA | Triton 的调度可控性较弱 |
+| 需要 tile 级编程但不想写 CUTLASS 模板 | TileLang | Python DSL，编译到 CUDA/HIP，可读与性能兼得；DeepSeek 的 TileKernels 算子库即用它实现，含 MoE 路由、量化与 Engram |
+| 面向 Hopper/Blackwell 的注意力 / MoE kernel | ThunderKittens | 汇编级 tile 原语，主打极低发射开销 |
+| 只差最后 5% 且已定位到指令级 | 手写 CUDA | 成本最高，收益最小 |
+
+## 7. 在 vLLM / SGLang 里落在哪
+
+| 计算 | 常见实现 | 抽象层 |
+|---|---|---|
+| Prefill/Decode 注意力 | FlashAttention、FlashInfer、Triton attention、TileLang/ThunderKittens（部分新算子） | 引擎后端注册表 |
+| GEMM / QKV / O | cuBLAS、CUTLASS、torch.mm | 框架算子 |
+| MoE GroupGEMM | CUTLASS grouped GEMM、fused MoE kernel | 引擎自定义 op |
+| RMSNorm / RoPE / 采样 | Triton 或自定义 CUDA | 引擎自定义 op |
+| 通信 | NCCL、DeepEP | 引擎通信层 |
+
+读源码时先确认“这个 op 是库调用还是引擎自研”，再决定要不要读 kernel。大多数性能问题不在 GEMM 本身，而在布局转换与不必要的物化。
+
+## 8. 可运行对照
+
+### 8.1 Triton 版
+
+```bash
+pip install triton
+python triton_matmul.py --m 4096 --n 4096 --k 4096 --dtype bf16
+```
+
+应看到：脚本打印 `triton ms`、`torch.mm ms` 与 `ratio`；BF16、4096³ 上 Triton 通常能达到 cuBLAS 的 70–90%，具体随版本与卡型变化。
+
+### 8.2 CUTLASS 版
+
+```bash
+git clone https://github.com/NVIDIA/cutlass
+cd cutlass
+cmake -S . -B build -DCUTLASS_ENABLE_EXAMPLES=ON
+cmake --build build --target 00_basic_gemm -j
+./build/examples/00_basic_gemm/00_basic_gemm
+```
+
+应看到：示例跑完并打印 `Passed`；如果编译失败，先确认 CMake 与 CUDA 架构 flag，具体目标名以官方 README 为准。
+
+## 9. 陷阱与边界
+
+| 陷阱 | 表现 | 根因 |
+|---|---|---|
+| CuTe 布局不匹配 | 编译期报错，错误信息很长 | A/B 的 stride 与 MMA atom 的 TN 约定不一致 |
+| 把 `TN` 当转置 | 结果错或性能差 | 它是指令布局约定，不是数学转置 |
+| Triton `num_stages` 拉满 | 编译失败或 SMEM 溢出 | stage × block 超过 SMEM |
+| autotune key 漏 dtype | 换精度后变慢 | 配置缓存命中错误 |
+| 只看 Triton 单 kernel | 端到端没变 | 布局转换、框架调度、内存分配占了时间 |
+| CUTLASS 直接上大 tile | 小 shape 反而慢 | 尾块浪费与 occupancy 下降 |
+
+## 小结
+
+- CUTLASS 的价值是“可组合的五层抽象”，CuTe 的 Layout 是坐标到地址的函数；理解这两件事，才能改对 tile。
+- mainloop 的四件事是 copy、ldmatrix、mma、同步；tile 形状由 SMEM、寄存器、occupancy 三者共同约束，没有通用最优。
+- epilogue 融合常比主循环优化更划算，先确认有没有多一次 HBM 往返。
+- Triton 用开发速度换极限性能；生产上把 autotune 结果固化，避免运行时抖动。
+- 选型顺序是 cuBLAS → CUTLASS → Triton → 手写 CUDA；每往下一层，都要有 profile 证据。
+
+## 参考资料
+
+- [CUTLASS Documentation](https://docs.nvidia.com/cutlass/)｜NVIDIA，五层抽象、CollectiveBuilder 与 epilogue 的官方说明
+- [CUTLASS GitHub](https://github.com/NVIDIA/cutlass)｜NVIDIA，示例、CuTe 教程与版本变更
+- [CuTe Tutorial](https://github.com/NVIDIA/cutlass/tree/main/media/docs/cpp/cute)｜NVIDIA，Layout、composition、swizzle 的一手教程
+- [Triton Tutorials](https://triton-lang.org/main/getting-started/tutorials/)｜OpenAI/Triton，matmul 与 autotune 的官方示例
+- [FlashAttention GitHub](https://github.com/Dao-AILab/flash-attention)｜Dao-AILab，工业级 attention kernel 的实现参考
+- [vLLM Documentation](https://docs.vllm.ai/)｜vLLM，后端注册表与自定义 op 的落点

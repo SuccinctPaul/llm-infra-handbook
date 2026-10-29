@@ -15,28 +15,73 @@ L     层数
 d     模型维度
 h_q   Q 头数；h_kv = KV 头数；d_h = 每头维度
 V     词表大小；S = 序列长度；B = 并发数
-每 token 每层 KV 字节 = 2 × h_kv × d_h × bytes
+bytes 每元素字节数（FP16 = 2）
+
+MHA / GQA / MQA：每 token 每层 KV = 2 × h_kv × d_h × bytes
+                  （2 = K 与 V 各一份）
+MLA：每 token 每层 KV = (d_c + d_R) × bytes
+      ↑ 无 2：K/V 共用同一低秩潜向量，这是它省显存的结构性原因
 ```
 
 ## 2. 成本对比总表
 
-| 架构 | KV 每 token 每层 | decode 每步读取 | prefill 计算 | 说明 |
-|---|---|---|---|---|
-| MHA | 2·d | 最大 | O(S²) | 基线 |
-| GQA（h_kv = h_q/g） | 2·d/g | 缩小 g 倍 | 同 MHA | 开源默认 |
-| MQA（h_kv=1） | 2·d_h | 最小（非 MLA） | 同 MHA | 端侧常用 |
-| **MLA** | 2·d_c + d_R | **潜向量级** | 略增（需吸收） | 训练时即压缩 |
-| SWA | 2·d·w/S（窗口） | 窗口级 | O(S·w) | 长上下文友好 |
-| 线性注意力 | 状态矩阵（固定） | 状态级 | O(S) | 无 KV 但状态压缩有损 |
+### 2.1 符号形式（与具体参数无关）
 
-> MLA 的"略增"指 prefill 需计算潜向量投影；decode 因矩阵吸收反而更省（见 [MLA 深挖](/part1/mla-deep-dive)）。
+| 架构 | KV 每 token 每层（字节） | 相对 MHA | prefill 计算 | 说明 |
+|---|---|---|---|---|
+| MHA | 2·d·bytes | 1× | O(S²) | 基线 |
+| GQA（h_kv = h_q/g） | 2·d·bytes/g | 1/g | 同 MHA | 开源默认 |
+| MQA（h_kv=1） | 2·d_h·bytes | 1/h_q | 同 MHA | 端侧常用 |
+| **MLA** | **(d_c + d_R)·bytes** | 与头数无关 | 略增（需吸收） | 训练时即压缩 |
+| SWA | 2·d·bytes·w/S | 1/(S/w) | O(S·w) | 长上下文友好 |
+| 线性注意力 | 状态矩阵（固定，与 S 无关） | — | O(S) | 无 KV，但状态压缩有损 |
+
+> MLA 没有 `2×`：K 与 V 都由同一个潜向量 `c_t` 经不同上投影得到，缓存只存 `c_t` 与解耦 RoPE 的 `k_rope` 各一份。
+
+### 2.2 代入实数（L=32、d=4096、h_q=32、h_kv=8、d_h=128、d_c=512、d_R=64、FP16、S=8k、B=32）
+
+| 架构 | 每 token 每层（字节） | KV 总量（32 并发 × 8k） | 单序列 8k 每步读 KV | 单步 ITL 下界（3.35 TB/s） |
+|---|---|---|---|---|
+| MHA | 16 KiB | 128 GiB | 4 GiB | ≈1.28 ms |
+| GQA | 4 KiB | 32 GiB | 1 GiB | ≈0.32 ms |
+| MQA | 512 B | 4 GiB | 128 MiB | ≈0.04 ms |
+| **MLA** | **1152 B** | **9 GiB** | **288 MiB** | **≈0.09 ms** |
+
+三点读法：
+
+1. **MHA 的 128 GiB 已经装不进单张 80 GB 卡**——这组参数下 MHA 只能靠 TP=8 或降并发，表格本身就在证明"MHA 不可用于 8k × 32 并发"；
+2. **GQA 相对 MHA 是 4× 改善（= g = h_q/h_kv = 32/8）**，这是开源模型默认 GQA 的全部理由；
+3. **MLA 比 GQA 再小 3.6×、比 MHA 小 14×**，且它的大小与 KV 头数无关——所以 MLA 模型的并行策略不能照抄 GQA（TP 切不动 KV，副本份数 `max(1, TP/h_kv)`，见 [并行策略](/part2/multi-gpu-parallelism)）。
+
+> ITL 下界按「每步读一遍单序列全量 KV ÷ HBM 带宽」估算，未计权重读取与 kernel 效率；实际 ITL 还要叠加权重项。口径见 [推理数学工具箱](/part1/inference-math-toolkit)。
+
+### 2.3 再加一列：TP 之后每卡还剩多少
+
+上表是**集群总量**。真正决定能开多少并发的是每卡实占，而它取决于"KV 能不能按头切开"：
+
+```text
+副本份数 r = max(1, TP / h_kv)
+每卡实占   = 集群总量 × r / TP
+```
+
+| 架构 | 集群 KV 总量 | h_kv | TP=8 的 r | TP=8 每卡实占 | 改按请求切（8 卡） |
+|---|---|---|---|---|---|
+| MHA | 128 GiB | 32 | 1 | 16 GiB | 16 GiB（无必要） |
+| GQA | 32 GiB | 8 | 1 | 4 GiB | 4 GiB（无必要） |
+| MQA | 4 GiB | 1 | 8 | 4 GiB | 0.5 GiB |
+| **MLA** | **9 GiB** | **1** | **8** | **9 GiB** | **1.1 GiB** |
+
+读法：**MLA 的 4 倍优势在 TP 下被原样还了回去**——9 GiB/卡 反而比 GQA 的 4 GiB/卡 更贵。原因是 GQA 的 KV 有 8 个头可以分，MLA 只有 1 份潜向量；换成按请求切（DP-Attention），9 GiB ÷ 8 = 1.1 GiB 才兑现，约为 GQA 的 1/3.6。
+
+这就是「MLA 的并行策略不能照抄 GQA」的定量版本。机制与三条出路（DP-Attention / DCP / 忍冗余）见 [MLA 深挖](/part1/mla-deep-dive) 第 5 节。
 
 ## 3. 统一计算脚本
 
 ```python
 def arch_cost(arch, layers=32, d=4096, h_q=32, h_kv=8, head_dim=128,
-              d_c=512, d_rope=64, window=None, dtype_bytes=2, seq_len=8192, batch=32):
-    """返回 (KV 总 GiB, decode 每步 KV 读取 MiB)"""
+              d_c=512, d_rope=64, window=2048, dtype_bytes=2,
+              seq_len=8192, batch=32):
+    """返回 (KV 总量 GiB, 单序列每步读 KV MiB)"""
     if arch == "mha":
         kv_per_tok = 2 * d
     elif arch == "gqa":
@@ -44,28 +89,34 @@ def arch_cost(arch, layers=32, d=4096, h_q=32, h_kv=8, head_dim=128,
     elif arch == "mqa":
         kv_per_tok = 2 * head_dim
     elif arch == "mla":
-        kv_per_tok = d_c + d_rope                     # 潜向量 + 解耦 RoPE
+        kv_per_tok = d_c + d_rope                     # 潜向量 + 解耦 RoPE，无 2×
     elif arch == "swa":
-        kv_per_tok = min(2 * h_kv * head_dim * window, 2 * h_kv * head_dim * seq_len)
+        kv_per_tok = min(2 * h_kv * head_dim * window,
+                         2 * h_kv * head_dim * seq_len)
     else:
         raise ValueError(arch)
     kv_gib = kv_per_tok * layers * seq_len * batch * dtype_bytes / 1024**3
-    decode_read_mib = kv_per_tok * layers * dtype_bytes / 1024**2   # 每步读取全部 KV
-    return round(kv_gib, 2), round(decode_read_mib, 2)
+    # decode 每步要读一遍「该序列的全部 KV」，所以必须含 seq_len（不含 batch：
+    # 多并发是不同序列各读各的，不改变单请求 ITL）
+    read_mib = kv_per_tok * layers * seq_len * dtype_bytes / 1024**2
+    return round(kv_gib, 2), round(read_mib, 2)
 
 for a in ("mha", "gqa", "mqa", "mla"):
     kv, read = arch_cost(a)
-    print(f"{a:>4}: KV(32并发,8k)={kv:>7} GiB  decode每步读KV={read:>6} MiB")
+    print(f"{a:>4}: KV(32并发,8k)={kv:>7} GiB  单序列每步读={read:>8.1f} MiB")
 ```
 
-典型量级结论（32 层、8k 上下文、32 并发、FP16）：
+实跑输出（与本页 2.2 表一致，改动参数后以脚本为准）：
 
 ```text
-MHA:  KV ≈ 64 GiB      decode 每步读 KV ≈ 256 MiB
-GQA:  KV ≈ 16 GiB      decode 每步读 KV ≈ 64 MiB
-MLA:  KV ≈ 3.2 GiB     decode 每步读 KV ≈ 36 MiB
-→ 同硬件下并发上限相差 4–20×，这就是架构选型即成本选型
+ mha: KV(32并发,8k)=  128.0 GiB  单序列每步读=  4096.0 MiB
+ gqa: KV(32并发,8k)=   32.0 GiB  单序列每步读=  1024.0 MiB
+ mqa: KV(32并发,8k)=    4.0 GiB  单序列每步读=   128.0 MiB
+ mla: KV(32并发,8k)=    9.0 GiB  单序列每步读=   288.0 MiB
+→ 同显存下并发上限相差 4×（对 GQA）到 32×（对 MQA），这就是架构选型即成本选型
 ```
+
+> **口径提醒**：`decode_read_mib` 是**单序列**每步读取量，对应 ITL；KV 总量才对应并发上限。两者差一个 `batch`，混用会把并发上限算错 32 倍。
 
 ## 4. 从成本到部署形态的映射
 
@@ -73,7 +124,7 @@ MLA:  KV ≈ 3.2 GiB     decode 每步读 KV ≈ 36 MiB
 |---|---|---|
 | KV 巨大、并发受限 | MHA | 小 batch、低并发、短序列 |
 | KV 中等、生态优先 | GQA | 标准 TP/DP，通用场景 |
-| KV 极小、高并发 | MLA | 大 batch 高并发 decode（DeepSeek 路线） |
+| KV 极小、高并发 | MLA | 大 batch 高并发 decode（DeepSeek 路线）；并行必须走 DP-Attention，TP 下每卡仍是全量 |
 | 超长上下文 + 质量优先 | SWA/NSA + GQA/MLA | CP + 分层缓存 |
 | 端侧/低功耗 | MQA/GQA + INT4 | 单卡、量化 |
 
@@ -106,7 +157,7 @@ MoE ：权重显存 = P_total × bytes；每 token 计算 = 2P_active FLOPs
 
 ## 小结
 
-架构的成本结构可以用三个数字完全刻画：**KV 每 token 字节、每 token 计算量、权重显存**。三个数字定了，部署形态、并行策略与优化路线就基本定了——这就是"架构决策 = 推理成本决策"的定量版本。
+架构的成本结构可以用三个数字完全刻画：**KV 每 token 字节、每 token 计算量、权重显存**。三个数字定了，部署形态、并行策略与优化路线就基本定了。再加第四个——副本份数 `r = max(1, TP/h_kv)`——因为集群总量不等于每卡实占，而后者才是并发的真正约束。这就是"架构决策 = 推理成本决策"的定量版本。
 
 ## 参考资料
 

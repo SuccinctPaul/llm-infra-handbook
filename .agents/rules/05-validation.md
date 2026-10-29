@@ -38,6 +38,7 @@ npm run check                             # validate + check-mdx（两步，见 
 | ARC-007 | 总纲声明行数与实际漂移 | 更新总纲数字或正文 |
 | ARC-008 | 总纲章节表 vs 正文第 N 章（漏登记 error / 待写 warn / 标题不一致 error） | 按三种情况分别修 |
 | ARC-009 | 页面不在已知目录（本仓未配 `knownDirs`，不执行） | — |
+| ARC-010 | `sidebar_position` 组内撞号，或与标题编号（`N.M`）不一致 | 按「01-architecture.md」§5 的编号表重排；标题号不许动（全书按它交叉引用） |
 
 ### TXT · 文本与表格
 

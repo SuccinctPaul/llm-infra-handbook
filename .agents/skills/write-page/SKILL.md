@@ -24,12 +24,14 @@ description: 新增或重写《云端大模型推理手册》的页面时使用�
 4. **建页**：
 
    ```bash
-   node scripts/new-page.mjs <part> <slug> "标题"
-   # 例：node scripts/new-page.mjs part3 quota-management "延伸 · 配额与准入治理"
+   node scripts/new-page.mjs <profile> <slug> [--title "标题"] [--dir sub/dir]
+   # 例：node scripts/new-page.mjs chapter quota-management --title "延伸 · 配额与准入治理" --dir part3
+   # 例：node scripts/new-page.mjs deploy-eng network-and-ports --title "7.3 网络需求与端口清单"
    ```
 
-   脚本会生成 frontmatter + 骨架 + `vocs.config.ts` 里的 sidebar 条目（位置插在该组末尾）。
-   页面模板在 `templates/page.mdx`，需要调整改它，别改生成结果。
+   `<profile>` 取 `harness.config.json` 的 `pageTypes` 键（`chapter` / `deep` / `delivery` / `deploy-eng` / `labs` / `part-index` / `delivery-index` 等）；`--dir` 是 `src/pages/` 下的子目录，不给就落在内容根目录。
+   脚本会生成 frontmatter + 骨架，并按 profile 给出 `sidebar_position` 建议；**侧边栏条目仍需人工在 `vocs.config.ts` 登记**（`npm run sync-nav` 可查出漏登记）。
+   页面模板在 `templates/page.mdx`（profile 专用模板优先），需要调整改它，别改生成结果。
 
 ## 2. 写内容
 

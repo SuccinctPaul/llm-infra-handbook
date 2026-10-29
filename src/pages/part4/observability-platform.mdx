@@ -14,6 +14,7 @@ sidebar_position: 4.23
 - **前置知识**：[第 16 章](/part3/observability-slo)的指标体系、[实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)的 metrics 验收。
 - **口径说明**：指标名以各官方文档为准；DCGM 字段需按部署的采集配置逐项核对是否存在。
 - 分工：总体蓝图见 [5.4 可观测平台](/part5/observability)；本页是四层信号与 PromQL 落地的工程深挖。
+- **上下游**：上游 [实战 · vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)（metrics 验收是部署的出口准则之一）；下游 [实战 · 性能压测平台与方法](/part4/load-testing-platform) 与 [延伸 · 高可用、容灾与多活设计](/part4/ha-dr-multiactive)。
 
 ## 核心内容
 
@@ -69,7 +70,7 @@ PromQL 落地用 `prometheus` 语言块存放（本仓库围栏语言约定）�
 # P99 TTFT（histogram_quantile 用法以 Prometheus 文档为准）
 # vllm:time_to_first_token_seconds
 # KV 压力：vllm:kv_cache_usage_perc 接近 1 且等待队列非零 → 扩容或降并发
-# 缓存有效性：vllm:prefix_cache_hits / vllm:prefix_cache_queries 突降 → 查路由与前缀
+# 缓存有效性：vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total 突降 → 查路由与前缀
 ```
 
 告警分三级：SLO 烧毁率（对业务）、队列与占用（对容量）、采集缺失（对可观测自身）。第三级最重要：指标断流本身必须告警，否则你会在盲飞中度过整个故障。
@@ -99,7 +100,8 @@ PromQL 写进 Recording Rules，不要每次临场写（函数与 label 以部�
 
 ```text
 # P99 TTFT（5 分钟窗口，直方图分位数函数用法以 Prometheus 文档为准）
-# histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+# histogram_quantile(0.99, sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+# ↑ 多模型部署必须带 model_name 分组：只按 (le) 聚合会把不同模型的延迟混成一条线
 # KV 压力：占用超 0.9 且等待队列非零 → 扩容或降并发
 # 缓存有效性突降：命中率 1 小时环比下跌超阈值 → 查前缀污染或路由打散
 ```
@@ -119,8 +121,8 @@ PromQL 写进 Recording Rules，不要每次临场写（函数与 label 以部�
       "title": "TTFT P99 / ITL P90",
       "type": "timeseries",
       "targets": [
-        { "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))" },
-        { "expr": "histogram_quantile(0.90, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket[5m])))" }
+        { "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))" },
+        { "expr": "histogram_quantile(0.90, sum by (le, model_name) (rate(vllm:inter_token_latency_seconds_bucket[5m])))" }
       ]
     },
     {

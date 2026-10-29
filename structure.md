@@ -1,4 +1,4 @@
-# 《云端大模型推理：从模型原理到 MaaS 平台》写作规划（v2）
+# 《云端大模型推理：从模型原理到 MaaS 平台》写作规划（v5）
 
 > **主题定位**：本书聚焦**云端大模型推理**，一切内容围绕一个核心目标展开——
 > **让读者能够从 0 开始理解、搭建并优化一套高可用、高性能、低成本的 Model-as-a-Service（MaaS）平台。**
@@ -17,7 +17,7 @@
 
 ### 1.3 多卡协同与异构算力：问题、方案、开放问题
 **修订**：第二部分用三章处理——
-- 第 9 章「多卡协同」：TP/PP/DP/DP-Attention/EP/ETP/CP 全景、集合通信开销模型、计算-通信重叠、大规模 MoE 专家并行（Wide-EP、EPLB、DeepEP 两种模式）、DeepSeek-R1 671B 部署解剖；
+- 第 9 章「多卡协同」：TP/PP/DP/DP-Attention/EP/ETP/CP 全景、集合通信开销模型、计算-通信重叠、DP-Attention 的 KV 冗余系数、PP 的气泡/延迟/通信三本账、大规模 MoE 专家并行（Wide-EP、EPLB、DeepEP 两种模式）、DeepSeek-R1 671B 部署解剖；
 - 第 10 章「PD 分离与 KVCache 中心化架构」：Mooncake / DistServe / SplitWise / Dynamo / llm-d、传输层（Transfer Engine / NIXL / RDMA）；
 - 第 11 章「异构算力」：**四层异构**（阶段异构 / 模块异构 / 实例异构 / 分层异构）、统一抽象与池化（HAMi vGPU、昇腾 vNPU、GPUStack、EffectiveGPU）、迁移成本，**开放问题单独成节（left open）**。
 
@@ -69,6 +69,49 @@
 | 第 21 章 | 云厂商 MaaS 案例研究 |
 | 第 22 章 | 实战：从零搭建一个 MaaS 平台 |
 | 第 23 章 | 开放问题与未来趋势 |
+
+### 2.0.1 交付三篇规范清单（v5 起与 ARC-008 同级的对账对象）
+
+> 第 1–23 章是"怎么建"；下面三篇是"怎么卖、怎么交、怎么持续收钱"（商业目标 B：平台交付/代运营）。它们的 H1 是 `N.M 标题` 格式，与 `sidebar_position` 一一对应（ARC-010 机器检查）。
+
+| 篇 | 编号 | 标题 |
+|---|---|---|
+| Part 5 | 5.1 | 机房与异构机器部署架构 |
+| Part 5 | 5.2 | 机器资源管理：开源方案选型与配额设计 |
+| Part 5 | 5.3 | vLLM 部署与调试：从单卡到多卡 |
+| Part 5 | 5.4 | 可观测平台：指标、日志与追踪 |
+| Part 5 | 5.5 | 性能测试平台：负载、口径与回归门禁 |
+| Part 5 | 5.6 | 高可用、多活与容灾设计 |
+| Part 5 | 5.7 | AI 网关：选型、核心能力与生产陷阱 |
+| Part 5 | 5.8 | LMCache 与推理成本工程 |
+| Part 5 | 5.9 | 多租户管理：隔离、配额与公平 |
+| Part 5 | 5.10 | 多租户上下文管理：KV、会话与缓存污染 |
+| Part 5 | 5.11 | 多模型异构部署 |
+| 服务商篇 | 6.1 | 需求调研与方案设计 |
+| 服务商篇 | 6.2 | 项目 Playbook：阶段、交付物与报价 |
+| 服务商篇 | 6.3 | 企业私有化特有工程 |
+| 服务商篇 | 6.4 | 服务目录与 SLA 设计 |
+| 服务商篇 | 6.5 | 代运营日常 SOP |
+| 服务商篇 | 6.6 | 服务商视角的多客户运营 |
+| 服务商篇 | 6.7 | 合同与责任边界 |
+| 服务商篇 | 6.8 | 定价与单位经济 |
+| 服务商篇 | 6.9 | 合规备案与开源 License 审查 |
+| 服务商篇 | 6.10 | 客户接入与联调支持 |
+| 部署工程篇 | 7.1 | 全栈版本兼容矩阵与升级评估 |
+| 部署工程篇 | 7.2 | 镜像工程与内网制品分发 |
+| 部署工程篇 | 7.3 | 网络需求与端口清单（硬交付物） |
+| 部署工程篇 | 7.4 | TLS/PKI 工程：企业证书体系集成 |
+| 部署工程篇 | 7.5 | K8s GPU 生产配置全解 |
+| 部署工程篇 | 7.6 | 模型加工流水线：从 HF 权重到交付制品 |
+| 部署工程篇 | 7.7 | 私有化 RAG 基础设施 |
+| 部署工程篇 | 7.8 | 备份与容灾恢复剧本 |
+| 部署工程篇 | 7.9 | 现场诊断 SOP（4 小时版） |
+| 部署工程篇 | 7.10 | 交付文档八件套 |
+| 部署工程篇 | 7.11 | GPU 硬件运维：故障判定、隔离与 RMA |
+| 部署工程篇 | 7.12 | RAG 检索质量：分块、混合检索与重排 |
+| 部署工程篇 | 7.13 | 国产加速卡与信创环境落地 |
+
+配套：Labs 实验 1–12（`src/pages/labs/`），其中实验 4–7、12 是 Part 5 与部署工程篇的动手材料。
 
 
 ### 第一部分：地基层 —— 大模型与推理基础原理（第 1–6 章）
@@ -159,8 +202,10 @@
 - 9.2 通信原语与开销模型：NCCL、all-reduce/all-gather/all-to-all、带宽-延迟-消息量分析
 - 9.3 计算-通信重叠：overlap、双 batch overlap、ping-pong pipeline（MegaScale-Infer）
 - 9.4 大规模 MoE 专家并行：Wide-EP（每 GPU 少专家）、EPLB（静态/在线专家重分配）、DeepEP 两种模式的"相变"（batch 大小决定通信是否反超收益）
-- 9.5 多机部署形态：Ray executor、LeaderWorkerSet、StormService
-- 9.6 案例：DeepSeek-R1 671B 生产部署解剖（EP 度、P/D 节点配比、278 节点日成本核算）
+- 9.5 DP-Attention：MLA 的 KV 切不动（`r = max(1, TP/h_kv)`）、四步流水、三条出路（DP-Attention / DCP / 忍冗余）
+- 9.6 流水线并行：气泡两形态 `(P−1)/(M+P−1)` 与 `min(1, M/P)`、ITL 不随 P 缩短（`W/Bw` 地板）、WIP ×P 与"PP 不是容量工具"、通信量比 `2L(N−1)/N`、vLLM 三条适用条件
+- 9.7 多机部署形态：Ray executor、LeaderWorkerSet、StormService
+- 9.8 案例：DeepSeek-R1 671B 生产部署解剖（EP 度、P/D 节点配比、278 节点日成本核算）
 - **性能分析**：EP 度与 batch size 的定量关系；通信开销的临界点
 - **关键决策**：一个 70B Dense 与一个 671B MoE 的并行策略推导
 
@@ -316,6 +361,8 @@
 - **附录 D**：基准测试数据表（**所有性能数字以自测复现为准**，书中仅记录测量方法与口径）
 - **附录 E**：学习路径（入门 2 周 / 进阶 2 月 / 专家半年+）
 - **附录 F**：每章配套代码与实验映射（docs ↔ code 对照表）
+- **附录 G**：常见决策问答（FAQ）
+- **附录 H**：速查卡片集
 
 ## 四、贯穿全书的标记约定
 
@@ -338,11 +385,28 @@
 | 深挖 · 推理定量工具箱 | 第一部分 | 显存账本、Roofline 时延下界、并发上限、排队论、goodput 曲线、成本模型（可运行脚本） |
 | 深挖 · PagedAttention 源码走读 | 第一部分 | vLLM V1 BlockPool / SGLang RadixCache、命中率实验方法论、调优对照表 |
 | 深挖 · 投机解码的数学 | 第一部分 | 接受率 α、最优 draft 长度 k\*、与 batch 的交互、实测方法 |
+| **深挖 · 稀疏注意力：NSA 与 DSA** | 第一部分 | **NSA 三条通路、DSA lightning indexer 公式与 top-k、加速比上限 d_kv/d_i、索引器额外显存、前缀缓存/PD 传输的连带影响** |
+| 深挖 · 模型稀疏化与结构化剪枝 | 第一部分 | 2:4 结构化稀疏的硬件加速原理与 2× 上限、SparseGPT/Wanda、稀疏与量化误差叠加 |
+| 深挖 · 蒸馏与小模型推理成本 | 第一部分 | offline/online 蒸馏、logits 蒸馏 loss、蒸馏-量化-投机解码的叠加顺序 |
 | 深挖 · 推理调度器设计 | 第二部分 | 调度问题形式化、token 预算 tradeoff、优先级与公平性、抢占、CPU 瓶颈识别 |
-| 深挖 · 推理 Kernel 优化 | 第二部分 | GPU 执行模型、FlashAttention tile/online softmax、CUTLASS、融合算子、GroupGEMM、CUDA graph 坑 |
+| 深挖 · 推理 Kernel 优化 | 第二部分 | GPU 执行模型、FlashAttention 四代的瓶颈账（FA3 异步与 FP8 的 head_dim 限制、FA4 的 SFU 地板与 TMEM/2-CTA、decode 的转折 batch）、CUTLASS、融合算子、GroupGEMM、CUDA graph 坑 |
 | 深挖 · MoE 推理服务工程 | 第二部分 | 显存-负载-通信三难、EP 度与 regime、EPLB 重排、量化策略、失败模式 |
 | **深挖 · 引擎后端与特性兼容矩阵** | 第二部分 | **后端注册表与选择逻辑、特性×特性/×硬件矩阵、编译等级、进程架构与 CPU 预算、NUMA** |
 | **深挖 · GPU 共享原语：MIG、MPS 与 vGPU** | 第二部分 | **五个隔离层次、MIG 硬件分区与 profile、MPS 上下文共享、软切分的代价、选型决策** |
+| **深挖 · 端侧与边缘推理系统** | 第二部分 | **端侧 roofline（两点定标、脊线 178/52、上下文税、功耗第三轴）、统一内存与 -ngl 的真相、容量核算、llama.cpp/MLX/ONNX 路线、端云协同** |
+| **深挖 · Kernel 编程入门：从 GEMM 到流水线** | 第二部分 | **执行模型、occupancy、bank conflict、naive→tiled→cp.async→TMA 四级阶梯、Nsight 指标与 50%/70% cuBLAS 验收** |
+| **深挖 · CUTLASS / CuTe / Triton 底层** | 第二部分 | **五层抽象、CuTe Layout 代数、tiled MMA、epilogue、Triton autotune、选型决策与引擎落点** |
+| **深挖 · FlashAttention 实现与调优** | 第二部分 | **online softmax、Triton FA2 前向、split-KV decode、paged KV/GQA、数值对齐与 4k/8k 验收线** |
+| **深挖 · 计算图优化与编译栈** | 第二部分 | **图捕获 vs 图优化、四类 pass、TensorRT-LLM build、torch.compile/Inductor、XLA/TVM 定位** |
+| **深挖 · RDMA 与集合通信编程** | 第二部分 | **verbs 四对象、GPUDirect RDMA、NCCL ring/tree/NVLS、ALGO/PROTO、PFC/ECN、双机微基准** |
+| **延伸 · VLM 推理服务：视觉 token 的成本与部署** | 第二部分 | **视觉 token 账本、encoder 部署形态、多模态缓存 L1/L2/L3、容量与成本口径** |
+| **延伸 · 模型与引擎联合优化** | 第二部分 | **四个接口、KV 预算谈判、量化/投机联合验收、架构反哺、ADR 工作流** |
+| **实战 · 引擎特性落地：从 patch 到上线** | 第二部分 | **选题、代码定位、接口契约、测试矩阵、性能门禁、PR 评审、灰度与回滚** |
+| 深挖 · 计算通信 Overlap 实现 | 第二部分 | comm/compute 比、双流流水、NCCL comm split、双 batch overlap、三场景 map |
+| 深挖 · 低比特 Kernel 与反量化融合 | 第二部分 | FP8/INT4/FP4 布局、per-group scale、量化误差传播、CUTLASS epilogue 反量化 |
+| 深挖 · MoE GroupGEMM 与专家路由算子 | 第二部分 | permute→grouped GEMM→scatter、分组 GEMM 负载均衡、DeepEP 两种 mode |
+| 深挖 · 图像与视频扩散模型推理 | 第二部分 | DiT 去噪成本账、CFG 2× 推导、VAE 两端开销、步蒸馏收益上界 |
+| 深挖 · 新一代加速器与机架级系统 | 第二部分 | NVFP4/BlockScale、机架级 NVLink 对并行下界改写、PD 分离硬件化 |
 
 ### 5.2 延伸篇（平台必备子系统与新形态负载）
 
@@ -459,11 +523,11 @@
 是 MaaS 进入生产后才会暴露、且无法靠引擎调参解决的四件事。
 ```
 
-### 5.9 v5 增补（第十一轮）：自建机房 MaaS 落地链与社区证据层
+### 5.8 v5 增补：自建机房 MaaS 落地链与社区证据层（第十一轮）
 
 ```text
 这一轮回答："任何人想部署优化生产级 MaaS，都能从这本书里拿到什么"。
-新增 part4 落地链 10 页 + 社区故障库 3 页 + 六要素契约页改写。
+新增 part4 落地链 9 页（原第 10 项多租户已合并至 part5 5.10）+ 社区故障库 3 页 + 六要素契约页改写。
 与并行建设的 part5（Capstone 蓝图）、deploy-eng（施工细节）、delivery（服务商篇）
 按四层分工共存，互不重复：
 
@@ -472,7 +536,7 @@
 - deploy-eng：施工硬交付物——版本矩阵、镜像、端口表、K8s 配置（交付现场直接用）
 - delivery：服务商篇——把平台能力变成交付与订阅收入（商务层）
 
-part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部有"分工"行指向 part5 对应章节）：
+part4 落地链 9 页（按从机房到 Goodput 的依赖顺序，每页头部有"分工"行指向 part5 对应章节；原第 9 项多租户已合并至 part5 5.10）：
 1) 专题 · 自建机房高性能计算架构（part4/datacenter-architecture）
    机房三约束（电/网/盘）→ 输出《机房能力卡》；对应 [5.1](/part5/architecture)
 2) 专题 · GPU 集群资源管理与调度（part4/gpu-resource-management）
@@ -503,7 +567,7 @@ part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部�
 新增"自建机房 MaaS 落地路径"章节说明四层分工。
 ```
 
-### 5.8 v5 增补（第六至十轮）：结构、深度与前沿
+### 5.9 v5 增补：结构、深度与前沿（第六至十轮）
 
 
 ```text
@@ -549,6 +613,84 @@ part4 落地链 10 页（按从机房到 Goodput 的依赖顺序，每页头部�
 第十轮（一致性）：
   贡献者流程补全为"选类型 → 建页 → 四处登记 → 校验"；
   FAQ 补 Q41–Q42；附录 A/B 同步新术语与新论文。
+```
+
+### 5.10 v6 增补：十轮独立 review 循环
+
+```text
+目标：以"行业 + 领域里推理优化与 MaaS 平台最全面、最专业、最实际、又不缺理论深度"
+为验收标准，跑十轮维度互不重复的 review + 修改。每轮先调研再动手，不重复前一轮。
+
+第一轮（结构）：part4 侧栏原本 35 项扁平列表，读者无法判断"该按什么顺序读"。
+  → vocs.config.ts 重构为四个语义子组：核心 18–23 章 / 落地链 9 项 / 证据层 3 项 / 专题与前沿 13 项。
+
+第二轮（章节连贯度）：知识地图（introduction/knowledge-map）与正文出现漂移——
+  正文新增的调度器、Overlap、低比特 kernel、GroupGEMM、新一代加速器、稀疏/蒸馏、
+  VLM/扩散 未进地图。
+  → 五处补齐，地图重新与正文对齐。
+
+第三轮（深度）：training-vs-inference 只定性说"混部有干扰"，没有定量。
+  → 新增 4.1 干扰的定量模型（带宽/算力 headroom 二元模型 + 可运行代码）、
+    9 边界（什么时候不该混部）、10 验证手段（DCGM 指标口径）。
+
+第四轮（广度·引擎生态）：18.5 引擎表只覆盖 vLLM/SGLang/TensorRT-LLM/TGI/MLC/llama.cpp/dInfer。
+  → 补 LMDeploy（TurboMind 双引擎、W4A16、persistent batching）与
+    LightLLM（Token Attention、三进程），并给出对应选型决策树分支。
+
+第五轮（模型适配）：各章散落提到"新模型接入"，但没有统一清单。
+  → engine-plugin-development 增 "2.1 新模型接入的七道关"：
+    架构识别 / 权重映射 / 位置编码 / 注意力变体 / Tokenizer 模板 / 量化兼容 / 端到端回归。
+
+第六轮（kernel）：CUTLASS/CuTe/Triton 深挖页缺 2025–2026 新 DSL。
+  → §6 选型表补 TileLang、ThunderKittens；§7 落点表补"部分新算子"归属。
+
+第七轮（异构）：异构章节有"五层异构"，但缺"哪类负载放哪类卡"的决策依据。
+  → 新增 11.4.1 异构放置决策矩阵（prefill/decode/大 MoE/embedding/VLM encoder/信创/试验）。
+
+第八轮（MaaS 全链路）：部署、监控、压测、评测、发布各自成页，但没有一张门禁矩阵串起来。
+  → slo-design 增 6.1 全链路验收矩阵：五阶段 ×（门禁 / 采信页 / 不过则）。
+
+第九轮（稳定性 · GPU/NPU 扩缩容）：调度章讲通用扩缩容，NPU 只一行。
+  → 新增 15.2.1 GPU 与 NPU 自动扩缩容差异（设备插件 / 节点池 / 切分 / 通信 / 指标源 /
+    调度器 / 典型坑），补 KEDA 适用边界与 NPU 扩缩容验收。
+
+第十轮（最新内容补强 · 收口）：新引入的技术名（LMDeploy/LightLLM/TileLang/
+  ThunderKittens/FlashInfer）必须全站可达，不能只出现在一页。
+  → appendix/opensource-list 补 2 引擎 + 3 算子；appendix/references 补 5 条工程/资料；
+    part4/trends-2026 §7 补 "kernel DSL 分层成形" 一段；本记录。
+```
+
+### 5.11 v6 收口审计：十轮之后的缺口复核（第十一轮）
+
+```text
+十轮结束后做了一次"以当前磁盘状态为准"的完成度审计（不以记忆为准）：
+重新枚举 205 页、对 40 个关键词做全站计数、并对本轮新引入的技术名回到一手来源核实。
+审计结论：十轮覆盖成立，但发现两类真实缺口，本轮闭合。
+
+一、事实性修正（本轮新引入内容的复核）
+  - LightLLM "三进程架构"表述不准。官方架构文档为多进程模块化：
+    Http Server / Router / Model Backend（每设备一个）/ Visual Server / Cache Manager Server，
+    zmq + RPC 协同。已在 engines-survey、opensource-list、references 三处改为准确表述。
+  - LMDeploy 的 persistent batching / W4A16 / KV int8、TileLang（DeepSeek TileKernels）、
+    ThunderKittens（Blackwell 移植）、FlashInfer（vLLM 在 Blackwell 的主 kernel 后端）
+    均回到官方文档/官方博客核实，措辞按一手来源收敛。
+
+二、内容缺口（学术与产业最新）
+  - DeepSeek-V4（2026-04，arXiv:2606.19348）全站零覆盖，而第 1 章以 MLA 为主线。
+    → 第 1 章新增 1.6.1：CSA + HCA 混合注意力、mHC、Muon；
+      V4-Pro 1.6T/49B、V4-Flash 284B/13B、1M 上下文；
+      1M 上下文下单 token 推理 FLOPs 27%、KV Cache 10%（对比 V3.2）。
+      同步 1.10 对比表、"架构→部署"决策表、附录 B 论文清单、trends-2026 §9。
+  - NVIDIA Grove（2025-11 起开源，Dynamo 组件）全站零覆盖，而第 15 章只讲 Volcano。
+    → 第 15 章 §15.1 新增：PodClique/PodCliqueScalingGroup/PodCliqueSet 三层 CRD、
+      最小可用组合式 gang 调度（PD 分离下 P:D 比例须可独立伸缩）、
+      拓扑感知放置、多级弹性与启动顺序；同步 trends-2026 §1、开源清单、参考资料。
+  - DeepSeek TileKernels（TileLang 实现的算子库）补入开源清单与 kernel 深挖选型表。
+
+三、验证
+  npm run check exit 0（error 0 / warn 0 / info 0 / known 30）
+  npm run build 成功（SSG）
+  新增内部链接与既有 slug 对齐，无死链
 ```
 
 ---

@@ -1,7 +1,7 @@
 ---
 title: 5.2 机器资源管理：开源方案选型与配额设计
 description: 自建机房的资源管理层：K8s+Volcano/Kueue/HAMi/Slurm 选型矩阵、拓扑感知与 Gang 调度配置、三级配额与抢占设计、混部三难的工程答案。
-sidebar_position: 5.3
+sidebar_position: 5.2
 ---
 
 # 5.2 机器资源管理：开源方案选型与配额设计
@@ -34,48 +34,66 @@ sidebar_position: 5.3
 
 **推荐组合（标准型）**：K8s（底座）+ Volcano（Gang + 拓扑 + 队列）+ HAMi（仅开发/小模型共享）+ GPUStack 可选（管理面尝鲜）。这个组合覆盖了推理服务的全部调度需求，且全部开源、社区活跃。
 
-## 实操一：Volcano 拓扑感知 + Gang 调度
+## 实操一：拓扑感知 + Gang 调度
 
-TP=8 的推理服务必须落在同一 NVLink 域。用 Volcano 的网络拓扑特性 + affinity 表达：
+TP=8 的推理服务必须落在同一 NVLink 域。这里先纠正一个常见错误：**vLLM 的 TP=8 在 K8s 上的真实形态是"一个 Pod 请求 8 卡"，不是 8 个单卡 Pod**——8 卡请求天然落在同一节点，TP 组不可能被拆；Gang 调度解决的是另一种事故：多机 PP/EP 场景下"部分节点起来、部分 pending"的半死状态。
+
+### 形态一：单机 TP=8（单 Pod 8 卡）
 
 ```yaml
-apiVersion: scheduling.volcano.sh/v1beta1
-kind: PodGroup
-metadata:
-  name: vllm-tp8
-spec:
-  minMember: 8              # Gang：8 个 Pod 齐了才调度
-  queue: inference-prod     # 所属队列（配额载体）
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: vllm-tp8
 spec:
-  replicas: 8
+  replicas: 2                    # 两个副本 = 两个 TP=8 实例，各占一台 8 卡机
   template:
     spec:
-      schedulerName: volcano          # 关键：用 Volcano 而非默认调度器
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: nvidia.com/nvlink-domain   # 同一 NVLink 域内打散（按拓扑键）
-          whenUnsatisfiable: DoNotSchedule
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: gpu.model
-                    operator: In
-                    values: ["H100"]     # 代际域：大 EP 只去新卡
+      schedulerName: volcano     # 关键：用 Volcano 而非默认调度器
+      containers:
+        - name: vllm
+          image: registry.internal/vllm:<version>
+          command: ["vllm", "serve", "Qwen/Qwen3-32B",
+                    "--tensor-parallel-size", "8"]
+          resources:
+            limits:
+              nvidia.com/gpu: 8  # 单 Pod 要 8 卡 → 天然同节点，TP 组不会拆
+          affinity:
+            nodeAffinity:        # 代际域：大模型只去新卡
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: nvidia.com/gpu.product   # GPU Operator 导出的标签
+                        operator: In
+                        values: ["H100-SXM"]          # 标签值以实际导出为准
 ```
 
-验证拓扑感知是否生效：
+### 形态二：多机 PP/EP（Gang 调度）
+
+多机并行才需要 PodGroup——leader 与全部 worker 凑齐才放行，避免"占着茅坑等齐人"：
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: vllm-pp4
+spec:
+  minMember: 4                   # 1 leader + 3 worker 齐了才调度
+  queue: inference-prod          # 所属队列（配额载体）
+```
+
+多机组的节点编排用 LeaderWorkerSet（leader 持服务入口、worker 纯算力，见 [multi-gpu-parallelism](/part2/multi-gpu-parallelism)），不要手写 4 个 Deployment 再祈祷它们同时起来。
+
+### 验证拓扑与 Gang 是否生效
 
 ```bash
-kubectl get pod -o wide | grep vllm-tp8        # 8 个 Pod 应在同一 node（或同域节点）
-kubectl describe pod <pod> | grep -A5 Events  # 看调度事件，Volcano 会写明 podgroup 状态
-kubectl get podgroup vllm-tp8 -o yaml         # phase 应为 Running，minMember 已满足
+# 1. 每个 Pod 应占满一台 8 卡机（TP 组没拆）
+kubectl get pod -o wide | grep vllm-tp8          # 2 个 Pod，分处 2 个不同 node
+kubectl describe pod <pod> | grep nvidia.com/gpu # limits 应显示 8
+# 2. 多机 Gang：凑齐前 PodGroup Pending，凑齐后 Running
+kubectl get podgroup vllm-pp4                    # phase=Running；Pending=有成员没凑齐
+# 3. NCCL 日志确认单机 TP8 真的走了 NVLink（不是 PCIe 回退）
+kubectl logs <pod> | grep -i nvlink              # 应看到 NVLink 传输字节数，非零
 ```
 
 ## 实操二：三级配额与抢占

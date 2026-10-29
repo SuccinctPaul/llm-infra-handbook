@@ -1,10 +1,10 @@
 ---
-title: 实验 10 · 生产级 MaaS 部署（K8s 全套）
+title: 实验 12 · 生产级 MaaS 部署（K8s 全套）
 description: 以 vLLM 为核心的生产级 MaaS 完整 K8s 清单：PD 双池、Redis、路由、HPA、探针、发布灰度与验收。
-sidebar_position: 7.12
+sidebar_position: 8.12
 ---
 
-# 实验 10：生产级 MaaS 部署（K8s 全套）
+# 实验 12：生产级 MaaS 部署（K8s 全套）
 
 > [架构篇](/part3/production-maas-architecture)给出图纸，本实验给出**可 apply 的施工图**：一套覆盖架构篇九层的完整 K8s 清单，从单集群到 PD 分离、从探针到灰度。
 
@@ -88,7 +88,7 @@ spec:
             - --served-model-name
             - $(SERVED_NAME)
             - --kv-transfer-config
-            - '{"kv_connector":"LMCacheConnector","kv_role":"kv_producer"}'
+            - '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_producer"}'
             - --gpu-memory-utilization
             - "0.90"
             - --max-num-batched-tokens
@@ -146,7 +146,7 @@ spec:
             - --served-model-name
             - $(SERVED_NAME)
             - --kv-transfer-config
-            - '{"kv_connector":"LMCacheConnector","kv_role":"kv_consumer"}'
+            - '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_consumer"}'
             - --gpu-memory-utilization
             - "0.90"
             - --max-num-batched-tokens
@@ -299,15 +299,15 @@ spec:
     - name: inference-slo
       rules:
         - alert: TTFTP99Breach
-          expr: histogram_quantile(0.99, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le)) > 2
+          expr: histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le)) > 2
           for: 10m
           labels: {severity: page}
         - alert: KVCachePreemption
-          expr: rate(vllm_num_preemptions_total[5m]) > 1
+          expr: rate(vllm:num_preemptions_total[5m]) > 1
           for: 5m
           labels: {severity: warn}
         - alert: PrefixHitDrop
-          expr: sum(rate(vllm_gpu_prefix_cache_hits_total[10m])) / (sum(rate(vllm_gpu_prefix_cache_hits_total[10m])) + sum(rate(vllm_gpu_prefix_cache_queries_total[10m]))) < 0.3
+          expr: sum(rate(vllm:prefix_cache_hits_total[10m])) / (sum(rate(vllm:prefix_cache_hits_total[10m])) + sum(rate(vllm:prefix_cache_queries_total[10m]))) < 0.3
           for: 15m
           labels: {severity: warn}
 ```

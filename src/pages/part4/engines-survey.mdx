@@ -50,6 +50,13 @@ sidebar_position: 4.1
 | MLC-LLM | 编译式部署、多平台（含消费级 GPU） |
 | llama.cpp | CPU/端侧、GGUF 量化生态 |
 | DeepSpeed-Inference | 研究向、与 DeepSpeed 训练协同 |
+| LMDeploy | InternLM 生态、TurboMind + PyTorch 双引擎、W4A16/KV int8 |
+| LightLLM | Token Attention、多进程模块化（读码样本） |
+
+其中两个值得单独说明（在国内私有化与国际开源社区都有实际用户）：
+
+- **LMDeploy**（上海 AI Lab / InternLM 生态）：双引擎路线——**TurboMind**（C++/CUDA，专为 Llama/Qwen/InternLM 系优化，主打 W4A16 量化 + KV int8）与 **PyTorch 引擎**（覆盖更广、易改）。亮点是 **persistent batching**（请求级持久批，减少调度抖动）与成熟的**量化 + PD 分离**部署脚本；短板是新模型适配常滞后 vLLM 数周，复杂 MoE / 长上下文支持以官方文档为准。
+- **LightLLM**（商汤开源）：**多进程模块化**——Http Server、Router、Model Backend（每个设备一个，TP 切片）、Visual Server、Cache Manager Server 各自独立进程，用 zmq + RPC 协同（架构随版本演进，以官方文档为准）；核心是 **Token Attention**——以 token 为粒度管理 KV，天然支持动态增删与异构 batch；适合作为"读一个精简引擎源码"的样本，但生态与模型覆盖小于 vLLM。
 
 ### 18.6 横向对比
 
@@ -81,6 +88,7 @@ sidebar_position: 4.1
       ├─ 前缀高度重叠（agent / few-shot / 多轮）→ SGLang
       ├─ 极致性能 + 全 NVIDIA 栈 + MoE 大规模 → TensorRT-LLM
       ├─ 硬件/模型覆盖广度优先 → vLLM
+      ├─ 极致 W4A16 量化 + InternLM 系私有化 → LMDeploy
       └─ 端侧 / CPU → llama.cpp / MLC-LLM
 ```
 
@@ -162,6 +170,6 @@ python -m sglang.launch_server \
 
 ## 参考资料
 
-- [vLLM](https://github.com/vllm-project/vllm)｜[SGLang](https://github.com/sgl-project/sglang)｜[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)｜[TGI](https://github.com/huggingface/text-generation-inference)｜[MLC-LLM](https://github.com/mlc-ai/mlc-llm)｜[llama.cpp](https://github.com/ggml-org/llama.cpp)｜[dInfer](https://github.com/inclusionAI/dInfer)
+- [vLLM](https://github.com/vllm-project/vllm)｜[SGLang](https://github.com/sgl-project/sglang)｜[TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)｜[TGI](https://github.com/huggingface/text-generation-inference)｜[MLC-LLM](https://github.com/mlc-ai/mlc-llm)｜[llama.cpp](https://github.com/ggml-org/llama.cpp)｜[dInfer](https://github.com/inclusionAI/dInfer)｜[LMDeploy](https://github.com/InternLM/lmdeploy)｜[LightLLM](https://github.com/ModelTC/lightllm)
 - [Flash Linear Attention（线性注意力算子）](https://github.com/fla-org/flash-linear-attention)
 - [vLLM 官方博客：Qwen3-Next 支持](https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-09-11-qwen3-next.md)

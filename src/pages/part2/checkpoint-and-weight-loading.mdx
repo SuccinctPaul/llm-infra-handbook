@@ -1,6 +1,6 @@
 ---
 title: 深挖 · 权重加载与冷启动工程
-description: checkpoint 格式、内存映射与分片加载、并行加载流水线、冷启动分解与优化、测量方法。
+description: checkpoint 格式、内存映射与分片加载、并行加载流水线、GPUDirect Storage 与 Model Streamer 直达路径、冷启动分解与优化、测量方法。
 sidebar_position: 2.11
 ---
 
@@ -34,7 +34,7 @@ sidebar_position: 2.11
 |---|---|---|
 | ① 镜像 | 命中缓存秒级；未命中分钟级 | 节点预拉取（镜像预热）、精简层 |
 | ② 下载 | 带宽受限（70B FP16 ≈ 140GB） | 对象存储就近、并行分块下载、节点本地 NVMe 缓存 |
-| ③ H2D | PCIe/NVLink 带宽受限 | pinned memory、分片并行拷贝 |
+| ③ H2D | PCIe/NVLink 带宽受限 | pinned memory、分片并行拷贝；**直达路径见第 5 章** |
 | ④ 初始化 | 秒级–十秒级 | 预分配 KV 池、CUDA graph 预捕获（形状分桶） |
 | ⑤ 暖机 | 首次请求可能慢数倍 | warmup 请求池、`torch.compile` 缓存复用 |
 
@@ -63,13 +63,55 @@ lazy loading：
 
 关键数字直觉：TP=8 时每卡只需加载 1/8 权重——**按并行度切分下载**能把 70B 模型的加载从"每节点 140GB"降到"每节点 17.5GB"。
 
-## 5. 冷启动预算
+## 5. 直达路径：GPUDirect Storage 与 Model Streamer
+
+前四节的优化都在"缩短每一段"，但默认路径有一个结构性浪费：**权重至少两次穿过 CPU 内存**（存储 → page cache / 固定缓冲 → 显存），每字节付两次 PCIe 过桥费。两个互补的工具把这条路改掉——一个改编排，一个改通路。
+
+### 5.1 两条捷径的分工
+
+| 工具 | 层次 | 机制 | 接入点 |
+|---|---|---|---|
+| **Run:ai Model Streamer** | 加载编排 | 多线程并发读张量，存储读与 H2D 拷贝**流水线重叠**；safetensors 原生零转换；TP 下按 rank 分片读、NVLink 互通 | vLLM / SGLang 的 `--load-format runai_streamer`（版本支持以官方文档为准） |
+| **GPUDirect Storage（GDS）** | 数据通路 | cuFile API + nvidia-fs 内核模块，NVMe → 显存**直接 DMA**，绕过 CPU bounce buffer | 应用显式走 cuFile；TRT-LLM 在支持的文件系统上自动启用 |
+
+Model Streamer 解决"串行"：默认加载是"下载完 → 再拷贝"的两段串行，GPU 全程等待。它把两个子系统并行起来——一部分张量还在从存储读，另一部分已经在往显存搬。NVIDIA 公开基准：8B 模型（15 GB）从 S3 加载，4 流 28 s → 32 流 **5 秒以内**；8×H100 上比默认加载快 3–6×（稳定 80 Gbps vs 40 Gbps，Run:ai 公开数据，以官方博客为准）。
+
+GDS 解决"绕路"：数据路径从"NVMe → 主机内存 → PCIe → 显存"变成"NVMe → PCIe 交换 → 显存"。NVIDIA 公布的 DGX-2 对比：聚合带宽 ~50 → 215 GB/s（**约 4×**）、时延改善 3.8×、CPU 占用降到 1/3。AWS 官方案例：预分片 FP8 + FSx for Lustre + GDS，Llama 3.1 405B 的加载从 10–20 分钟降到 **6.4 s**——弹性扩容从"分钟级追不上流量"变成"秒级跟上流量"。
+
+**两者是叠加不是二选一**：Model Streamer 是编排层（并发 + 重叠），GDS 是它的底层加速通路之一；没有 GDS 时 Model Streamer 走 CPU 缓冲，有 GDS 时 CPU 停靠段消失。
+
+### 5.2 GDS 的门槛与静默回退（最容易踩的坑）
+
+| 前置条件 | 内容 |
+|---|---|
+| 内核与驱动 | nvidia-fs 内核模块加载；驱动版本要求以官方文档为准 |
+| 文件系统 | 必须是 GDS-aware：新版 XFS / ext4、Lustre、WekaFS；老 NFS 客户端不行 |
+| PCIe 拓扑 | NVMe 与 GPU 同 root complex（或同交换机）且 P2P 可达；x86 需关 IOMMU，Grace/GB200 反转（须开） |
+| 应用侧 | 代码显式走 cuFile API——不是把 `torch.load` 指过去就生效 |
+
+**静默回退**：以上任何一条不满足，cuFile **不报错**，静默回落 bounce 路径——唯一症状是吞吐减半，且加载"看起来成功了"。上线前必须用 `gdscheck` 验证真实数据路径，不要只看加载完成。
+
+### 5.3 对冷启动预算的修正
+
+直达路径改变第 6 章预算表的第二、三段：
+
+- **网络存储场景（对象存储 / Lustre）**：Model Streamer 把"下载 + 拷贝"重叠成一条流水线，冷启动从分钟级进入**十秒级**——这是弹性扩容的标准做法，也是第 6 章预算成立的新前提。
+- **本地 NVMe 场景**：单卡 17.5 GB 时 pinned 路径未必比 GDS 慢（瓶颈在 NVMe 读带宽本身）；GDS 的收益在**聚合**——多卡并行加载时主机内存带宽不再成为汇聚点（DGX-2 的 4× 就是聚合口径）。
+
+**扩容风暴的乘法**：单副本冷启动是延迟问题，百副本同时扩容是带宽问题——100 × 140 GB = **14 TB** 涌向同一个对象存储前缀（S3 单前缀约 5,500 GET/s，以官方文档为准），尾延迟恰好在最需要容量的时候爆炸。对策按序：节点 NVMe 缓存（第二个副本读邻居盘）、权重预拉（DaemonSet 常驻预热）、广播树分发（140 GB 只过存储上联一次，逐级转发）。
+
+### 5.4 更远：跳过加载本身
+
+GPU 内存快照（基于 CUDA checkpoint/restore 类 API，Modal / Cerebrium 已商用）：把"权重在卡上 + CUDA graph 已捕获 + 暖机完成"的完整状态存档，恢复时三个阶段全部跳过——厂商报告 vLLM 冷启动从 45 s → 5 s（口径：厂商公开数据）。代价：快照绑定 GPU 型号与驱动分支，是 **per-SKU 产物**而非通用产物，镜像仓库要按硬件规格分桶。
+
+## 6. 冷启动预算
 
 ```text
 扩容需求触发 → 副本就绪的目标时间（如 ≤ 60s）：
   镜像预热（常驻节点）：≈ 0
   本地 NVMe 命中：下载 ≈ 0
   本地读取 + H2D：70B/8卡 FP16 ≈ 17.5GB/卡 ÷ PCIe 25GB/s ≈ 0.7s/卡（并行）
+                （对象存储场景走 Model Streamer 重叠流水线，见 §5.3）
   引擎初始化：5–15s（CUDA graph 捕获是大头）
   warmup 请求：1–2s
   → 目标可达成，前提是本地缓存与预热都就位
@@ -77,7 +119,7 @@ lazy loading：
 
 不优化的现实：镜像未预热 + 从远端对象存储全量下载 → 分钟级 → 突发流量下扩容永远追不上。
 
-## 6. 测量方法
+## 7. 测量方法
 
 ```bash
 # 1) 容器/镜像层
@@ -103,7 +145,7 @@ nvidia-smi dmon -s p -d 1
 冷启动总计：__s
 ```
 
-## 7. 多模型共服的加载策略
+## 8. 多模型共服的加载策略
 
 | 策略 | 机制 | 适用 |
 |---|---|---|
@@ -114,7 +156,7 @@ nvidia-smi dmon -s p -d 1
 
 换入换出的隐性成本：首次请求命中冷模型 → 加载延迟 → 需要"预热 + 路由层知情"配合（把已知要热的模型提前加载）。
 
-## 8. 检查清单
+## 9. 检查清单
 
 ```text
 □ 只用 safetensors/GGUF 类纯数据格式
@@ -124,14 +166,19 @@ nvidia-smi dmon -s p -d 1
 □ mmap 后预热页缓存（或 pin），消除首请求 page fault 抖动
 □ CUDA graph 形状分桶，避免动态 shape 反复重捕获
 □ warmup 请求池纳入启动流程
+□ 对象存储场景启用 Model Streamer（--load-format runai_streamer），本地 NVMe 场景评估 GDS
+□ GDS 上线用 gdscheck 验证真实路径（静默回退不报错，唯一症状是吞吐减半）
+□ 扩容风暴预案：权重预拉 + 节点本地缓存 + 广播树分发
 □ 冷启动分段耗时纳入每次引擎升级的回归基准
 ```
 
 ## 小结
 
-冷启动不是一个数字，而是五段之和。弹性的上限由其中最慢且未优化的一段决定——大多数团队优化了下载，却漏掉了镜像预热与 CUDA graph 捕获。
+冷启动不是一个数字，而是五段之和。弹性的上限由其中最慢且未优化的一段决定——大多数团队优化了下载，却漏掉了镜像预热与 CUDA graph 捕获。直达路径（Model Streamer / GDS）把"权重两次穿过 CPU"的结构性浪费改掉之后，冷启动的战场就从分钟级转向十秒级，剩下的瓶颈往往是 CUDA graph 捕获与暖机——这也是 GPU 内存快照类方案存在的理由。
 
 ## 参考资料
 
 - [safetensors](https://github.com/huggingface/safetensors)
+- [NVIDIA Run:ai Model Streamer（开发者博客）](https://developer.nvidia.com/blog/reducing-cold-start-latency-for-llm-inference-with-nvidia-runai-model-streamer/)
+- [GPUDirect Storage（NVIDIA Magnum IO 文档）](https://docs.nvidia.com/cuda/gpudirect-storage/)
 - [容量规划方法论](/part3/capacity-planning)｜[模型发布、灰度与回滚](/part4/model-release-canary)

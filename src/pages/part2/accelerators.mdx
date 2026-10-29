@@ -89,6 +89,7 @@ sidebar_position: 2.1
 - 910B 及达芬奇架构；CANN 栈：Driver → Runtime → 算子库 → 图引擎；
 - HCCL 对应 NCCL 的集合通信；
 - Ascend C 支持自定义算子；国产替代路径上的现实：算子覆盖与版本匹配是主要工程成本。
+- 现场怎么验（驱动/CANN/torch_npu 版本链、容器设备透传、算子缺口降级）见 [7.13 国产加速卡与信创环境落地](/deploy-eng/domestic-accelerators)。
 
 ### 7.5 2026 年的其他加速器
 
@@ -118,19 +119,25 @@ sidebar_position: 2.1
 
 > 下表均为**厂商公布值**，口径为厂商自测的峰值规格；不同厂商的"稀疏/稠密"标注方式不一致，SRAM 带宽是片上聚合值，**与 HBM 带宽不可直接比较**。跨厂商比较必须以自有工作负载实测为准。
 
-| 设备 | 权重常驻位置 | 容量 | 带宽 | 峰值算力（稠密，厂商公布） | 形态 |
+| 设备 | 权重常驻位置 | 容量 | 带宽 | 峰值算力（厂商公布，**逐格标口径**） | 形态 |
 |---|---|---|---|---|---|
-| H100 SXM | HBM3 | 80 GB | 3.35 TB/s | 约 989 TFLOPS BF16 | 通用 |
-| H200 | HBM3e | 141 GB | 4.8 TB/s | 约 989 TFLOPS BF16 | 通用 |
-| B200 | HBM3e | 192 GB | 8 TB/s | 约 2.2 PFLOPS FP8 | 通用 |
-| **Rubin** | HBM4 | 288 GB | 22 TB/s | 17.5 PFLOPS FP8 / 50 PFLOPS NVFP4（稀疏） | 通用 |
-| **Rubin CPX** | GDDR7 | 128 GB | — | 30 PFLOPS NVFP4 | **context 专用** |
-| MI355X | HBM3E | 288 GB | 8 TB/s | 约 5 PFLOPS FP8 | 通用 |
-| TPU v7 Ironwood | HBM | 192 GB | 7.4 TB/s | 4.6 PFLOPS FP8 | 通用（云） |
-| Trainium3 | HBM | 144 GB | 4.9 TB/s | 2.5 PFLOPS FP8 | 通用（云） |
-| WSE-3 | **片上 SRAM** | 44 GB | 21 PB/s | 125 PFLOPS FP16（稀疏） | **decode 专用** |
-| WSE-3T | **片上 SRAM** | 44 GB | 43.2 PB/s | 250 PFLOPS | **decode 专用** |
+| H100 SXM | HBM3 | 80 GB | 3.35 TB/s | BF16 989 TF / FP8 约 1.98 PF（稠密） | 通用 |
+| H200 | HBM3e | 141 GB | 4.8 TB/s | 同 H100（只升容量与带宽，算力不变） | 通用 |
+| B200 | HBM3e | 192 GB（DGX B200 按 180 GB/卡报） | 8 TB/s | BF16 约 2.25 PF / FP8 约 4.5 PF（稠密） | 通用 |
+| **Rubin** | HBM4 | 288 GB | 22 TB/s | FP8 17.5 PF（稠密）/ NVFP4 50 PF（**稀疏**） | 通用 |
+| **Rubin CPX** | GDDR7 | 128 GB | — | NVFP4 30 PF（口径待核，以官方文档为准） | **context 专用** |
+| MI355X | HBM3E | 288 GB | 8 TB/s | FP8 约 5 PF（稠密） | 通用 |
+| TPU v7 Ironwood | HBM | 192 GB | 7.4 TB/s | FP8 4.6 PF（稠密） | 通用（云） |
+| Trainium3 | HBM | 144 GB | 4.9 TB/s | FP8 2.5 PF（稠密） | 通用（云） |
+| WSE-3 | **片上 SRAM** | 44 GB | 21 PB/s | FP16 125 PF（**稀疏**） | **decode 专用** |
+| WSE-3T | **片上 SRAM** | 44 GB | 43.2 PB/s | 250 PF（口径待核） | **decode 专用** |
 | Groq 3 LPU | **片上 SRAM** | 0.5 GB/LPU | 约 150 TB/s/LPU | — | **decode 协处理器** |
+
+**读这张表的三条纪律**（否则横向比较必然出错）：
+
+1. **稀疏 ≈ 稠密的 2×**。表里 `Rubin` 的 NVFP4 与 `WSE-3` 的 FP16 是稀疏值，其余多为稠密值——把两者放同一列比大小，等于给稀疏那行白送一倍。真正可比的是「同精度 + 同口径」；
+2. **B200 的容量有两个口径**：GB200 NVL72 按 192 GB/卡报，DGX B200 按 8 卡 1,440 GB（=180 GB/卡）报。不是谁写错，是两套产品口径；
+3. **SRAM 带宽不能和 HBM 带宽比**（21 PB/s 对 8 TB/s 差三个数量级，但容量只有 44 GB）——decode 专用设备的卖点是「权重常驻片上」，比较对象应是自己的 HBM 方案，不是另一家的 SRAM。
 
 ### 7.7 两种产品形态
 
@@ -191,18 +198,20 @@ rocm-smi --showmeminfo vram --showuse
 
 ```python
 # 粗略估算：单卡 decode 吞吐上限（token/s）
-def decode_throughput_limit(bandwidth_tbps, model_gb, kv_bytes_per_token, batch):
-    bytes_per_step = model_gb + kv_bytes_per_token * batch / 1e9   # GB
+# KV 项必须乘 seq_len——带宽读的是"整条序列"的 KV，不是单 token 的
+def decode_throughput_limit(bandwidth_tbps, model_gb, kv_bytes_per_token, batch, seq_len):
+    bytes_per_step = model_gb + kv_bytes_per_token * batch * seq_len / 1e9   # GB
     steps_per_sec = bandwidth_tbps * 1000 / bytes_per_step
-    return steps_per_sec * batch
+    return steps_per_sec * batch          # 聚合吞吐；除以 batch 得单流速率
 
-# 例：H100（3.35 TB/s）跑 7B FP16 权重（约 14GB），batch=32，KV 每 token 约 0.1MB
-print(f"{decode_throughput_limit(3.35, 14, 0.1e6, 32):.0f} token/s 量级")
+# 例：H100（3.35 TB/s）跑 7B FP16 权重（约 14GB），batch=32，KV 每 token 约 0.1MB，上下文 2048
+agg = decode_throughput_limit(3.35, 14, 0.1e6, 32, 2048)
+print(f"聚合 {agg:.0f} token/s；单流 {agg/32:.0f} token/s")
 
-# 同模型换到 Rubin（22 TB/s）→ 同一公式下上限约 6.5 倍
+# 同模型换到 Rubin（22 TB/s）→ 同一公式下上限约 6.5 倍（22/3.35）
 ```
 
-**应该看到什么**：H100 上的结果落在"几百 token/s 量级"；把带宽换成 22 TB/s 后结果放大到数千量级。**注意这只是上限**——真实吞吐还受 kernel 效率、调度开销与通信影响，通常是上限的 50–70%。
+**应该看到什么**：H100 上聚合约 5,200 token/s、单流约 160 token/s。**注意两个口径别混**：聚合吞吐是全卡产出，单流速率才是用户可感的 decode 速度；漏乘 `seq_len` 会把 KV 项算小几个量级，得出虚高的吞吐上限。这仍只是上限——真实吞吐还受 kernel 效率、调度开销与通信影响，通常是上限的 50–70%。
 
 ## 小结
 

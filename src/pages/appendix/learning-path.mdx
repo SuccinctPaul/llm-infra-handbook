@@ -1,7 +1,7 @@
 ---
 title: 附录 E · 学习路径
 description: 入门 / 进阶 / 专家三级学习路径与检查清单。
-sidebar_position: 5.5
+sidebar_position: 10.5
 ---
 
 # 附录 E · 学习路径
@@ -69,6 +69,21 @@ sidebar_position: 5.5
 [ ] 跟踪附录 B/C 的生态动态，能对新技术做准入评估
 [ ] 形成个人/团队的技术雷达（采用 / 试点 / 观望 / 淘汰）
 ```
+
+## 引擎优化轨（6 个月）
+
+**目标**：走完"写 kernel → 接进引擎 → 用数据证明收益 → 提交 PR"的闭环。适合按[能力模型四轨](/part4/engineer-competency)选 K/C/E 轨的人。
+
+| 月 | 内容 | 交付 |
+|---|---|---|
+| 1 | 第 2/3/8 章 + 实验 1 + [Kernel 编程](/part2/kernel-programming-deep-dive) | GEMM 阶梯报告 |
+| 2 | [CUTLASS / CuTe / Triton](/part2/cutlass-cute-triton-deep-dive) + [低比特 Kernel](/part2/low-bit-kernel-deep-dive) + [稀疏化](/part1/sparsity-pruning-deep-dive) + 实验 13/19 | Triton/CUTLASS/低比特对照报告 |
+| 3 | [FlashAttention 实现](/part2/flash-attention-implementation-deep-dive) + 实验 14/15 | FA 实现 + profiling 报告 |
+| 4 | 第 9 章 + [RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive) + [计算通信 Overlap](/part2/compute-communication-overlap-deep-dive) + 实验 16/18 | 通信曲线 + overlap 归因 + 调优记录 |
+| 5 | [计算图优化与编译栈](/part2/graph-compiler-stack-deep-dive) + [源码地图](/part2/engine-source-map) | 图优化分析报告 |
+| 6 | [引擎特性落地](/part2/engine-feature-implementation) + 实验 17 | 可提交 PR + benchmark |
+
+Gate 与能力模型一致：第 2 月过 G2（会写），第 4–6 月过 G3（会改）。
 
 ## 持续跟踪机制
 

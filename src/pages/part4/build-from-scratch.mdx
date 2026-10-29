@@ -182,7 +182,7 @@ docker run -d --name kv-redis -p 6379:6379 redis:8
 
 # 2. 启动 vLLM + LMCache（连接器字段以官方文档为准）
 vllm serve Qwen/Qwen2.5-7B-Instruct \
-  --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_both"}'
+  --kv-transfer-config '{"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"}'
 
 # 3. 验证命中：连续发送相同系统提示的请求，观测前缀缓存命中率指标
 ```

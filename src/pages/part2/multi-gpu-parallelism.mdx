@@ -1,6 +1,6 @@
 ---
 title: 第 9 章 · 多卡协同：并行策略与通信
-description: TP/PP/DP/DP-Attention/EP/ETP/CP 全景、通信开销模型、Wide-EP 与 EPLB、大规模 MoE 部署解剖。
+description: TP/PP/DP/DP-Attention/EP/ETP/CP 全景、通信开销模型、PP 的气泡/延迟/通信三本账、Wide-EP 与 EPLB、大规模 MoE 部署解剖。
 sidebar_position: 2.3
 ---
 
@@ -19,9 +19,9 @@ sidebar_position: 2.3
 | 策略 | 切分维度 | 通信原语 | 适用 |
 |---|---|---|---|
 | TP（张量并行） | 层内权重矩阵 | all-reduce | 单层太大，低延迟 |
-| PP（流水线并行） | 层间 | P2P | 层数多，容忍气泡 |
+| PP（流水线并行） | 层间 | P2P（每边界 1 份激活） | 跨机 / 节点内无 NVLink；延迟 ×P，见 9.6 |
 | DP（数据并行） | 请求 batch | 无（推理） | 副本扩容 |
-| DP-Attention | attention 按 DP、其余按 TP | all-reduce/all-gather | 大 batch decode |
+| DP-Attention | 请求 batch（层内 attention） | 进 MoE 前 all-gather（无 all-reduce） | MLA / MoE 的大 batch decode |
 | EP（专家并行） | MoE 专家 | all-to-all | MoE 模型 |
 | ETP | 专家内部再 TP | all-reduce | 单专家仍大 |
 | CP（上下文并行） | 序列长度 | all-gather/ring | 长上下文 |
@@ -31,8 +31,8 @@ sidebar_position: 2.3
 ```text
 1. 能装下吗？不能 → TP（机内，NVLink 带宽高，延迟低）
 2. TP 到机内上限还不够 → PP 跨机（层间只传激活，量小）
-3. MoE 模型 → 专家部分走 EP（attention 仍可 TP/DP-Attention）
-4. 长上下文 → prefill 用 CP；decode 不靠 CP（见第 5 章）
+3. MoE 模型 → 专家部分走 EP；**MLA 的 attention 必须走 DP-Attention 而不是 TP**（KV 切不动，见 9.5）
+4. 长上下文 → prefill 用 CP；decode 只有 MLA 的 DCP 这一种例外（第 5 章）
 5. 还要更多吞吐 → 加副本（DP）
 ```
 
@@ -43,7 +43,7 @@ NCCL 是默认后端。各原语的**每 rank 通信量**（S = 张量字节数�
 | 原语 | 每 rank 通信量 | 典型场景 |
 |---|---|---|
 | all-reduce（ring） | 2S(N−1)/N | TP 的层输出 |
-| all-gather | S(N−1)/N | DP-Attention 的 KV |
+| all-gather | S(N−1)/N | DP-Attention 进 MoE 前的 hidden state |
 | all-to-all | S(1−1/N)（发 + 收） | MoE 的 dispatch / combine |
 | reduce-scatter + all-gather | S(N−1)/N | all-reduce 的分解实现 |
 | P2P（PP） | 每 stage 一份激活 | 流水线并行 |
@@ -60,20 +60,33 @@ NCCL 是默认后端。各原语的**每 rank 通信量**（S = 张量字节数�
 NVLink 400 GB/s → 约 11 μs
 ```
 
-对比 decode step 本身的耗时（70B BF16 权重 140 GB ÷ 3.35 TB/s ≈ 42 ms）——**TP 的通信开销在 decode 里可以忽略**。
+对比 decode step 本身的耗时（TP=8 时每卡只读 17.5 GB 权重 ÷ 3.35 TB/s ≈ 5.2 ms）——**TP 的通信开销在 decode 里可以忽略（11 μs ≈ 0.2%）**。
+
+但这个 0.2% 只在 `B = 1` 成立。激活张量 ∝ batch，而单步耗时越过脊线后也只 ∝ batch，两者抵消后**通信/计算比是一个与 batch 无关的常数**：
+
+```text
+4L·h·2·(N−1)/N / NV  ÷  2·P_active/(P·F_eff)  = 19%     （L=80、h=8192、N=8、30% MFU）
+B=1    ：通信 11 μs  / 单步  5.2 ms = 0.2%   ← 被内存地板掩盖
+B=1024 ：通信 11.7 ms / 单步 60.4 ms = 19%
+```
+
+所以「TP 通信可忽略」是小 batch 的结论，不是普适结论。高吞吐场景下这笔 all-reduce 是实打实的 19%（串行口径，能重叠掉多少取决于实现）——这正是 NVLink 与跨机 TP 之间的分水岭。
 
 再看 prefill（4096 token）：
 
 ```text
-激活张量 = 4096 × 8192 × 2 B = 64 MB
-每层 all-reduce = 2 × 64MB × 7/8 = 112 MB / rank
-80 层 × 2 次 = 17.9 GB / rank
-NVLink 400 GB/s → 约 45 ms
-prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP ÷ 989 TFLOPS ≈ 580 ms
-→ 通信占 prefill 的约 8%
+激活张量 = 4096 × 8192 × 2 B = 67 MB
+每层 all-reduce = 2 × 67MB × 7/8 = 117 MB / rank
+80 层 × 2 次 = 18.8 GB / rank
+NVLink 400 GB/s → 约 47 ms
+prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP
+  ÷ (989 TFLOPS/卡 × 8 卡 × 30% MFU) ≈ 240 ms
+→ 通信占 prefill 计算的约 19%（与计算串行时使 prefill 慢 19%，重叠后可压到 10% 以内）
 ```
 
-**结论**：TP 在机内（NVLink）是安全的；跨机换成 IB/RoCE（带宽通常低一个数量级）后，prefill 的通信占比会升到 50% 以上——**这就是"跨机 TP 通常不划算"的原因**。
+> **两个算错的方式，都要避开**：① decode 用「140 GB ÷ 3.35 TB/s = 42 ms」是把 8 卡的工作量压到 1 卡上，实际每卡只读 17.5 GB；② prefill 用「573 TFLOP ÷ 989 TFLOPS = 580 ms」同理——那等于假设只有 1 张卡在算，会把通信占比低估到 8%。**算力必须按 N 卡聚合、带宽按单卡链路，两边才是同一个时间尺度。**
+
+**结论**：TP 在机内（NVLink）是安全的。跨机换成 IB/RoCE（400 Gb/s ≈ 50 GB/s，比 NVLink 低一个数量级）后，同一份 18.8 GB 通信量要 **376 ms**，已经超过 prefill 计算本身（240 ms）——通信从 19% 变成主导项，**这就是"跨机 TP 通常不划算"的原因**。
 
 ### 9.3 计算-通信重叠
 
@@ -87,6 +100,8 @@ prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP ÷ 989 TFLOPS ≈ 580 ms
 
 **重叠的天花板**：通信量必须小于计算量才有意义。decode 阶段算力用得少，通信多，重叠收益有限；**prefill 阶段反之**。所以重叠技术主要服务于 prefill 与 EP。
 
+实现级展开见 [深挖 · 计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)，配套微基准见 [实验 18](/labs/overlap-benchmark-lab)。
+
 ### 9.4 大规模 MoE 专家并行
 
 - **Wide-EP**：专家分布到更多 GPU（如 64 卡），每卡专家更少，权重加载压力下降、GroupGEMM 算术强度上升；
@@ -98,26 +113,188 @@ prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP ÷ 989 TFLOPS ≈ 580 ms
 MoE 的 all-to-all 通信量（每次 dispatch/combine）：
 
 ```text
-通信量 = token 数 × hidden 维度 × 2 字节 / EP 度（每 rank 收发各一份）
+每 rank 每层发送量 = (token 数 / EP) × top_k × hidden × bytes
+                      ↑ top_k = 每 token 命中的专家数（V3 = 8）——最常被漏掉的一项
+全网格流量         = token 数 × top_k × hidden × bytes（与 EP 度无关）
+一次前向           = dispatch + combine 两趟
 ```
 
-以 DeepSeek-V3（hidden 7168、61 层、EP=64）为例，prefill 4096 token：
+以 DeepSeek-V3（hidden 7168、58 个 MoE 层、top_k=8）为例，prefill 4096 token，**两种 EP 形态对比**：
 
 ```text
-总通信量 = 4096 × 7168 × 2 B = 58.7 MB
-每 rank  ≈ 58.7 / 64 ≈ 0.92 MB（收发各一份）
-61 层 × 2（dispatch + combine）≈ 112 MB / rank / step
-NVLink 400 GB/s → 约 280 μs
+EP=8，单机全 NVLink：
+  每 rank 每层 dispatch = (4096/8) × 8 × 7168 × 2 B = 58.7 MB
+  每 rank 每步 = 58.7 × 2 × 58 ≈ 6.8 GB → 400 GB/s → 17 ms
+  同期计算 = 2 × 37e9 × 4096 = 303 TFLOP ÷ (8 卡 × 989 TFLOPS × 30% MFU) ≈ 128 ms
+  → 通信 / 计算 ≈ 13%
+
+EP=64，跨机 IB（400 Gb/s，有效约 50 GB/s）：
+  每 rank 每层 dispatch = (4096/64) × 8 × 7168 × 2 B = 7.34 MB
+  每 rank 每步 ≈ 851 MB → 50 GB/s → 17 ms
+  同期计算 = 303 TFLOP ÷ (64 卡 × 989 × 30%) ≈ 16 ms
+  → 通信 / 计算 ≈ 107%
 ```
 
-**这个数字解释了 EP 的两个现象**：
+| 形态 | 每 rank 每步通信 | 互联带宽 | t_comm | t_comp | 通信/计算 |
+|---|---|---|---|---|---|
+| EP=8，单机 NVLink | 6.8 GB | 400 GB/s | 17 ms | 128 ms | **13%** |
+| EP=64，跨机 IB | 0.85 GB | 50 GB/s | 17 ms | 16 ms | **107%** |
 
-1. **EP 度越大，每 rank 通信量越小**，但 all-to-all 的次数与同步开销上升；
-2. **batch 越大，通信的"摊薄"效果越强**——同样的通信量服务更多 token，通信占比下降。
+**这张表就是 wide-EP 的全部难点**：EP 从 8 扩到 64，每卡通信量与每卡计算量**同步下降 8×**，但互联带宽也掉了一个数量级——比值反而恶化 8×。所以「EP 度越高越省」只在**带宽不降级**时成立。DeepEP 这类专门实现（低延迟模式、NVLink + RDMA 混合转发）要补的正是这 8× 的缺口。
 
-因此存在一个临界 batch：低于它，EP 的通信开销吃掉收益，MoE 反而不如同参数量的 Dense 切分。**这个临界点必须实测**，不同模型、不同 EP 度、不同互联差异极大。
+**两个常见误判**：
 
-### 9.5 多机部署形态
+1. **漏 top_k**：按「每 token 只发一份」会得到 106 MB / 265 μs，比真实值小 8×，进而得出「EP 通信可忽略」——这个结论在跨机 EP 下正好相反；
+2. **以为大 batch 能「摊薄」通信**：按字节的通信量与计算量都线性于 token，**比值与 batch 无关**；大 batch 摊薄的只是固定开销（启动延迟、同步、尾部），它真正的好处是给重叠留出更多可藏的算力。
+
+因此存在一个临界 batch：低于它，固定开销吃掉收益，MoE 反而不如同参数量的 Dense 切分。**这个临界点必须实测**，不同模型、不同 EP 度、不同互联差异极大。
+
+### 9.5 DP-Attention：MLA 为什么不走 TP
+
+结论先说：**TP 切不动 MLA 的 KV**，而 KV 正是 decode 的带宽瓶颈。TP 切的是头，MLA 的潜向量只有一份（等价 `h_kv = 1`）：
+
+```text
+副本份数 r = max(1, TP / h_kv)        MLA：r = TP → 每卡存全量
+每卡实占   = 集群 KV × r / TP
+```
+
+DeepSeek-V3 一个 128K 请求的 KV 是 8.6 GiB（口径：61 层 × 576 元素 × FP16）。TP=8 时 8 张卡各存一份——**加卡不增容量**；换按请求切，每卡 1.07 GiB，同样 8 张卡容量涨 8 倍。
+
+机制上 DP-Attention 只做一件事：**attention 按请求分给各 rank，进 MoE 前用一次 all-gather 把全局 token 批拼回来，MoE 之后再 slice 回各自序列**。所以它和 EP 是同一枚硬币的两面——都指向"全局 token 批"。
+
+| 选型 | 判据 | 代价 |
+|---|---|---|
+| DP-Attention | 模型是 MLA（`h_kv = 1`），且请求数 ≥ DP 度 | 前缀缓存不再全局共享（路由要按 rank 亲和）；attention 权重每卡复制 |
+| 继续 TP | GQA 且 `TP ≤ h_kv`（KV 已摊薄） | 无 |
+| DCP | 单请求 KV 就超过单卡余量 | 每层 2–3 次集合通信；KV 变交错布局 |
+
+一个常见的误判是「decode 的 TP 通信成了瓶颈，所以要 DP-Attention」。用 9.2 的账核对：decode 每层两次 all-reduce 共 56 KB，80 层 4.4 MB，NVLink 上约 11 μs，而单步本身 5.2 ms——占 **0.2%**。Dense GQA 不存在这个问题；**DP-Attention 的真实动机只有 KV 复制**，以及与之配套的 MoE 全局 token 批。
+
+四步流水、DCP 的 `ag_rs` / `a2a` 差异、冗余份数的完整推导见 [MLA 深挖](/part1/mla-deep-dive) 第 5 节。
+
+### 9.6 流水线并行：气泡、延迟与"什么时候才划算"
+
+PP 在本手册长期只有"容忍气泡"四个字。它的代价其实是三笔独立的账——**气泡、延迟、在途量**——混在一起谈只会得出"PP 慢、别用"这种半对半错的结论；它的收益也只有一笔，但那一笔足够大，大到能决定跨机部署的成败。
+
+#### （1）气泡：两种形态，别混用
+
+```text
+有界批（一次 prefill / 离线批量）：η = M / (M + P − 1)      P = 级数，M = 微批数
+持续流（跨步重叠的 decode）    ：η = min(1, M / P)
+```
+
+（下表为 η；气泡占比 = 1 − η。）
+
+| 微批数 M | P=2 | P=4 | P=8 |
+|---|---|---|---|
+| 1 | 50.0% | 25.0% | 12.5% |
+| 4 | 80.0% | 57.1% | 36.4% |
+| 8 | 88.9% | 72.7% | 53.3% |
+| 16 | 94.1% | 84.2% | 69.6% |
+| 32 | 97.0% | 91.4% | 82.1% |
+| 64 | 98.5% | 95.5% | 90.1% |
+
+要 90% 利用率，`M ≥ 9(P−1)`：P=2 要 9 个微批、P=4 要 27 个、P=8 要 63 个。要 99% 则要 `99(P−1)`——P=8 时是 693 个，这在工程上不可能。
+
+第二种形态（每步填充排空只付一次）需要一个前提：**不同 token 位置的微批同时在途**。多数引擎按步同步调度（一次 step 一次前向、跑完再进下一步），跨步并不会重叠，所以按第一种形态估算是保守且更接近实测的做法。两种形态的结论方向一致：**微批数不够就是浪费**，区别只在浪费多少。
+
+#### （2）延迟账：PP 不降低单请求延迟
+
+```text
+ITL_PP = P × t_stage = max(2·P_active·b / F_eff , W / Bw)      ← P 消失了
+ITL_TP = max(2·P_active·B / (P·F_eff) , W / (P·Bw))            ← P 在分母
+```
+
+原因一句话：**一个 token 必须串行走完所有层**。TP 让所有卡同时算同一个 token，PP 让各卡算不同 token——前者缩短关键路径，后者不缩短。
+
+70B BF16 / 8×H100（口径同 9.2：MFU 30%、峰值带宽 3.35 TB/s）：
+
+```text
+PP=8 的 ITL 地板 = W / Bw   = 140 GB ÷ 3.35 TB/s = 41.8 ms   ← 等于单卡读全量权重
+TP=8 的 ITL 地板 = W /(8Bw) =  17.5 GB ÷ 3.35 TB/s = 5.22 ms ← 差 8 倍
+```
+
+再多的级数也压不下去：每一级都要读自己那 1/P 的权重，而 token 要把每一级串一遍，串行次数正好抵消了切分收益。
+
+> 实测锚点：NVIDIA 在 HGX H200 × 8、Llama 3.1 405B **FP8 PTQ、2048:128**、TensorRT-LLM v0.14a 上公开的两组数是——**并发 1 时 TP 56 tok/s vs PP 10 tok/s（5.6×），最大吞吐时 PP 764 vs TP 506（1.5×）**。前者与本文模型同向（模型给 8×，比实测更狠，因为理想模型把 all-reduce 当免费）；后者模型解释不了，厂商给的机制是**有效带宽差**：TP 的 all-to-all 让每张卡同时对着 7 个邻居，每条连接只分到约 1/7 的 fabric；PP 只对两个邻居说话，同一条 fabric 浓缩成两条更宽的连接（约 3.5×）。**所以"PP 吞吐上限与 TP 相同"只对纯计算成立，实际能达到上限的程度取决于通信能不能摊开。**
+
+#### （3）吞吐账：上限相同，但 PP 要多 P 倍在途 token
+
+两者的吞吐上限是同一个数 `P·F_eff / (2·P_active)`（70B/8 卡 = 16.95k tok/s）——注意这只是上限，实际能接近多少取决于通信摊不摊得开（上一条的 764 vs 506 就是"PP 反而更接近上限"的例子）。但 PP 每一级一次只吃 b 个 token，要喂满 P 级，在途 token 必须是 TP 的 P 倍：
+
+| 配置 | 在途 token | η（气泡） | ITL | 吞吐 | 每卡 KV（GQA） | 每卡 KV（MLA） |
+|---|---|---|---|---|---|---|
+| TP=8，B=89 | 89 | 100% | 5.3 ms | 17.0k | 1.0× | 1.0× |
+| TP=8，B=1024 | 1024 | 100% | 60.4 ms | 17.0k | 11.5× | 11.5× |
+| PP=8，b=89，M=8 | 712 | 53% | 42.0 ms | 9.0k | 8.0× | 1.0× |
+| PP=8，b=89，M=63 | 5607 | 90% | 42.0 ms | 15.3k | **63×** | 7.9× |
+
+（KV 列以 TP=8、B=89 为 1.0×；GQA 按头切 `r = 1`，MLA 因 `r = TP` 每卡存全量。）
+
+两个推论：
+
+- **微批不能小于脊线**。`b < n*` 时每级读完整个权重切片却只算这么点 token，吞吐按 `b/n*` 打折（第 4.1 节）。本页 30% MFU 口径下 70B FP16 的 `n* = 89` token；4.1 用 50% MFU + 80% 有效带宽得 185——同一条公式 `n* = bytes·F_eff/(2·Bw)`，差别只是两个假设。所以 PP 的微批有下限，级数越多、在途量要求越高。
+- **PP 不是容量工具**。表中最后一行是全局最优的 PP 配置，它要 5607 个在途 token 才拿到 TP 的 90% 吞吐，代价是每卡 KV 涨到 63 倍（GQA）。按层切 KV 得到的 1/P 优势，被 WIP ×P 原样还了回去；**MLA 上更只是打平**——所以"MLA 的 KV 切不动，那就上 PP"是错的，PP 只是不比 TP 更差。
+
+#### （4）PP 唯一稳赢的账：通信量差两个数量级
+
+```text
+TP 每 rank 每次前向 = 4L·S·(N−1)/N     （每层 2 次 all-reduce，每次 2S(N−1)/N）
+PP 每 rank 每次前向 = 2S               （每个 stage 边界只传 1 份激活，与层数无关）
+比值 = 2L(N−1)/N                       L=80、N=8 → 140×
+```
+
+| 场景 | 激活 S | TP 每 rank | PP 每 rank | 比值 |
+|---|---|---|---|---|
+| 70B decode，B=1 | 16 KB | 4.6 MB | 32 KB | 140× |
+| 70B prefill，4096 token | 67 MB | 18.8 GB | 134 MB | 140× |
+
+案例：V3 671B FP8、16 卡（2 节点 × 8）、一次 4096-token prefill：
+
+```text
+TP=16      跨机 all-reduce = 4×61×58.7MB×15/16 = 13.4 GB/rank ÷ 50 GB/s = 269 ms
+           计算 = 303 TFLOP ÷ (16 卡 × 989 TFLOPS × 30%) ≈ 63.8 ms
+                                     → 通信是计算的 4.2 倍
+TP=8+PP=2  每 stage（半层）机内 TP = 4×30.5×58.7MB×7/8 = 6.27 GB ÷ 400 GB/s = 15.7 ms
+           跨机 P2P 58.7 MB ÷ 50 GB/s = 1.2 ms
+           每 stage 计算 63.8 ms → 端到端（M=1，气泡 50%）= 144 ms
+→ 333 ms vs 144 ms：2.3 倍差距全部来自"把 all-reduce 挪回机内"
+```
+
+> vLLM 的实测是同一结论的另一个版本：16×H100 两节点，**无 IB 时 TP8+PP2 比 TP16 快 6.6×，有 IB 时两者持平**。
+
+#### （5）所以判据是"互联"，不是"模型多大"
+
+vLLM 官方给了三条 PP 的用法，共同点都是互联带宽不够：
+
+| 场景 | 配置 | 为什么是 PP 而不是 TP |
+|---|---|---|
+| 模型跨节点 | TP = 节点内卡数，PP = 节点数 | 跨机 all-reduce 每层两次；PP 只在边界传一次激活 |
+| 层数不能被卡数整除 | TP=1，PP=卡数 | 按层切支持不均分，按头切不支持 |
+| 节点内没有 NVLink（如 L40S） | PP 代替 TP | 通信频率低两个数量级，慢互联上 PP 的吞吐反超；判据是机内互联实测带宽（第 11 章） |
+
+反过来说：**单机 NVLink 域内，PP 没有理由**——吞吐上限一样、延迟 ×P、在途量与 KV 都更贵。
+
+#### （6）前提：槽位必须等长
+
+气泡公式假设每一格耗时相同。混批时一格 2048-token prefill 在 8 卡上是 120.8 ms，而一格 decode 是 5.25 ms——**差 23 倍，其余 7 级空等 116 ms**。所以 PP 必须配 chunked prefill（第 4.1 节）把每格压到相近；PD 分离则更进一步，让两侧各选并行方案（prefill 侧 TP、decode 侧 PP + EP），这是 PD 分离的一项额外收益。
+
+```bash
+# vLLM：TP 落在机内、PP 跨机；TP × PP 必须等于总卡数
+vllm serve <model> --tensor-parallel-size 8 --pipeline-parallel-size 2 \
+  --distributed-executor-backend ray
+```
+
+```text
+□ TP × PP = 总卡数，且 TP 组落在同一 NVLink 域
+□ 微批 ≥ n*（否则带宽摊不开）；在途 token ≥ P × n*（否则气泡吃掉一半）
+□ 混批场景已开 chunked prefill，单格耗时差 < 2×
+□ 基线对比：同卡数的纯 TP（单机）或纯 DP — PP 只在互联受限时才有正收益
+```
+
+> `--pipeline-parallel-size` 的语义与组合约束随版本演进，**以官方文档为准**。
+
+### 9.7 多机部署形态
 
 Ray executor（vLLM 默认多机协调）、LeaderWorkerSet（K8s 多主机组）、AIBrix StormService。
 
@@ -127,9 +304,10 @@ Ray executor（vLLM 默认多机协调）、LeaderWorkerSet（K8s 多主机组�
 | LeaderWorkerSet | K8s 原生多主机组 | 依赖 K8s 调度器，与 GPU 拓扑感知配合 |
 | StormService | AIBrix 的多节点编排 | 面向多模型多副本 |
 
-### 9.6 案例：DeepSeek-R1 671B 生产部署解剖
+### 9.8 案例：DeepSeek-R1 671B 生产部署解剖
 
-- 公开实践：prefill 阶段 EP32 跨 4 节点、decode 阶段 EP144 跨 18 节点，每卡承载少量路由专家 + 共享专家；
+- 公开实践：prefill 阶段 EP32 跨 4 节点、decode 阶段 EP144 跨 18 节点，每卡承载少量路由专家 + 共享专家（V3 技术报告另有一套 decode EP320 / 40 节点口径，节点数不同不可混引）；
+- 两套配置的冗余专家都是 32 / 64 份，不是拍脑袋：它必须满足 `(E+R) % G = 0`，否则每卡槽位数不等（[MoE 服务工程](/part2/moe-serving-deep-dive) 3.2）；
 - 峰值 278 节点、日均约 227 节点；按 $2/GPU·时估算日成本约 $87k（口径还原见第 21 章）；
 - 启示：MoE 部署的核心决策是 **EP 度 × P/D 配比 × 通信带宽**三者的联合优化。
 
@@ -159,10 +337,10 @@ python -m sglang.launch_server --model-path <moe-model> \
 模型能放进单卡？
 ├─ 是 → 单卡 + DP 扩容（按流量水平扩展副本）
 └─ 否 → 是 MoE 吗？
-   ├─ 是 → EP 优先（专家分布多卡），attention 部分 TP/DP-Attention
+   ├─ 是 → EP 优先（专家分布多卡）；attention 部分：MLA 走 DP-Attention，GQA 可 TP
    │        └─ 专家仍太大 → ETP / 更大 EP 度（评估通信反超）
    └─ 否（Dense）→ 层内大矩阵 → TP（机内 NVLink）
-                  └─ 层数多/跨机 → TP（机内）+ PP（跨机）混合
+                  └─ 跨机 → TP（机内）+ PP（跨机）；PP 只在互联受限时成立（9.6）
 ```
 
 **配套的自检问题**（每个都要能给出数字）：
@@ -170,9 +348,10 @@ python -m sglang.launch_server --model-path <moe-model> \
 | 自检问题 | 判据 |
 |---|---|
 | TP 度定多少？ | 通信占 prefill 比例 < 10% |
-| 跨机 TP 还是 PP？ | 跨机通信占比高就改用 PP |
+| 跨机 TP 还是 PP？ | 先算跨机 all-reduce `4L·S·(N−1)/N ÷ 50 GB/s`，超过计算时间就换 PP（通信量差 `2L(N−1)/N` ≈ 140×） |
+| 要不要 PP？ | 只有三种情形：跨机、层数不能被卡数整除、节点内无 NVLink。单机 NVLink 域内 PP 无收益（9.6） |
 | EP 度定多少？ | all-to-all 通信占比 < 20%，且在目标 batch 下实测 |
-| 要不要 DP-Attention？ | decode batch 大、attention 层 TP 通信成为瓶颈时 |
+| 要不要 DP-Attention？ | 模型是 MLA（`h_kv = 1`）就必须开；GQA 在 `TP ≤ h_kv` 时不需要（KV 已摊薄；decode 的 all-reduce 在 `B=1` 时占 0.2%、大 batch 下升到 19%，见 9.2） |
 | 要不要 CP？ | 只在 prefill 且序列长度确实超单机容量时 |
 
 ## 与相邻章节的分工
@@ -188,11 +367,15 @@ python -m sglang.launch_server --model-path <moe-model> \
 
 ## 小结
 
-多卡协同的本质是**用通信换容量与算力**。通信在哪个区间是隐形成本、在哪个区间是主要成本，取决于并行策略与 batch 的相互作用——这是第 10 章 PD 分离的动机。
+多卡协同的本质是**用通信换容量与算力**。但先要问一句"换到的是不是瓶颈"：MLA 上多加几张卡（TP）换不来一份 KV 容量，而 DP-Attention 换得来——**先看 KV 能不能切开，再看通信划不划算**。PP 是这条原则的另一个方向的例子：它换到的是"就算链路慢一个数量级也付得起"（通信量只有 TP 的 1/140），代价是延迟 ×P、在途量 ×P——所以它的判据是**互联**，不是模型大小。通信在哪个区间是隐形成本、在哪个区间是主要成本，则取决于并行策略与 batch 的相互作用，这是第 10 章 PD 分离的动机。
 
 ## 参考资料
 
 - [MegaScale-Infer (SIGCOMM 2025)](https://dl.acm.org/doi/10.1145/3718958.3750506)
+- [GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism](https://arxiv.org/abs/1811.06965)（气泡公式 `(P−1)/(M+P−1)` 的出处）
+- [vLLM · Parallelism and Scaling](https://docs.vllm.ai/en/latest/serving/parallelism_scaling.html)（TP/PP 的官方选型规则）
+- [NVIDIA: Boosting Llama 3.1 405B Throughput by Another 1.5x](https://developer.nvidia.com/blog/boosting-llama-3-1-405b-throughput-by-another-1-5x-on-nvidia-h200-tensor-core-gpus-and-nvlink-switch)（TP 56/506 vs PP 10/764 的原始出处与有效带宽解释）
 - [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
 - [DeepEP 专家并行通信库](https://github.com/deepseek-ai/DeepEP)
+- [vLLM · 上下文并行部署（KV 冗余份数与 DCP 的切分上界）](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/)
 - [NVIDIA: Scaling Large MoE Models with Wide Expert Parallelism](https://developer.nvidia.com/)

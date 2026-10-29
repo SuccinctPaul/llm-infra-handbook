@@ -21,7 +21,7 @@ KV Cache = 2 × 层数 × KV头数 × 头维度 × 序列长度 × 并发数 × 
 碎片     = 分页后内部碎片 < 1 个 block/序列；外部碎片趋近 0
 ```
 
-MLA 的 KV 项要替换：不用 `KV头数 × 头维度`，而用潜向量维度 `d_c + d_RoPE`（见第 1 章）。
+MLA 的 KV 项要替换：不用 `KV头数 × 头维度`，而用潜向量维度 `d_c + d_RoPE`，并且**没有那个 `2×`**（见第 1 章）。更要紧的是它**不吃 `÷TP`**——潜向量只有一份，TP 切不动，每卡存的是全量（见 [MLA 深挖](/part1/mla-deep-dive) 第 5 节）。
 
 ## 2. Roofline：decode 的时延下界
 
@@ -29,21 +29,36 @@ decode 每步必须读一遍权重与 KV，因此存在**带宽下界**：
 
 ```text
 T_decode_step ≥ (权重字节 + 该步读取的 KV 字节) / 有效带宽
-TP 切分后：每卡只读 1/TP 的权重 → T ≥ (权重字节/TP + KV字节/TP) / 带宽
+
+权重项：每卡只读 1/TP → 权重字节 ÷ TP
+KV 项 ：不能跟着 ÷ TP，它由「每卡副本份数」决定
+        每卡 KV = 集群 KV × max(1, TP / h_kv) ÷ TP
 ```
+
+**KV 项是最容易算错的地方。** TP 切的是头：MHA/GQA 有头可切，KV 随之摊薄；MLA 只有一份潜向量（`h_kv = 1`），切不动，每卡都是全量。想达到同样的效果必须换切法：
+
+| 切法 | 每卡 KV | 前提 |
+|---|---|---|
+| TP（按头） | 集群 KV × max(1, TP/h_kv) ÷ TP | `h_kv ≥ TP` 才不复制 |
+| DP-Attention（按请求） | 集群 KV ÷ DP | 请求数 ≥ DP 度 |
+| DCP（按 token） | 集群 KV ÷ DCP | 接受每层 2–3 次集合通信 |
 
 含义：
 
 - 单步 ITL 的**物理下限**由带宽决定，任何"优化"都无法突破；
 - 增大 batch 不增加权重读取（权重只读一次），只增加激活与 KV 读取 → 摊薄后单 token 成本下降，这就是 batch 提升吞吐的数学来源；
-- 量化直接缩小分子（权重字节），所以 INT4 对 decode 的收益近似线性。
+- 量化直接缩小分子（权重字节），所以 INT4 对 decode 的收益近似线性；
+- **MLA 在 TP 下的 KV 项等于全量**，"多上几张卡就快了"对它不成立，必须换切法。
 
 ## 3. 并发上限
 
 ```text
-最大并发 ≈ (显存 - 权重 - 预留) / 单请求 KV 大小
+最大并发 ≈ (显存 − 权重 − 预留) ÷ 单请求 KV
 单请求 KV ≈ 2 × 层数 × KV头数 × 头维度 × 平均序列长度 × 每元素字节数
+             （MLA：用 d_c + d_R，且无 2×）
 ```
+
+注意「单请求 KV」与「每卡开销」不是一回事：GQA 在 TP=8 下把单请求 KV 分给 8 张卡，MLA 在 TP=8 下每卡仍是全量。容量算完要乘副本系数 `max(1, TP/h_kv)`——漏掉这一项，MLA 的容量会被高估 8 倍。
 
 结论：并发上限由**平均序列长度**决定，而非峰值长度。用峰值长度估算会严重低估容量；工程上应按 P90 长度做容量、按峰值做保护（超限拒绝或截断）。
 
@@ -55,7 +70,7 @@ L = λ × W   （系统中平均请求数 = 到达率 × 平均停留时间）
 ```
 
 - 利用率从 70% 提到 90%，排队延迟约从 2.3× 涨到 9× 服务时间——**高利用率必然伴随长尾**；
-- 因此 SLO 型系统的目标利用率通常在 60–80%，剩余是"延迟预算"；
+- 因此 SLO 型系统的目标利用率通常定 **60–70%**，负载平稳、SLO 宽时上限可放宽到 80%（剩余是"延迟预算"）；prefill 池因长尾拖累一律取下沿，见 [PD 分离](/part2/pd-disaggregation) §10.4——区间取哪一档取决于 ρ 目标与 SLO 松紧，不是单一数字；
 - 扩缩容信号应取排队深度而非 CPU/GPU 利用率（第 15 章）。
 
 ## 5. 吞吐-延迟曲线与 goodput
@@ -82,40 +97,103 @@ $/M token = (小时成本) / (每小时有效 token / 1e6)
 ```python
 GIB = 1024 ** 3
 
-def memory_budget(params_b, bytes_per_param, layers, kv_heads, head_dim,
-                  avg_len, concurrency, bytes_per_elem=2, gpu_gib=80, reserve_gib=4):
-    weights = params_b * 1e9 * bytes_per_param / GIB
-    kv = 2 * layers * kv_heads * head_dim * avg_len * concurrency * bytes_per_elem / GIB
-    total = weights + kv + reserve_gib
-    return dict(weights_gib=round(weights, 2), kv_gib=round(kv, 2),
-                total_gib=round(total, 2), fits=total < gpu_gib,
-                max_concurrency=int((gpu_gib - weights - reserve_gib) / max(kv / max(concurrency, 1), 1e-9)))
 
-def decode_latency_floor(params_b, bytes_per_param, tp, bw_bytes_per_s, kv_bytes_per_step=0):
-    """decode 单步带宽下界（秒）"""
-    return (params_b * 1e9 * bytes_per_param / tp + kv_bytes_per_step) / bw_bytes_per_s
+def kv_per_token(arch, layers, h_kv=8, head_dim=128, d=4096, d_c=512, d_r=64, bpe=2):
+    """整模型每 token 的 KV 字节（含全部层）。"""
+    if arch == "mla":
+        return (d_c + d_r) * bpe * layers            # 无 2x：K/V 共用同一潜向量
+    if arch == "mqa":
+        return 2 * head_dim * bpe * layers
+    if arch == "mha":
+        return 2 * d * bpe * layers
+    return 2 * h_kv * head_dim * bpe * layers        # gqa
+
+
+def per_card_kv(total_kv, world, h_kv, split="head"):
+    """每卡实占 KV（字节）。
+    head    = TP 按头切；副本份数 r = max(1, world/h_kv)，MLA 的 h_kv=1 即每卡全量
+    request = DP-Attention 按请求切
+    token   = DCP 按序列切
+    """
+    if split == "head":
+        return total_kv * max(1, world / h_kv) / world
+    return total_kv / world
+
+
+def budget(params_b, arch, layers, world, h_kv=8, concurrency=32, avg_len=4096,
+           bpp=1, head_dim=128, gpu_gib=80, reserve_gib=4, split="head",
+           d=4096, d_c=512, d_r=64):
+    w = params_b * 1e9 * bpp / GIB / world           # 权重始终按 world 切
+    kv_tok = kv_per_token(arch, layers, h_kv, head_dim, d, d_c, d_r)
+    kv = per_card_kv(kv_tok * avg_len * concurrency, world, h_kv, split) / GIB
+    # 每条请求在本卡的开销：按请求切时整条都落在一张卡上，不能再除 world
+    kv_req = kv_tok * avg_len / GIB
+    if split != "request":
+        kv_req = per_card_kv(kv_tok * avg_len, world, h_kv, split) / GIB
+    room = gpu_gib - w - reserve_gib
+    per_card = int(room / kv_req) if room > 0 else 0
+    # 按头/按序列切：一条请求占满整个 group；按请求切：一条只占一张卡
+    cluster = per_card * (world if split == "request" else 1)
+    return dict(w=w, kv=kv, fits=room > 0 and kv <= room,
+                per_card=per_card, cluster=cluster)
+
+
+def decode_floor_ms(weights_gib, per_card_kv_gib, bw_tb_s=3.35):
+    """decode 单步带宽下界（毫秒）：(每卡权重 + 该步每卡 KV) ÷ 带宽"""
+    return (weights_gib + per_card_kv_gib) * GIB / (bw_tb_s * 1e12) * 1000
+
 
 def goodput(per_req_ok, throughput_tps):
-    """goodput：满足 SLO 的请求数/时间。per_req_ok：逐请求是否达标（ttft<=slo 且 itl<=slo），计数而非缩放。"""
+    """goodput：满足 SLO 的吞吐。per_req_ok 逐请求判定，计数而非缩放。"""
     ok_ratio = sum(1 for ok in per_req_ok if ok) / max(len(per_req_ok), 1)
     return throughput_tps * ok_ratio, ok_ratio
 
-# 例 1：Llama-3-8B FP16，单卡 80G，平均 4k 上下文
-print(memory_budget(8, 2, 32, 8, 128, 4096, 32, gpu_gib=80))
-# 例 2：H100 带宽 3.35TB/s，8B FP16 单卡 decode 步下界
-print(f"decode 步下界: {decode_latency_floor(8, 2, 1, 3.35e12) * 1000:.2f} ms")
-# 例 3：goodput（4000 token/s 中 3 个请求 2 个达标）
+
+def show(tag, r):
+    print(f"{tag}: 每卡权重 {r['w']:.1f} GiB | 每卡 KV {r['kv']:.1f} GiB | "
+          f"装得下 {r['fits']} | 每卡并发 {r['per_card']} | 集群并发 {r['cluster']}")
+
+
+# 70B GQA：TP=8，4k 平均上下文、64 并发
+show("70B GQA TP=8      ", budget(70, "gqa", 80, 8, h_kv=8,
+                                  concurrency=64, avg_len=4096, bpp=2))
+# 671B MLA：EP=32，128K 上下文 × 1 请求，两种 KV 切法
+for s in ("head", "request"):
+    show(f"671B MLA {s:8}", budget(671, "mla", 61, 32, h_kv=1,
+                                   concurrency=1, avg_len=131072, bpp=1, split=s))
+
+# 8B FP16 单卡：14.9 GiB 权重，无 KV → 单步带宽下界
+print(f"decode 步下界: {decode_floor_ms(14.9, 0):.2f} ms")
+# goodput：4000 token/s 里 3 个请求 2 个达标
 g, ratio = goodput([True, True, False], 4000)
 print(f"goodput: {g:.0f} token/s（达标率 {ratio:.0%}）")
 ```
+
+实跑输出：
+
+```text
+70B GQA TP=8      : 每卡权重 16.3 GiB | 每卡 KV 10.0 GiB | 装得下 True | 每卡并发 382 | 集群并发 382
+671B MLA head    : 每卡权重 19.5 GiB | 每卡 KV 8.6 GiB | 装得下 True | 每卡并发 6 | 集群并发 6
+671B MLA request : 每卡权重 19.5 GiB | 每卡 KV 0.3 GiB | 装得下 True | 每卡并发 6 | 集群并发 192
+decode 步下界: 4.78 ms
+goodput: 2667 token/s（达标率 67%）
+```
+
+前三行里，后两行是同一个模型、同一批 32 张卡，只换了 KV 的切法：
+
+- `head`（TP 按头）下，一条 128K 请求在 32 张卡上各占 8.6 GiB，**整个集群只能同时挂 6 条**；
+- `request`（DP-Attention）下，一条请求只占一张卡，每卡挂 6 条 → **集群 192 条**，差 32 倍。
+
+> 两个易错点：① 权重项要 `÷ world`、KV 项不能无脑 `÷ world`（先算副本份数）；② 按请求切时，单请求 KV 整条落在一张卡上，除法要停在"每卡"这一层，不能再往请求里除。
 
 ## 8. 速查表
 
 | 想知道 | 公式/方法 |
 |---|---|
 | 这模型几张卡 | 权重字节 /（单卡显存 × 目标 KV 占比） |
-| 能跑多少并发 | （显存 − 权重 − 预留）/ 单请求平均 KV |
-| 单步最快多少 | 权重字节 /（TP × 带宽） |
+| 能跑多少并发 | （显存 − 权重 − 预留）/ 每卡单请求 KV |
+| 单步最快多少 | （权重字节/TP + 每卡 KV）/ 带宽 |
+| MLA 要不要 DP-Attention | TP 下每卡 KV 是「副本全量」→ 要；判据 `max(1, TP/h_kv)` |
 | 该不该加 batch | 看 goodput 曲线是否仍上升 |
 | 缓存值不值 | 命中 token 的 prefill 成本 vs 存储 + 检索成本 |
 | 扩容多少 | 目标 QPS × P90 服务时间 / 并发上限 / 目标利用率 |

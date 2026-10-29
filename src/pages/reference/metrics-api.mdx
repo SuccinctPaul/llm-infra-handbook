@@ -1,37 +1,55 @@
 ---
 title: 指标与监控 API
-description: Prometheus 指标命名规范、推理核心指标清单、PromQL 查询模板与看板定义。
-sidebar_position: 6.2
+description: Prometheus 指标命名规范、vLLM 真实导出的指标清单、可直接粘贴的 PromQL 模板与看板/告警骨架。
+sidebar_position: 9.2
 ---
 
 # 指标与监控 API
+
+> 本页所有引擎指标名取自 vLLM V1 的指标定义（`vllm/v1/metrics/loggers.py`；投机解码三个另在 `vllm/v1/spec_decode/metrics.py`），抓取后即可用。**改名规则以你的引擎版本 `/metrics` 实际输出为准**——升级前后务必 diff 一次。
 
 ## 命名规范
 
 ```text
 <域>:<对象>_<度量>_<单位>
-示例：vllm:num_requests_running / vllm:time_to_first_token_seconds / vllm:gpu_cache_usage_perc
+示例：vllm:num_requests_running / vllm:time_to_first_token_seconds / vllm:kv_cache_usage_perc
 原则：单位写在名字里（seconds / bytes / perc / total）；Counter 用 _total 后缀；分位数用 Histogram 而非预聚合
 标签基数控制：禁止把 request_id / user_id 作为 label（会打爆 TSDB）
 ```
 
-## 推理核心指标（引擎层）
+### 三个必须知道的命名陷阱
 
-| 指标 | 类型 | 含义 | 用途 |
+1. **vLLM 的 Counter 在源码里不带 `_total`**，Prometheus 抓取时自动补。所以源码写 `vllm:prefix_cache_hits`，PromQL 里要写 `vllm:prefix_cache_hits_total`。
+2. **`vllm:iteration_tokens_total` 名字带 `_total`，但它是 Histogram 不是 Counter**——对它用 `rate()` 会静默返回错值，只能用 `_bucket`/`_sum`/`_count`。
+3. **`gpu_cache_usage_perc` 是旧名**，V1 已改为 `vllm:kv_cache_usage_perc`；网上大量 2024 年的看板还在用旧名，迁移时必查。
+
+## 引擎指标（vLLM V1 实际导出）
+
+所有指标都带 `model_name` 与 `engine` 两个标签：`model_name` 是所服务模型名（多模型部署靠它分组），`engine` 区分同一实例内的多个引擎（PD 分离时 prefill/decode 各一个）。
+
+| 指标（抓取后名称） | 类型 | 含义 | 用途 |
 |---|---|---|---|
-| `num_requests_running` | Gauge | 在途请求数 | 并发饱和度 |
-| `num_requests_waiting` | Gauge | 排队请求数 | 扩缩容信号 |
-| `gpu_cache_usage_perc` | Gauge | KV Cache 占用率 | 显存压力/抢占预警 |
-| `num_preemptions_total` | Counter | 抢占次数 | 容量规划失衡告警 |
-| `time_to_first_token_seconds` | Histogram | TTFT | SLO 核心 |
-| `time_per_output_token_seconds` | Histogram | ITL/TPOT | SLO 核心 |
-| `e2e_request_latency_seconds` | Histogram | 端到端延迟 | 用户体验 |
-| `prompt_tokens_total` / `generation_tokens_total` | Counter | 吞吐 | 计费与容量 |
-| `gpu_prefix_cache_hits_total` / `queries_total` | Counter | 前缀缓存命中/查询 | 缓存效率 |
-| `request_success_total` / `request_failure_total` | Counter | 成败计数 | 可用性 |
-| `iteration_tokens_total` | Counter | 每步处理 token 数 | 调度器预算验证 |
+| `vllm:num_requests_running` | Gauge | 在途（RUNNING）请求数 | 并发饱和度 |
+| `vllm:num_requests_waiting` | Gauge | 排队（WAITING）请求数 | 扩缩容信号 |
+| `vllm:num_requests_waiting_by_reason{reason}` | Gauge | 按原因拆分：`capacity` / `deferred` | 分辨「真容量不足」与「调度器延后」 |
+| `vllm:kv_cache_usage_perc` | Gauge | KV Cache 占用率（1 = 100%） | 显存压力 / 抢占预警 |
+| `vllm:num_preemptions_total` | Counter | 累计抢占次数 | 容量规划失衡 |
+| `vllm:time_to_first_token_seconds` | Histogram | TTFT | SLO 核心 |
+| `vllm:inter_token_latency_seconds` | Histogram | 流式输出事件间隔（近真实 ITL） | 流式体验 |
+| `vllm:request_time_per_output_token_seconds` | Histogram | 单请求 TPOT（每请求记一次） | 长请求分析 |
+| `vllm:e2e_request_latency_seconds` | Histogram | 端到端延迟 | 用户体验 |
+| `vllm:request_queue_time_seconds` | Histogram | WAITING 阶段耗时 | 排队贡献归因 |
+| `vllm:request_prefill_time_seconds` / `request_decode_time_seconds` | Histogram | 两阶段耗时 | P/D 配比依据 |
+| `vllm:prompt_tokens_total` / `generation_tokens_total` | Counter | 吞吐 | 计费与容量 |
+| `vllm:prefix_cache_queries_total` / `prefix_cache_hits_total` | Counter | 前缀缓存查询 / 命中的 **token 数** | 缓存效率 |
+| `vllm:request_success_total{finished_reason}` | Counter | 按结束原因计数：`stop` / `length` / `abort` | 可用性（见下） |
+| `vllm:iteration_tokens_total` | **Histogram** | 每 engine_step 处理的 token 数分布 | 调度预算验证 |
+| `vllm:spec_decode_num_draft_tokens_total` / `spec_decode_num_accepted_tokens_total` | Counter | 投机解码草稿 / 接受 token 数（启用投机解码时由 SpecDecodingProm 导出，V1 定义于 `vllm/v1/spec_decode/metrics.py`，以官方仓库为准） | 接受率 α 验证（见投机解码数学） |
+| `vllm:time_per_output_token_seconds` | Histogram | 引擎侧逐步 TPOT（**V0 指标**，V1 已并入单请求版；命名以官方文档为准） | ITL 观测（旧看板沿用） |
 
-> 指标名随引擎版本演进，以实际 `/metrics` 输出为准；上表为语义契约。
+> **没有 `request_failure_total`**。vLLM 用 `request_success_total` 的 `finished_reason` 标签表达结局，"失败"= `abort`。任何写着 `request_failure_total` 的看板都是从别处抄来的，跑出来是空集。
+
+> **ITL 与 TPOT 不等价**：`inter_token_latency_seconds` 每个流式事件采样一次；`request_time_per_output_token_seconds` 每个完成请求记一次。开启投机解码后一次事件可能吐出多个 token，两者会明显分叉——SLO 用哪个，签约前就要写清。
 
 ## 硬件与系统指标
 
@@ -39,45 +57,64 @@ sidebar_position: 6.2
 |---|---|---|
 | `DCGM_FI_DEV_GPU_UTIL` | DCGM Exporter | GPU 利用率 |
 | `DCGM_FI_DEV_FB_USED` | DCGM Exporter | 显存占用 |
-| `DCGM_FI_DEV_XID_ERRORS` | DCGM Exporter | 硬件故障（掉卡/ECC） |
-| `node_network_receive_bytes_total` | node-exporter | RDMA/以太网流量（PD 分离传输量） |
+| `DCGM_FI_DEV_XID_ERRORS` | DCGM Exporter | 硬件故障（掉卡 / ECC） |
+| `DCGM_FI_DEV_SM_CLOCK` / `DCGM_FI_DEV_GPU_TEMP` | DCGM Exporter | 降频与散热诊断 |
+| `node_network_receive_bytes_total` | node-exporter | RDMA / 以太网流量（PD 分离传输量） |
 
-## 网关与平台指标
+> DCGM 字段名随 exporter 版本与采集配置变化；部分字段需在 `dcgm-exporter` 的 counters 配置里显式打开才会出现。上线前用 `curl :9400/metrics` 逐项确认，缺项比错项更隐蔽。
 
-| 指标 | 用途 |
-|---|---|
-| `gateway_requests_total{tenant,model,status}` | 多租户用量与错误率 |
-| `gateway_route_cache_hit_ratio` | 缓存感知路由有效性 |
-| `gateway_pd_route_ratio{phase}` | P/D 流量配比 |
-| `kv_offload_bytes_total` / `kv_retrieve_bytes_total` | 分级缓存 IO |
-| `autoscaler_replicas` | 弹性行为追踪 |
+## 网关与平台指标（自建埋点）
+
+下面这些**不是引擎导出的**，是网关与平台自己埋的。落地时建议统一用 `gw:` / `plat:` 前缀，与 `vllm:` 区分，避免与引擎指标撞名后被误当成引擎数据。
+
+| 指标 | 类型 | 用途 |
+|---|---|---|
+| `gw:requests_total{tenant,model,status}` | Counter | 多租户用量与错误率（含 429/5xx） |
+| `gw:route_cache_hit_ratio` | Gauge | 缓存感知路由有效性 |
+| `gw:pd_route_ratio{phase}` | Gauge | P / D 流量配比 |
+| `plat:kv_offload_bytes_total` / `kv_retrieve_bytes_total` | Counter | 分级缓存 IO |
+| `plat:autoscaler_replicas` | Gauge | 弹性行为追踪 |
 
 ## PromQL 查询模板
 
 ```text
-# 1) P99 TTFT
-histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))
+# 1) P99 TTFT——vLLM 每个指标都带 model_name，多模型部署必须按它分组
+#    只按 (le) 聚合会把 7B 与 70B 的延迟混成一条线，
+#    结果是"平均值看着没事，每个模型都不达标"。
+histogram_quantile(0.99,
+  sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
 
-# 2) 平均 ITL（用总量比总 token 更稳）
-rate(generation_tokens_seconds_total[5m])   # 若引擎导出
-# 或：sum(rate(e2e_request_latency_seconds_sum[5m])) / sum(rate(e2e_request_latency_seconds_count[5m]))
+# 2) P99 ITL（流式卡顿的主指标）
+histogram_quantile(0.99,
+  sum by (le, model_name) (rate(vllm:inter_token_latency_seconds_bucket[5m])))
 
-# 3) 前缀缓存命中率
-sum(rate(gpu_prefix_cache_hits_total[5m]))
-/ clamp_min(sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])), 1e-9)
+# 3) 前缀缓存命中率——分母是「查询 token 数」，不是「命中 + 查询」，
+#    命中的 token 本身就是查询 token 的子集，相加是重复计数。
+sum(rate(vllm:prefix_cache_hits_total[5m]))
+/ clamp_min(sum(rate(vllm:prefix_cache_queries_total[5m])), 1e-9)
 
-# 4) goodput（SLO 达标请求占比 × 吞吐）
-sum(rate(request_success_total{slo="met"}[5m]))
-/ clamp_min(sum(rate(request_success_total[5m])), 1e-9)
+# 4) 请求失败率（abort 占比）
+sum(rate(vllm:request_success_total{finished_reason="abort"}[5m]))
+/ clamp_min(sum(rate(vllm:request_success_total[5m])), 1e-9)
 
-# 5) 抢占率（容量压力）
-rate(num_preemptions_total[5m])
+# 5) SLO 达标率：TTFT ≤ 2s 的请求占比（直方图桶直接除以总数）
+sum(rate(vllm:time_to_first_token_seconds_bucket{le="2.0"}[5m]))
+/ clamp_min(sum(rate(vllm:time_to_first_token_seconds_count[5m])), 1e-9)
 
-# 6) 排队深度（扩缩容信号）
-num_requests_waiting
+# 6) goodput = 达标率 × 有效吞吐（token/s）
+#    引擎不导出"是否达标"标签，只能先算 5) 再乘吞吐：
+( sum(rate(vllm:time_to_first_token_seconds_bucket{le="2.0"}[5m]))
+  / clamp_min(sum(rate(vllm:time_to_first_token_seconds_count[5m])), 1e-9) )
+* sum(rate(vllm:generation_tokens_total[5m]))
 
-# 7) KV 显存压力
-gpu_cache_usage_perc
+# 7) 抢占率（容量压力）
+rate(vllm:num_preemptions_total[5m])
+
+# 8) 排队深度：区分真容量不足与调度延后
+sum by (reason) (vllm:num_requests_waiting_by_reason)
+
+# 9) KV 显存压力
+vllm:kv_cache_usage_perc
 ```
 
 ## 看板定义（Grafana 面板骨架）
@@ -86,11 +123,19 @@ gpu_cache_usage_perc
 {
   "title": "推理服务 SLO 看板",
   "panels": [
-    {"type": "timeseries", "title": "QPS / 在途 / 排队", "targets": [{"expr": "num_requests_running"}, {"expr": "num_requests_waiting"}]},
-    {"type": "timeseries", "title": "TTFT P50/P95/P99", "targets": [{"expr": "histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le))"}]},
-    {"type": "timeseries", "title": "KV Cache 使用率 / 抢占率", "targets": [{"expr": "gpu_cache_usage_perc"}, {"expr": "rate(num_preemptions_total[5m])"}]},
-    {"type": "gauge", "title": "前缀缓存命中率", "targets": [{"expr": "sum(rate(gpu_prefix_cache_hits_total[5m])) / (sum(rate(gpu_prefix_cache_hits_total[5m])) + sum(rate(gpu_prefix_cache_queries_total[5m])))"}]},
-    {"type": "timeseries", "title": "goodput", "targets": [{"expr": "sum(rate(request_success_total[5m]))"}]}
+    {"type": "timeseries", "title": "在途 / 排队", "targets": [
+      {"expr": "sum by (model_name) (vllm:num_requests_running)"},
+      {"expr": "sum by (model_name) (vllm:num_requests_waiting)"}]},
+    {"type": "timeseries", "title": "TTFT P50/P95/P99", "targets": [
+      {"legendFormat": "p99", "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))"},
+      {"legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))"}]},
+    {"type": "timeseries", "title": "KV Cache 使用率 / 抢占率", "targets": [
+      {"expr": "vllm:kv_cache_usage_perc"},
+      {"expr": "rate(vllm:num_preemptions_total[5m])"}]},
+    {"type": "gauge", "title": "前缀缓存命中率", "targets": [
+      {"expr": "sum(rate(vllm:prefix_cache_hits_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total[5m])), 1e-9)"}]},
+    {"type": "timeseries", "title": "失败率（abort）", "targets": [
+      {"expr": "sum(rate(vllm:request_success_total{finished_reason=\"abort\"}[5m])) / clamp_min(sum(rate(vllm:request_success_total[5m])), 1e-9)"}]}
   ]
 }
 ```
@@ -120,18 +165,51 @@ groups:
   - name: inference-slo
     rules:
       - alert: TTFTP99Breach
-        expr: histogram_quantile(0.99, sum(rate(time_to_first_token_seconds_bucket[5m])) by (le)) > 2
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m]))) > 2
         for: 10m
         labels: {severity: page}
-        annotations: {summary: "P99 TTFT 超过 2s"}
+        annotations: {summary: "P99 TTFT 超过 2s（模型 {{ $labels.model_name }}）"}
       - alert: KVCachePreemptionStorm
-        expr: rate(num_preemptions_total[5m]) > 1
+        expr: rate(vllm:num_preemptions_total[5m]) > 1
         for: 5m
         labels: {severity: warn}
         annotations: {summary: "抢占风暴：KV Cache 容量不足或流量突增"}
       - alert: PrefixCacheHitDrop
-        expr: (sum(rate(gpu_prefix_cache_hits_total[10m])) / (sum(rate(gpu_prefix_cache_hits_total[10m])) + sum(rate(gpu_prefix_cache_queries_total[10m])))) < 0.3
+        expr: |
+          sum(rate(vllm:prefix_cache_hits_total[10m]))
+          / clamp_min(sum(rate(vllm:prefix_cache_queries_total[10m])), 1e-9) < 0.3
         for: 15m
         labels: {severity: warn}
         annotations: {summary: "前缀命中率跌破 30%：检查路由策略与提示词前缀稳定性"}
+      - alert: RequestAbortRateHigh
+        expr: |
+          sum(rate(vllm:request_success_total{finished_reason="abort"}[5m]))
+          / clamp_min(sum(rate(vllm:request_success_total[5m])), 1e-9) > 0.01
+        for: 10m
+        labels: {severity: page}
+        annotations: {summary: "请求中止率超过 1%：查上游超时、客户端断连或引擎 OOM"}
 ```
+
+告警阈值（TTFT 2s、中止率 1%、命中率 30%）均为模板示例值，不是通用合格线；实际阈值以项目 [SLA 口径](/delivery/service-catalog-sla) 的签约值为准，并在试点期用实测分布校准。
+
+## 上线自检（三步）
+
+```text
+□ 逐项核对：对每个指标名，curl <engine>:8000/metrics | grep <名> 必须非空
+□ 分位数自洽：P50 ≤ P95 ≤ P99，且 P99 < 客户端超时
+□ 分母不为零：命中率/失败率的分母都加了 clamp_min，否则低流量时返回 NaN 导致告警静默
+```
+
+## 小结
+
+- 引擎指标一律 `vllm:` 前缀，带 `model_name` / `engine` 标签；旧看板里的 `request_failure_total`、`gpu_cache_usage_perc`、裸名指标需要整套替换。
+- 三个命名陷阱：Counter 源码不带 `_total`、`iteration_tokens_total` 是 Histogram、`gpu_` 前缀已废弃。
+- 命中率分母是查询 token 数（不是命中 + 查询）；失败率由 `finished_reason="abort"` 派生；goodput 必须用桶占比 × 吞吐自己算。
+
+## 参考资料
+
+- vLLM 指标实现：`vllm/v1/metrics/loggers.py`（指标名与标签的权威来源，以官方仓库为准）
+- [5.4 可观测平台](/part5/observability)：采集链路与告警分级
+- [深挖 · 可观测平台工程](/part4/observability-platform)：四层信号与 PromQL 落地

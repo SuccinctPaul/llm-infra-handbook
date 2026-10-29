@@ -1,7 +1,7 @@
 ---
 title: 实验 4 · 单机部署实验
 description: 用 Docker Compose 一键部署 vLLM + Prometheus + Grafana，建立压测基线与四指标看板。
-sidebar_position: 7.4
+sidebar_position: 8.4
 ---
 
 # 实验 4：单机部署实验
@@ -105,17 +105,17 @@ curl localhost:8000/v1/models
   "title": "推理服务最小看板",
   "panels": [
     {"title": "QPS / 在途 / 排队", "type": "timeseries",
-     "targets": [{"expr": "rate(vllm_request_success_total[1m])"},
-                 {"expr": "vllm_num_requests_running"},
-                 {"expr": "vllm_num_requests_waiting"}]},
+     "targets": [{"expr": "rate(vllm:request_success_total[1m])"},
+                 {"expr": "vllm:num_requests_running"},
+                 {"expr": "vllm:num_requests_waiting"}]},
     {"title": "TTFT P50/P99", "type": "timeseries",
-     "targets": [{"expr": "histogram_quantile(0.5, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le))"},
-                 {"expr": "histogram_quantile(0.99, sum(rate(vllm_time_to_first_token_seconds_bucket[5m])) by (le))"}]},
+     "targets": [{"expr": "histogram_quantile(0.5, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"},
+                 {"expr": "histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))"}]},
     {"title": "ITL P50/P99", "type": "timeseries",
-     "targets": [{"expr": "histogram_quantile(0.9, sum(rate(vllm_time_per_output_token_seconds_bucket[5m])) by (le))"}]},
+     "targets": [{"expr": "histogram_quantile(0.9, sum(rate(vllm:inter_token_latency_seconds_bucket[5m])) by (le))"}]},
     {"title": "KV 使用率 / 抢占率", "type": "timeseries",
-     "targets": [{"expr": "vllm_gpu_cache_usage_perc"},
-                 {"expr": "rate(vllm_num_preemptions_total[5m])"}]}
+     "targets": [{"expr": "vllm:kv_cache_usage_perc"},
+                 {"expr": "rate(vllm:num_preemptions_total[5m])"}]}
   ]
 }
 ```

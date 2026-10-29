@@ -79,6 +79,8 @@ MIG（Multi-Instance GPU）把一块 GPU 切成若干**独立实例**，每个�
 
 后缀含义：`+me` 含至少一个媒体引擎（NVDEC/NVENC/NVJPG/OFA）；`-me` 不含媒体引擎（纯计算）；`+gfx` 支持图形 API（GB20x 起）；`+me.all` 独占全部媒体引擎。
 
+> **实例数为什么不是显存除法**：H100 80GB 的 HBM 按 8 片切（`1g.10gb` 拿到 1/8 带宽），但 GPC 只有 7 个（拿到 1/7 算力）——所以 `1g.10gb` 最多 **7** 个，`80 // 10 = 8` 必然算错。实例数一律查上表或用 `nvidia-smi mig -lgip` 读，别用除法。
+
 **推理场景的关键推论**：
 
 ```text
@@ -292,23 +294,30 @@ GIB = 1024 ** 3
 
 
 def mig_capacity(card_gib, mig_profile_gib, model_gib, kv_gib_per_seq,
-                 seqs=8, quant="fp16", overhead_gib=2.0):
-    """一个 MIG 实例能否装下「模型 + KV 池」，以及单卡能切几个这样的实例"""
+                 seqs=8, quant="fp16", overhead_gib=2.0, instances=None):
+    """一个 MIG 实例能否装下「模型 + KV 池」，以及单卡能切几个这样的实例
+
+    instances 必须由 profile 表给出，不能用 card_gib // mig_profile_gib：
+    1g.10gb 在 80GB 卡上是 7 个（受 GPC 数限制），显存除法会算出 8 个。
+    """
     usable = mig_profile_gib - overhead_gib
     fits = (model_gib + kv_gib_per_seq * seqs) <= usable
-    instances = int(card_gib // mig_profile_gib)
+    if instances is None:
+        instances = int(card_gib // mig_profile_gib)   # 仅粗估上界，实际以 nvidia-smi mig -lgip 为准
     return dict(profile_gib=mig_profile_gib, fits=fits,
                 instances_per_card=instances,
                 tenant_capacity_per_card=instances if fits else 0)
 
 
 # H100 80GB：1g.10gb profile，7B INT4（约 4GB）+ 每序列 0.1GB KV × 8
-print(mig_capacity(80, 10, 4.0, 0.1, seqs=8))
-# → {'profile_gib': 10, 'fits': True, 'instances_per_card': 8, 'tenant_capacity_per_card': 8}
-#   8 个实例 × 8 并发 = 单卡 64 并发（对比整卡独占：约 8–16 并发）
+print(mig_capacity(80, 10, 4.0, 0.1, seqs=8, instances=7))
+# → {'profile_gib': 10, 'fits': True, 'instances_per_card': 7, 'tenant_capacity_per_card': 7}
+#   7 个实例 × 8 并发 = 单卡 56 并发（对比整卡独占：约 8–16 并发）
+#   注意：并发数 ≠ 吞吐。7 个实例各占 1/7 SM，合计算力仍是一张卡——
+#   收益来自「小模型装得下 + 硬隔离」，不是算力放大
 
 # H100 80GB：同一 profile 想跑 FP16 7B（14GB）→ 装不下
-print(mig_capacity(80, 10, 14.0, 0.1, seqs=8))
+print(mig_capacity(80, 10, 14.0, 0.1, seqs=8, instances=7))
 # → fits=False → 必须换 1g.20gb 及以上 profile，或先量化
 
 

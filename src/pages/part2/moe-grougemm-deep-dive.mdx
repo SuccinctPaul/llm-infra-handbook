@@ -1,0 +1,151 @@
+---
+title: 深挖 · MoE GroupGEMM 与专家路由算子
+description: MoE 每 token 只激活 top-k 专家，为什么不能直接 GEMM：token permute → grouped GEMM → scatter 三段数据流，分组与批量 GEMM 的区别，padding 成本模型，DeepEP 两种 kernel 与 EPLB 重排后的 token 再路由。
+sidebar_position: 2.36
+---
+
+# 深挖：MoE GroupGEMM 与专家路由算子
+
+> 目标读者：知道 MoE 每 token 走 top-k 专家、但没写过分组 GEMM 的工程师。读完能说清 permute/scatter 为什么必要，以及分组 GEMM 的负载均衡是怎么丢掉的。
+>
+> 版本快照：DeepEP 的 normal/low-latency 两种模式、CUTLASS grouped GEMM 接口随版本变化，以官方文档为准。
+
+## 0. 问题定义：MoE 无法直接 GEMM
+
+```text
+Dense FFN： 所有 token 用同一套权重 → 一个标准 GEMM
+MoE FFN：   token 按路由分给不同专家 → 每个专家只处理它分到的那批 token
+两个专家收到的 token 数不同 → batch 维（M）动态变化 → 标准 GEMM 装不下
+```
+
+于是 MoE 前向被拆成三段：
+
+```text
+[ token permute ] → [ grouped GEMM ] → [ token scatter ]
+按专家重排 token     每个专家各自计算     把结果按原 token 顺序还原
+```
+
+permute 和 scatter 是「数据搬家的簿记」，grouped GEMM 是真正的算力主体。三者的开销加起来，才是 MoE 的真实算力成本。
+
+## 1. grouped GEMM vs batch GEMM
+
+| 维度 | batch GEMM | grouped GEMM |
+|---|---|---|
+| 每组 M | 相同 | 动态（专家负载决定） |
+| 层权重 | 各自独立 | 各自独立 |
+| 调度 | 简单，一次 launch | 需要分组元数据（每组 offset） |
+| 浪费 | 无 | 分组不齐整时 padding |
+
+关键差异在「M 动态」：专家 i 收到 `m_i` 个 token，`m_i` 由路由分布决定，逐 token 都不同。
+
+## 2. 负载均衡与 padding 成本模型
+
+```text
+理想：所有专家 m_i 相等 → 无 padding → 完美利用
+实际：m_i 服从路由分布 → 分组后为对齐 tile，把 m_i 补齐到 128 的倍数
+padding 浪费 = Σ ceil(m_i / TILE) × TILE - Σ m_i
+```
+
+当专家负载高度倾斜（少数专家被频繁激活），多数分组的 `m_i` 远小于 tile 对齐要求，padding 浪费可以吃掉一半算力。**这就是「负载不均衡」在算子层的体现**——它不发生在调度器，而发生在分组的 tile 对齐里。
+
+形式化：
+
+```text
+计算利用率 ≈ mean(m_i) / max(m_i)（在 tile 对齐的粗粒度下）
+```
+
+均匀路由下利用率趋近 1；有热点专家时利用率显著下降。
+
+## 3. 源码走读
+
+### 3.1 token permute / scatter
+
+```text
+permute：根据每个 token 的路由结果，把它写到对应专家的连续缓冲区
+scatter：计算后按 permute 的逆映射写回，恢复原始 token 顺序
+```
+
+这是两个「gather/scatter 型」内存操作，通常需要自定义 kernel 或依赖社区的 fused permute 实现。
+
+### 3.2 grouped GEMM 接口
+
+```cpp
+// CUTLASS 伪码：每个 group 一个 GEMM 描述，共享一次 launch
+// 关键是把每个 group 的 M/N/K 与指针偏移打包成 descriptor
+cute::GemmProblem problem{...};       // 每个专家一个子问题
+cute::grouped_gemm(problems, gmem_data, workspace);
+```
+
+### 3.3 DeepEP 两种模式
+
+| 模式 | 用途 | kernel 特点 |
+|---|---|---|
+| normal | 训练/prefill 高吞吐 | 依赖 NVLink，带宽优先 |
+| low-latency | decode/在线低延迟 | 纯 RDMA，绕过 SM，极小 batch 友好 |
+
+两种模式对应「batch 大小决定的相变」：大 batch 走 NVLink 高吞吐，小 batch（decode）走纯 RDMA 低延迟。
+
+### 3.4 EPLB 重排后的 token 再路由
+
+EPLB 按负载重新分配「专家 → GPU」，重排后本 GPU 的专家集合变了，token 的 permute 目标也随之改变。**重排的代价 = 重新建立 permute 映射 + 迁移专家权重**，所以 EPLB 只能低频触发。
+
+## 4. 可运行示例：Triton 动态分组 GEMM
+
+```python
+import torch, triton, triton.language as tl
+
+@triton.jit
+def grouped_gemm_single_expert(A, B, C, M, K, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    # 单个专家：A (M,K) 是分给它的 token，B (K,N) 是该专家权重
+    pid = tl.program_id(0)
+    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, K)
+    a = tl.load(A + offs_m[:, None] * K + offs_k[None, :])
+    b = tl.load(B + offs_k[:, None] * N + offs_n[None, :])
+    acc = tl.dot(a, b)
+    tl.store(C + offs_m[:, None] * N + offs_n[None, :], acc)
+```
+
+**验证手段**：固定路由分布，跑「padding 版」（把每个专家补到 128 对齐）与「理想版」（凑整分组）对照算力利用率；再与端到端 MoE 前向的耗时拆解对账，看 permute/scatter 占了多少。三者之和才是真的 MoE 算子成本。
+
+## 5. 与 moe-serving-deep-dive 的分工
+
+```text
+本页（算子层）：permute / grouped GEMM / scatter 怎么算、负载怎么丢
+moe-serving-deep-dive（服务层）：三难取舍、EP 度选择、EPLB 时机、量化策略
+```
+
+看算子细节来本页，做部署决策去服务层页，不要混着读。
+
+## 6. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| 专家负载倾斜 | 利用率掉到 50% 以下 | tile 对齐的 padding 浪费；先治路由再治算子 |
+| 分组太细 launch 开销大 | 小模型反而慢 | 专家数多且每个 M 小时，合并或走 fused kernel |
+| permute/scatter 重复 | 数据被搬多次 | 把 permute 与 GEMM 的首层融合 |
+| all-to-all 与 permute 耦合 | 改一处坏一处 | 两者的 token 映射必须一致，用同一路由结果 |
+| 只测 GEMM 不测 permute | 端到端没变 | permute 是真实开销，必须进耗时拆解 |
+
+## 7. 适用条件
+
+```text
+分组 GEMM 收益 = 专家分片 + 动态负载，且已用 fused permute
+失效 = 单专家（退化为 dense GEMM）、负载高度倾斜且未治理
+```
+
+## 小结
+
+- MoE 前向 = permute → grouped GEMM → scatter；缺任何一段都不是完整的 MoE 算子。
+- grouped 与 batch 的区别是「M 动态」；tile 对齐的 padding 让负载不均衡直接变成算力浪费。
+- 计算利用率 ≈ mean(m)/max(m)，热点专家是算子层浪费的主要来源。
+- DeepEP normal（NVLink 高吞吐）与 low-latency（纯 RDMA）对应 batch 大小的相变。
+- permute/scatter 是真实开销，拆解时必须和 GEMM 一起算。
+
+## 参考资料
+
+- [DeepEP](https://github.com/deepseek-ai/DeepEP)｜DeepSeek，两种模式的高通量/低延迟专家并行 kernel
+- [CUTLASS grouped GEMM](https://docs.nvidia.com/cutlass/)｜NVIDIA，分组 GEMM 的 descriptor 接口
+- [DeepSeek-V3 技术报告](https://arxiv.org/abs/2412.19437)（2024）｜细粒度专家与无辅助损失负载均衡
+- [Triton Tutorials](https://triton-lang.org/main/getting-started/tutorials/)｜Triton，GEMM 与分组算子的写法

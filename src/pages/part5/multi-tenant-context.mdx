@@ -1,7 +1,7 @@
 ---
 title: 5.10 多租户上下文管理：KV、会话与缓存污染
 description: 多租户三层隔离、配额模型、亲和路由、缓存键规范与污染防护：KV、会话与缓存污染的决策与工程做法。
-sidebar_position: 5.11
+sidebar_position: 5.10
 ---
 
 # 5.10 多租户上下文管理：KV、会话与缓存污染
@@ -113,7 +113,7 @@ Agent 类长会话（[agentic-rl-inference](/part4/agentic-rl-inference)）的�
 长上下文是"合法但昂贵"的负载：128k 上下文的请求，KV 占用是 8k 请求的 16 倍，prefill 计算量是 256 倍（注意力 O(n²)）。公平性设计：
 
 1. **上下文上限按 tier 分级**：free 8k / pro 64k / enterprise 256k——写入配额（[multi-tenant](/part5/multi-tenant)）；
-2. **KV 池按租户分区**：长上下文租户的分区更大，但打满只影响自己；
+2. **KV 池按租户划分水位**：长上下文租户拿到更大的 KV 份额，但打满只影响自己。注意"分区"在 K8s 语境下的真实含义——**不是划一块独立的 GPU 显存给某租户**（那会让碎片与利用率双输），而是给每个租户一个 KV 使用上限（按池或按池组），由调度器在超限时拒绝新请求而不是让其他租户的 KV 被逐出。实现上是配额对象，不是物理分区；
 3. **排队优先级与上下文长度挂钩**：长请求让出队头（否则一批长请求能让后续所有请求的 TTFT 雪崩——[scheduler-deep-dive](/part2/scheduler-deep-dive) 的饥饿问题）；
 4. **计费按 prompt token 线性计价 + 缓存命中折扣**：让租户自己看见长上下文的价格（[prompt-cache-semantics](/part3/prompt-cache-semantics)）。
 

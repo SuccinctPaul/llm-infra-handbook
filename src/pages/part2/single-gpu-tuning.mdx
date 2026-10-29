@@ -43,13 +43,20 @@ sidebar_position: 2.25
 ## 4. 第 2 步：批处理与预算
 
 ```bash
-# 二分搜索：固定 SLO 下找最大可用 budget
+# budget 是服务端 flag：客户端改不了它，每组都要重启服务端再压
 for budget in 2048 4096 8192 16384; do
-  vllm bench serve --model <m> --max-num-batched-tokens $budget \
-    --max-concurrency <C> --dataset-name sharegpt --num-prompts 500
+  pkill -f "vllm serve"; sleep 5
+  vllm serve <m> --max-num-batched-tokens $budget --max-num-seqs <C> &
+  until curl -sf localhost:8000/health >/dev/null; do sleep 2; done
+
+  vllm bench serve --model <m> --max-concurrency <C> \
+    --dataset-name sharegpt --num-prompts 500 \
+    --save-result --result-filename budget-$budget.json
 done
 # 记录：每组的 TTFT P99 / ITL P90 / goodput → 取 goodput 最大者
 ```
+
+> 两个会直接报错或给出假结果的坑：① `--max-num-batched-tokens` / `--max-num-seqs` 属于 `vllm serve`，`vllm bench serve` 是 HTTP 压测客户端，传服务端 flag 会 argparse 失败；② 实际并发取客户端 `--max-concurrency` 与服务端 `--max-num-seqs` 的**较小者**，只调一个会撞到平台期，看起来像"加并发没用"。两组 flag 的名称与默认值以官方文档为准（vLLM 版本间有变动）。
 
 ```text
 决策规则：
@@ -92,6 +99,8 @@ done
 - attention backend 与 batch regime 匹配（小 batch 用 split-KV 类）
 - 升级引擎版本的性能回归（新版本常有免费收益）
 ```
+
+配套动手：[实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)。写 kernel 之前先走完四级阶梯，不要直接手写。
 
 ## 9. 第 7 步：启动与运维
 

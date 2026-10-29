@@ -141,6 +141,8 @@ Blackwell 上 head_size=256 的 FA 走专用 FA4 kernel，
 
 **结论**：手动 pin 任何与默认值不同的参数（block_size / kv dtype / head dim 相关的模型）之前，先确认后端资格。
 
+> 这条约束的根因是 SMEM 预算：`head_dim = 256`、BF16、Br=Bc=128 时 K/V/Q 三个 tile 单缓冲已占 192 KB，K/V 双缓冲要 320 KB，超过 228 KB/SM 的容量——tile 只能停在 128。逐项账见 [Kernel 深挖 2.4](/part2/kernel-deep-dive)。
+
 ## 3. 特性 × 特性兼容矩阵
 
 引擎的"特性开关"之间**互相排斥**。这是特性组合报错的唯一来源。
@@ -180,6 +182,19 @@ Blackwell 上 head_size=256 的 FA 走专用 FA4 kernel，
 ```
 
 **最容易被忽视的一条是 #4（LoRA × Spec Decode）**：多租户适配器服务与投机解码是 MaaS 最想同时要的两件事，而它们在主流引擎中互斥。**这不是巧合**——多 LoRA kernel 需要按 adapter 分槽合并 batch，投机解码则要求 target 与 draft 在同一 batch 内共享权重与 KV 布局，两者对 batch 组织的要求相反。
+
+### 3.1 自研 backend 的 4 项验收
+
+把新后端加进注册表，不等于它会生效。四项缺一不可：
+
+| # | 验收项 | 判据 |
+|---|---|---|
+| 1 | 已注册 | 名字出现在后端列表中，且选择逻辑能遍历到 |
+| 2 | 能力声明正确 | dtype / KV dtype / block_size / head_dim / mask 的支持范围与实际实现一致 |
+| 3 | 回退显式 | 不满足条件时打日志或报错，**不静默回退** |
+| 4 | 数值与性能 | 四条路径（prefill/decode/paged/chunked）数值对齐；目标 regime 不回退 |
+
+**第 3 项是最常见的坑**：静默回退让"新后端已上线"变成一句空话，性能没有任何变化却查不出原因。完整测试矩阵见[引擎插件开发 §3.1](/part2/engine-plugin-development)，端到端流程见[实验 17](/labs/engine-feature-lab)。
 
 ## 4. 特性 × 硬件兼容矩阵
 

@@ -1,7 +1,7 @@
 ---
 title: 7.6 模型加工流水线：从 HF 权重到交付制品
 description: 交付给客户的不只是"能跑的模型"：safetensors 制品结构、量化生产流水线（校准集→PTQ→质量验证→验收阈值）、LoRA 合并、chat template 保全、完整性与签名。
-sidebar_position: 7.7
+sidebar_position: 7.6
 ---
 
 # 7.6 模型加工流水线：从 HF 权重到交付制品
@@ -80,9 +80,22 @@ L3 结构化与边界       ：JSON schema 遵循率、长上下文截断行为�
 
 ```bash
 # 固化：校验 + 登记进模型仓库
-cd models/Qwen3-32B-FP8 && find . -type f -exec sha256sum {} \; > MANIFEST.sha256
+cd models/Qwen3-32B-FP8 && find . -type f | sort | xargs sha256sum > MANIFEST.sha256
 # 登记：名称/版本/来源/加工记录/验收报告 索引（模型注册表，5.11）
 ```
+
+> `find | sort` 不是洁癖：不加 `sort` 时文件系统返回顺序随 inode 变，两次生成的 MANIFEST 内容不同，客户没法校验"这份清单是不是原始那份"。`-exec sha256sum {} \;` 逐文件起进程，大权重目录会跑几分钟，可接受。
+
+客户侧（或我们自己发货前）的校验动作与判据：
+
+```bash
+# 在物料根目录执行；输出为空且退出码 0 = 完整
+sha256sum -c MANIFEST.sha256
+# 应该看到：逐行 "OK"；任何一行 "FAILED" 或 "no such file" 即物料损坏/缺文件
+# 缺文件时报错形如：model-00003-of-00006.safetensors: FAILED open or read
+```
+
+判据：全部 OK 才允许进入下一步（导入 Harbor / 挂载到节点）。FAILED 的行数 > 0 时不要"修一下再用"——重新走发货流程，损坏原因写进变更记录。
 
 ## LoRA 与多适配器交付
 
@@ -113,6 +126,15 @@ cd models/Qwen3-32B-FP8 && find . -type f -exec sha256sum {} \; > MANIFEST.sha25
 - [ ] 量化验收报告（L1/L2/L3 数据）
 - [ ] model-card（来源/License/加工记录）
 - [ ] 制品登记（模型注册表条目）
+
+口径说明：本页量化参数与验收阈值（PPL 增幅 ≤ 2%、golden set 通过率 ≥ 基线的 95%）为工程常用参考值，不是行业标准；实际阈值签约前与客户冻结。量化工具链的命令与配置以官方文档为准。
+
+## 本章小结
+
+- chat template 是第一公民：量化工具链弄丢它，输出格式全变而权重正常——制品校验必须含模板一致性比对。
+- 量化质量三层验证缺一层不交付：PPL 好看但业务失败率上升，是最难向客户解释的事故。
+- 验收报告随制品走：它既是客户质量团队的输入，也是"按流程加工"免责的关键证据。
+- 制品固化不可跳过：MANIFEST + model-card + 登记，现场发现物料损坏时这三样决定返工量。
 
 ## 参考资料
 

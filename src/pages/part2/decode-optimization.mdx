@@ -34,7 +34,7 @@ batch ↑ → 权重读取被更多请求摊薄 → 单 token 成本 ↓
 
 | 技术 | 思想 | 效果 |
 |---|---|---|
-| **FlashDecoding / split-KV** | 单请求的 KV 切给多 SM 并行，部分和归约 | 小 batch 下 decode 提速（否则 SM 利用率低） |
+| **FlashDecoding / split-KV** | 单请求的 KV 切给多 SM 并行，部分和归约 | 小 batch 下 decode 提速；实现见[实验 14](/labs/flash-attention-lab) |
 | **GQA/MQA 感知 kernel** | 同一 KV 头服务多个 Q 头，一次加载多次使用 | 算术强度提升 |
 | **paged decode kernel** | 按 block table gather KV，合并访存 | 分页下不损失带宽 |
 | **MLA 吸收 kernel** | q 与潜向量直接交互 | 每步计算与读取双降 |
@@ -66,12 +66,14 @@ decode 池专用带宽型硬件、不被 prefill 干扰、独立扩缩——大�
 ```text
 抖动来源排查顺序：
 1) 抢占/重算（KV 不足）→ 查抢占率
-2) 长 prefill 混批 → chunked prefill 是否生效
+2) 长 prefill 混批 → chunked prefill 是否生效；放大倍数 = (B+C)/n*（见 Prefill 专题 4.1）
 3) 调度 CPU 开销 → py-spy / Nsight gap
 4) KV 检索抖动（分层缓存）→ 检索 P99 与带宽
 5) 同节点其他租户干扰 → 隔离/MIG（第 2.10 篇）
 6) 硬件降频/ECC → DCGM 指标
 ```
+
+第 2 条是 ITL P99 最常见的原因，而且可以事先算出来：预算是 T 时，P99 ITL 的上界就是 `t(T)`。**在加任何"decode 优化"之前，先确认 ITL 的毛刺不是 prefill 造成的**——否则优化对象从一开始就错了。
 
 ## 8. 实测方法
 

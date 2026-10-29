@@ -88,6 +88,9 @@ python/sglang/
 路线 C（执行，2 周）：
   gpu_model_runner.py 的 execute_model → attention backend 选择
   → CUDA graph 捕获 → 对照[kernel 深挖](/part2/kernel-deep-dive)
+  → 动手对照：读 attention kernel 前先跑[实验 14](/labs/flash-attention-lab)，
+    读 GEMM/线性层前先跑[实验 13](/labs/gemm-kernel-lab)
+    （先知道正确实现在做什么，再读引擎里的特化版本）
 
 路线 D（服务，3 天）：
   api_server.py 的路由 → SSE 生成 → 输出处理

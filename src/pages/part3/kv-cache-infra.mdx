@@ -93,7 +93,7 @@ Mooncake Store（分布式 KV 池）、Dynamo KV Cache Manager（分层卸载）
 ```bash
 # vLLM 侧启用 LMCache KV 连接器（字段以官方文档为准）
 vllm serve Qwen/Qwen2.5-7B-Instruct \
-  --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_both"}'
+  --kv-transfer-config '{"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"}'
 ```
 
 ```yaml
@@ -118,7 +118,7 @@ redis-cli --raw GET "vllm@Qwen/Qwen2.5-7B-Instruct@1@0@<chunk_hash>@kv_bytes" | 
 ```bash
 # 引擎侧指标（vLLM Prometheus）示例查询
 # 前缀缓存命中率
-rate(vllm:gpu_prefix_cache_hits[5m]) / (rate(vllm:gpu_prefix_cache_hits[5m]) + rate(vllm:gpu_prefix_cache_queries[5m]))
+sum(rate(vllm:prefix_cache_hits_total[5m])) / (sum(rate(vllm:prefix_cache_hits_total[5m])) + sum(rate(vllm:prefix_cache_queries_total[5m])))
 ```
 
 ```python

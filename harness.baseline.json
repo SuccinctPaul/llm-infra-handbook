@@ -2,202 +2,208 @@
   "$comment": "Known pre-existing violations. Reported by `npm run check` as known, not blocking. A new occurrence beyond the recorded count blocks. Regenerate: npm run check:baseline",
   "entries": [
     {
-      "file": "index.mdx",
-      "rule": "TXT-010",
+      "file": "part1/attention-and-rope-deep-dive.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "连续 6 个以上的短要点未收进表格或代码块"
+      "message": "深挖页缺少六要素中的：公式/代码块、边界（见 deep-dive-standard）"
     },
     {
-      "file": "introduction/getting-started.mdx",
-      "rule": "MDX-004",
+      "file": "part1/attention-family-cost-model.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "代码围栏语言标签不在白名单: mdx"
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/constrained-decoding-deep-dive.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/diffusion-llm-inference.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/hybrid-linear-attention.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块（见 deep-dive-standard）"
     },
     {
       "file": "part1/inference-math-toolkit.mdx",
-      "rule": "SRC-011",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/kv-compression-and-eviction.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/mla-deep-dive.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/moe-architecture-deep-dive.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块、边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/paged-attention-source-tour.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part1/sparse-attention-deep-dive.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块、边界（见 deep-dive-standard）"
     },
     {
       "file": "part1/spec-decoding-math.mdx",
-      "rule": "MDX-004",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
       "file": "part1/tokenizer-deep-dive.mdx",
-      "rule": "SRC-011",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：公式/代码块、验证手段（见 deep-dive-standard）"
     },
     {
-      "file": "part1/tokenizer-deep-dive.mdx",
-      "rule": "TXT-008",
+      "file": "part1/training-vs-inference.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "表格竖线数不一致: 表头 4，本行 3"
+      "message": "深挖页缺少六要素中的：公式/代码块、边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/activation-memory-management.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/checkpoint-and-weight-loading.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
       "file": "part2/collective-communication.mdx",
-      "rule": "SRC-012",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
-      "file": "part2/gpu-sharing-primitives.mdx",
-      "rule": "SRC-011",
+      "file": "part2/context-parallelism.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：公式/代码块、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/cuda-graph-and-compilation.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/debugging-toolchain.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/decode-optimization.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/deployment-topologies.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块、边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/edge-inference.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/engine-plugin-development.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/engine-source-map.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：公式/代码块、验证手段（见 deep-dive-standard）"
+    },
+    {
+      "file": "part2/kernel-deep-dive.mdx",
+      "rule": "SRC-014",
+      "count": 1,
+      "message": "深挖页缺少六要素中的：边界、验证手段（见 deep-dive-standard）"
     },
     {
       "file": "part2/moe-serving-deep-dive.mdx",
-      "rule": "MDX-004",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
-      "file": "part2/moe-serving-deep-dive.mdx",
-      "rule": "SRC-011",
+      "file": "part2/multimodal-kernels.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
-      "file": "part2/moe-serving-deep-dive.mdx",
-      "rule": "SRC-012",
+      "file": "part2/prefill-optimization.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
       "file": "part2/scheduler-deep-dive.mdx",
-      "rule": "SRC-011",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
-      "file": "part3/alerting-oncall.mdx",
-      "rule": "SRC-011",
+      "file": "part2/single-gpu-tuning.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
-      "file": "part3/lora-adapter-serving.mdx",
-      "rule": "SRC-011",
+      "file": "part3/large-scale-connections.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part3/lora-adapter-serving.mdx",
-      "rule": "SRC-012",
-      "count": 1,
-      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
-    },
-    {
-      "file": "part3/multi-tenant-scheduling.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
-    },
-    {
-      "file": "part3/multi-tenant-scheduling.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part3/observability-slo.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
-    },
-    {
-      "file": "part3/prompt-cache-semantics.mdx",
-      "rule": "TXT-010",
-      "count": 1,
-      "message": "连续 6 个以上的短要点未收进表格或代码块"
-    },
-    {
-      "file": "part3/reliability-and-failover.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
+      "message": "深挖页缺少六要素中的：边界（见 deep-dive-standard）"
     },
     {
       "file": "part3/request-lifecycle.mdx",
-      "rule": "SRC-011",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
+      "message": "深挖页缺少六要素中的：公式/代码块（见 deep-dive-standard）"
     },
     {
-      "file": "part3/security-governance.mdx",
-      "rule": "TXT-010",
+      "file": "part3/streaming-implementation.mdx",
+      "rule": "SRC-014",
       "count": 1,
-      "message": "连续 6 个以上的短要点未收进表格或代码块"
-    },
-    {
-      "file": "part3/slo-design.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
-    },
-    {
-      "file": "part3/slo-design.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part3/troubleshooting.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
-    },
-    {
-      "file": "part4/agentic-rl-inference.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part4/kv-transfer-ecosystem.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part4/model-release-canary.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part4/paper-readings.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part4/serving-frameworks.mdx",
-      "rule": "SRC-011",
-      "count": 1,
-      "message": "页面有性能/收益断言，但没有口径标注"
-    },
-    {
-      "file": "part4/serving-frameworks.mdx",
-      "rule": "SRC-012",
-      "count": 1,
-      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
-    },
-    {
-      "file": "part4/trends-2026.mdx",
-      "rule": "SRC-012",
-      "count": 1,
-      "message": "页面含版本敏感项，但没有「以官方文档为准」标注"
-    },
-    {
-      "file": "reference/metrics-api.mdx",
-      "rule": "MDX-004",
-      "count": 1,
-      "message": "代码围栏语言标签不在白名单: promql"
+      "message": "深挖页缺少六要素中的：验证手段（见 deep-dive-standard）"
     }
   ]
 }

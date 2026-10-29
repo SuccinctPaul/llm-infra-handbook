@@ -1,0 +1,171 @@
+---
+title: 深挖 · 计算通信 Overlap 实现
+description: 并行策略的纸上收益为什么被通信吃掉：comm/compute 比的形式化、双流流水与 warp specialization 时序，NCCL comm split、双 batch overlap、ping-pong 三条工业实现，以及 MoE/PD/EP 三个落地场景的 nsys 测量方法。
+sidebar_position: 2.34
+---
+
+# 深挖：计算通信 Overlap 实现
+
+> 目标读者：已经在用 TP/EP/PD 但发现「加了卡吞吐没有线性涨」的工程师。读完能算清一笔账：通信占了多少、能不能藏进计算里、藏在哪儿。
+>
+> 版本快照：NCCL 的 ALGO/PROTO、环境变量与 DSMEM 特性随版本变化，以官方文档为准。
+
+## 0. 先分清：为什么并行不等于加速
+
+```text
+TP 把权重按列切分 → 每步做 all-reduce → 通信时间 T_comm 串在计算之后
+如果 T_comm 不藏起来，理论加速 = P / (1 + T_comm/T_compute)
+```
+
+当 `T_comm / T_compute` 接近 1 时，加一倍卡只能拿到约一半收益。这不是「通信库慢了」，而是**串行时序**造成的结构性损失。overlap 的目标就是把 `T_comm` 塞进 `T_compute` 的阴影里。
+
+## 1. comm/compute 比：什么时候 overlap 值得做
+
+```text
+overlap 有效的前提 = 存在「可后置的通信」且「计算足够长到能盖住它」
+                ≈ T_compute > T_comm 且 通信不依赖当前计算的全部结果
+```
+
+一个粗略判据：
+
+| 场景 | T_comm 相对 T_compute | overlap 价值 |
+|---|---|---|
+| 大 batch prefill，TP all-reduce | 小（算力密集） | 中：本来就小，藏不藏差别不大 |
+| 小 batch decode，TP all-reduce | 大（带宽受限） | 高：decode 的 all-reduce 是主要开销 |
+| MoE all-to-all | 中到大 | 高：专家分片后 all-to-all 是硬开销 |
+| PD 分离 KV 传输 | 大 | 高：KV 传输独立成流后可与 decode 并行 |
+
+结论先行：**decode 与 MoE 是 overlap 的主战场**，prefill 的收益有限。
+
+## 2. 原理与推导：把两个流叠起来
+
+### 2.1 双流的时序
+
+```text
+串行：  [ GEMM ] [ all-reduce ] [ 下一次 GEMM ]
+overlap： [ GEMM | all-reduce(上一步) ] [ GEMM | all-reduce(本步) ]
+```
+
+关键在于「上一步的通信」与「当前步的计算」叠放。这样稳态下只暴露 `max(T_compute, T_comm)` 而不是 `T_compute + T_comm`。
+
+### 2.2 三个实现层次
+
+| 层次 | 手段 | 代价 |
+|---|---|---|
+| 算内 overlap | `cp.async` 双缓冲 / TMA + mbarrier | 占 SMEM 与寄存器 |
+| 层间 overlap | NCCL comm split（把一次 all-reduce 切成多段，边算边传） | 需要框架改写调度 |
+| 请求间 overlap | 双 batch overlap：batch A 通信时 batch B 计算 | 需要两份 workspace、显存翻倍 |
+
+`cp.async` 是「算内」最典型的类比：它把「全局→共享」的搬运藏进「上一块的计算」里，和把「跨卡通信」藏进「本卡计算」是同一个时序思想。
+
+### 2.3 warp specialization 的时序（Mermaid）
+
+```mermaid
+sequenceDiagram
+    participant P as producer warp
+    participant C as consumer warp
+    P->>P: 发起 all-to-all (comm stream)
+    C->>C: 计算本 rank 的 GEMM
+    P->>P: arrive barrier
+    C->>C: wait barrier 后继续
+```
+
+producer 用通信引擎（拷贝/网络），consumer 用 Tensor Core，两者不抢发射槽——这与 kernel 内 producer/consumer warp 的隔离完全相同。
+
+## 3. 工业实现三条
+
+### 3.1 NCCL comm split
+
+把一次 all-reduce 切成分段，前半段先算、后半段边传边算：
+
+```bash
+# 环境变量控制算法与协议（以官方文档为准）
+NCCL_ALGO=Ring/Tree/NVLS
+NCCL_PROTO=LL/LL128/Simple
+```
+
+```text
+comm split 的效果：all-reduce 的 reduce 阶段与 scatter 阶段之间，
+可以插入与前面 chunk 无关的计算。
+```
+
+### 3.2 双 batch overlap
+
+```text
+batch A: [ GEMM_A ] 然后 [ all-reduce_A ]
+batch B:                    [ GEMM_B ] 然后 [ all-reduce_B ]
+双 batch 版本：
+  [ GEMM_A | all-reduce_旧 ] [ GEMM_B | all-reduce_A ]
+```
+
+代价是同时驻留两个 batch 的激活与 KV，显存需求接近翻倍。MegaScale-Infer 的 ping-pong pipeline 是这一思想的多级展开。
+
+### 3.3 PD 分离的 KV 传输 overlap
+
+```text
+prefill 节点算出 KV → 传给 decode 节点 → decode 节点才开始算
+overlap 版：KV 分块传输，decode 收到第一块就开始算，后续块在计算中继续到
+```
+
+这是「传输藏进计算」在 PD 分离里的直接落地，也是「KV 传输时间」与「decode 时间」能否叠加的问题。
+
+## 4. 三个落地场景
+
+| 场景 | 要 overlap 的「通信」 | 要藏进哪个「计算」 | 手段 |
+|---|---|---|---|
+| MoE | all-to-all（专家分片交换） | 本 rank 的 GroupGEMM | 独立 comm stream + 分块 |
+| PD 分离 | KV 块传输 | decode 的 attention/GEMM | 分块 + 边收边算 |
+| TP/EP | all-reduce / reduce-scatter | 下一层的 GEMM | comm split / 双 batch |
+
+三者共同点：**通信必须能「分段」且「不依赖当前步计算的完整体」**。
+
+## 5. 可运行示例：用 nsys 看 overlap 到底有没有发生
+
+```bash
+# 记录一次 MoE 前向，看 all-to-all 与 GEMM 是否重叠
+nsys profile -o overlap --force-overwrite true <engine> bench --model <moe_model> --input-len 512 --output-len 128 --max-concurrency 8
+nsys stats --report cuda_gpu_trace overlap.nsys-rep | head -40
+```
+
+看三件事：
+
+```text
+1. all-to-all 的 kernel 与 GEMM kernel 的时间区间是否重叠
+   重叠面积 ≈ 真正藏掉的时间
+2. 是否存在等 all-to-all 完成才启动 GEMM 的「串行段」
+3. comm stream 是否真的独立于 compute stream（否则不叫 overlap，叫排队）
+```
+
+**验证手段**：跑同一负载的「强制串行」版本（关掉 overlap 开关）对照总耗时，重叠时间 = 串行时间 − 并行时间，正数且随 batch 增大而上升，才算把通信藏进去了。
+
+## 6. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| 小 batch 下 overlap 为负 | 开了反而更慢 | `T_comm` 本来就小，多一个流反而增加同步开销 |
+| 双流占用额外 workspace | 显存翻倍 | 双 batch overlap 的固有代价；先算显存账再决定 |
+| 通信依赖当前步计算全部结果 | 无法分段 | 这类 all-reduce 藏不掉；只能靠 comm split |
+| NVLink 与 RoCE 的临界 batch 不同 | 同样配置跨机不如单机 | RoCE 延迟高、带宽低，`T_comm` 更大，需要更大 `T_compute` 才能盖住 |
+| 只看 kernel 时间 | 端到端没变 | overlap 省的是墙钟，不是 kernel 时间；必须看 ITL/goodput |
+
+## 7. 适用条件（决定做不做）
+
+```text
+做：decode 或 MoE，T_comm 明显、通信可分段、显存撑得起双流
+不做：prefill 大矩阵乘（T_comm 小）、小 batch 单卡、通信不可分段
+```
+
+## 小结
+
+- 并行不加速的根因是 `T_comm/T_compute` 串在时序里；overlap 把它藏进 `T_compute` 的阴影。
+- 三个实现层次：算内（`cp.async`/TMA）、层间（comm split）、请求间（双 batch）。
+- decode 与 MoE 是 overlap 的主战场；prefill 收益有限。
+- 用 nsys 的时间重叠面积做证据，而不是「我感觉快了」。
+- 双流的显存代价必须事先算清，否则用显存换墙钟可能不划算。
+
+## 参考资料
+
+- [NCCL Documentation](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/)｜NVIDIA，ALGO/PROTO 与 comm split 的官方口径
+- [GPUDirect RDMA](https://docs.nvidia.com/cuda/gpudirect-rdma/)｜NVIDIA，通信直连显存的机制
+- [MegaScale-Infer](https://arxiv.org/abs/2501.10213)（2025）｜双 batch overlap 与 ping-pong pipeline 的工业实现
+- [FlashAttention-3](https://arxiv.org/abs/2407.08608)（2024）｜warp specialization 在算内核里的 producer/consumer 分工

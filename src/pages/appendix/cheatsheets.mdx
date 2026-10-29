@@ -1,7 +1,7 @@
 ---
 title: 附录 H · 速查卡片集
 description: 一页纸精华：核心公式、成本账本、参数速查、决策判据与排查路径，打印贴墙级别。
-sidebar_position: 5.8
+sidebar_position: 10.8
 ---
 
 # 附录 H · 速查卡片集
@@ -57,7 +57,9 @@ S(k) = (1−α^(k+1)) / ((1−α)(1+k·c))
 ```text
 单卡放不下 → MoE？
   是 → DP-Attention + EP（专家分布）；EP 度看 regime
-  否 → 机内 TP（≤8）；跨机 PP
+  否 → 机内 TP（≤8）；跨机 PP（通信量只有 TP 的 1/140，代价是延迟 ×P）
+MLA 的 attention 只能用 DP-Attention：KV 副本份数 = max(1, TP/h_kv) = TP
+  单请求 KV 超单卡 → 再叠 DCP（按 token 切，上限 TP/h_kv）
 长序列（P99 ISL>32k）→ + CP + FP8 KV
 大规模混合流量 → + PD 分离
 TP 不跨机（除非 NVLink 域不足）

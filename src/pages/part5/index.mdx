@@ -1,7 +1,7 @@
 ---
 title: Part 5 · 自建机房生产级 MaaS（Capstone）
-description: 全书最终篇：以本地自建机房模式，从零建设生产级 MaaS 的完整蓝图——异构机器架构、资源管理、vLLM 部署调试、可观测、压测、高可用多活、AI 网关、LMCache 成本、多租户与多模型。
-sidebar_position: 5.1
+description: 全书最终篇：以本地自建机房模式，从零建设生产级 MaaS 的完整蓝图——异构机器架构、资源管理、vLLM 部署调试、可观测、压测、高可用多活、AI 网关、LMCache 成本、多租户、上下文管理与多模型。
+sidebar_position: 5.0
 ---
 
 # Part 5 · 自建机房生产级 MaaS（Capstone）
@@ -18,6 +18,18 @@ sidebar_position: 5.1
 - **可控性**：调度策略、缓存策略、模型版本完全自主，不受供应商路线图约束。
 
 本部分回答一个具体问题：**给你一个机房（若干机柜、混合代际 GPU、IB/RoCE 网络、NVMe 存储），你怎么把它变成一个高可用、低延迟、低成本的 MaaS？**
+
+## 企业机房的现实偏差（交付前必读）
+
+本部分的蓝图假设三类"理想条件"：标准 K8s（或允许新建）、公网或内网源可达、NVIDIA + CUDA 栈。企业私有化客户（金融、政企、央企）的环境通常三条都不满足——**这不是异常，是私有化交付的常态**：
+
+| 理想假设 | 企业现实 | 处理 |
+|---|---|---|
+| 标准 K8s | OpenShift / 华为云 Stack / 裸机 + 自研调度 | 尊重既有平台，见 [enterprise-deployment](/delivery/enterprise-deployment) 6.3 |
+| 公网可达 | 气隙内网，物料靠移动硬盘进机房 | 全离线物料包，见 [container-and-artifacts](/deploy-eng/container-and-artifacts) 7.2 |
+| NVIDIA + CUDA | 鲲鹏 + 昇腾、海光 DCU、麒麟/统信 OS | 信创兼容性矩阵 + 降级方案，见 [china-ecosystem](/part4/china-ecosystem) |
+
+本部分各章按理想环境写"怎么建对"；到客户现场时的"怎么落地"，以 6.3 与部署工程篇（7.x）为准——两篇是同一架构在不同约束下的投影，不是另一套方法。
 
 ## 总架构图
 
@@ -53,7 +65,7 @@ sidebar_position: 5.1
         └──────────────────┘   └──────────────────┘   └──────────────────┘
 ```
 
-## 十章地图与建设顺序
+## 十一章地图与建设顺序
 
 依赖关系决定建设顺序——**先把"看得见"建起来，再建"跑得快"，最后建"不倒下"**：
 
@@ -67,24 +79,27 @@ sidebar_position: 5.1
 | 5.6 | [ha-dr](/part5/ha-dr) | 高可用/多活/容灾怎么做？ | 5.3–5.5 |
 | 5.7 | [ai-gateway](/part5/ai-gateway) | AI 网关怎么选型、怎么配、有哪些坑？ | 5.6 |
 | 5.8 | [lmcache-cost](/part5/lmcache-cost) | LMCache 等工具怎么把推理成本打下来？ | 5.7 |
-| 5.9 | [multi-tenant](/part5/multi-tenant) + [multi-tenant-context](/part5/multi-tenant-context) | 多租户怎么管？上下文怎么隔离？ | 5.7 |
-| 5.10 | [multi-model](/part5/multi-model) | 多模型异构部署怎么管？ | 全部 |
+| 5.9 | [multi-tenant](/part5/multi-tenant) | 多租户怎么管？ | 5.7 |
+| 5.10 | [multi-tenant-context](/part5/multi-tenant-context) | 上下文怎么隔离？ | 5.7 |
+| 5.11 | [multi-model](/part5/multi-model) | 多模型异构部署怎么管？ | 全部 |
 
 配套动手材料：[实验 12 · 生产级 MaaS 部署](/labs/deploy-production-maas)（可 apply 的 K8s 清单）、[实验 4–7](/labs)（单机/PD/压测/故障注入）。
 
-## 三种规模形态
+## 四种规模形态
 
 同一套架构按规模裁剪，**不要一上来就建大系统**：
 
-| 维度 | 起步型（1–2 机柜） | 标准型（4–8 机柜） | 大型（多机柜/多机房） |
-|---|---|---|---|
-| GPU | 8–32 卡（可混合代际） | 64–256 卡 | 512+ 卡 |
-| 网络 | 单机 8 卡 NVLink + 25G RoCE | 100/200G RoCE 或 IB | 400G IB rail-optimized |
-| KV 层 | LMCache L0/L1（GPU+DRAM） | + L2 NVMe | + L3 Redis 集群 |
-| 网关 | Nginx/单实例 Envoy | Envoy AI Gateway × 2 | 网关集群 + GSLB |
-| 多活 | 单机房 + 备份 | 同城双活（可选） | 异地多活 |
-| 多租户 | namespace 隔离 | 配额 + 优先级 | 完整配额/计费/审计 |
-| 目标 QPS | 5–20 | 50–200 | 500+ |
+| 维度 | 试点型（POC，1–2 节点） | 起步型（1–2 机柜） | 标准型（4–8 机柜） | 大型（多机柜/多机房） |
+|---|---|---|---|---|
+| GPU | 2–8 卡（单机） | 8–32 卡（可混合代际） | 64–256 卡 | 512+ 卡 |
+| 网络 | 单机 NVLink，无高速网也可 | 单机 8 卡 NVLink + 25G RoCE | 100/200G RoCE 或 IB | 400G IB rail-optimized |
+| KV 层 | L0 即可（L1 可选） | LMCache L0/L1（GPU+DRAM） | + L2 NVMe | + L3 Redis 集群 |
+| 网关 | 单实例 Nginx/Envoy | **Higress**（AI 能力开箱即用） | Higress × 2，规模上来评估迁移 Envoy AI Gateway | Envoy AI Gateway 集群 + GSLB |
+| 多活 | 无（备份即可） | 单机房 + 备份 | 同城双活（可选） | 异地多活 |
+| 多租户 | 不涉及 | namespace 隔离 | 配额 + 优先级 | 完整配额/计费/审计 |
+| 目标 QPS | 1–5 | 5–20 | 50–200 | 500+ |
+
+试点型的目标不是性能，是**风险验证**（环境兼容 + 一个企业集成点），对应交付流程的 POC 阶段（[project-playbook](/delivery/project-playbook) 6.2）与 [deploy-single-node](/labs/deploy-single-node) 实验 4。
 
 ## "生产级"的验收标准
 

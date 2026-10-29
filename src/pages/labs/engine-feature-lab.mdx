@@ -1,0 +1,186 @@
+---
+title: 实验 17 · 引擎特性落地：从 patch 到上线
+description: 选一个真实引擎特性（sampler / attention backend / EPLB），走完定位、接口契约、数值与分页测试、性能门禁、可提交 PR 的完整闭环。
+sidebar_position: 8.17
+---
+
+# 实验 17 · 引擎特性落地：从 patch 到上线
+
+> 目标：把一个"我会改"变成"我改完能证明它对、且没把别的搞慢"。
+>
+> 前置：完成实验 13–15 中的至少两个；读过[引擎源码地图](/part2/engine-source-map)与[引擎插件开发](/part2/engine-plugin-development)。
+>
+> **口径**：性能门禁全部是"同一机器、同一负载、改动前后各跑三次取中位数"的相对值；不引用外部 benchmark 数字。命令与参数随引擎版本变化，**以官方文档为准**。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | 1–8× GPU；引擎可从源码安装；能跑单元测试与端到端 benchmark |
+| 选题 | 从下面三类里选一个，改动范围 ≤ 3 个文件 |
+| 正确性 | 新增/修改的路径有数值测试；paged 与非 paged 都覆盖 |
+| 性能 | 目标场景 throughput 不回退（≥ -2%），延迟不劣化（P99 ≤ +3%） |
+| 可提交 | 分支、commit message、测试说明、性能证据齐全，能开 PR |
+| 文档 | 一页变更说明：动机、接口、测试、性能、回滚 |
+
+## 环境与版本
+
+```bash
+# 从源码安装引擎（以官方文档为准）
+git clone <engine_repo> && cd <engine_repo>
+pip install -e . --no-build-isolation
+
+# 确认测试框架可用
+pytest -q tests/ -k "sampler or attention" --collect-only | tail -5
+
+# 记录基线
+git rev-parse HEAD > /tmp/base_commit.txt
+```
+
+应看到：测试能被收集（collected > 0），`torch.cuda.is_available()` 为 True。
+
+若不符合：编译失败 → 先对齐 CUDA/PyTorch 版本；测试收集为空 → 检查测试目录与可选依赖。
+
+## 选题：三类可选方向
+
+| 方向 | 典型改动 | 难度 | 对应能力 |
+|---|---|---|---|
+| Sampler 融合 | 把 top-k/top-p/softmax 合成一个 kernel | 中 | kernel + 数值 |
+| Attention backend 注册 | 新增一个后端并接入选择表 | 中 | 接口契约 + 兼容性 |
+| EPLB / 路由策略 | 改专家放置或重平衡触发条件 | 高 | 调度 + 分布式 |
+
+第一次做建议选前两类：改动面小、测试现成、性能门禁容易定义。
+
+## 步骤 1：定位代码
+
+```bash
+# 找入口：从配置项反查实现
+grep -rn "sampler" <engine>/ | head -20
+grep -rn "register_backend\|AttentionBackend" <engine>/ | head -20
+
+# 找测试：先看现有测试怎么写的
+ls tests/ | grep -i "sampler\|attention"
+```
+
+产出：一张"配置项 → 类/函数 → 测试文件"的三行映射。**找不到测试的改动，先补测试再改代码。**
+
+## 步骤 2：写下接口契约
+
+在动代码之前，先写清四件事（后面直接进 PR 描述）：
+
+```text
+输入：形状、dtype、是否 paged、是否 causal、是否 GQA
+输出：形状、dtype、数值容差
+前置条件：block_size、head_dim、对齐要求
+失败行为：不支持时是报错还是回退（必须显式）
+```
+
+这一步能挡掉大部分"改完才发现下游不兼容"的返工。
+
+## 步骤 3：正确性测试
+
+三个层次，缺一不可：
+
+```bash
+# 1) 单元：与参考实现逐元素对齐
+pytest -q tests/test_sampler.py -k "correctness"
+
+# 2) 分页：paged 与非 paged 的同一输入必须等价
+pytest -q tests/test_attention.py -k "paged"
+
+# 3) 端到端：prefill 与 decode 各跑一次小模型
+pytest -q tests/test_model_runner.py -k "e2e"
+```
+
+数值口径建议：BF16 下 `atol=rtol=1e-2`；FP32 下 `1e-4`。**容差要在测试里写死，不能"看着差不多"就放过。**
+
+## 步骤 4：性能门禁
+
+```bash
+# 基线（改动前）
+git stash && <engine> bench --model <m> --dataset random \
+  --input-len 512 --output-len 256 --concurrency 32 \
+  --save-result --result-filename before.json
+
+# 改动后
+git stash pop && <engine> bench --model <m> --dataset random \
+  --input-len 512 --output-len 256 --concurrency 32 \
+  --save-result --result-filename after.json
+```
+
+判据：**吞吐中位数不低于基线 98%，ITL P99 不高于基线 103%**。任一项不达标，要么优化，要么在 PR 里解释为什么这笔交易值得（例如用 1% 吞吐换 10% 显存）。
+
+```bash
+# 若怀疑 kernel 变了，用 nsys 对照 kernel 名与时间占比
+nsys profile -o before --force-overwrite true <engine> bench ...
+nsys stats --report cuda_gpu_kern_sum before.nsys-rep | head -20
+```
+
+## 步骤 5：整理成可提交的 PR
+
+```bash
+git checkout -b feat/<short-name>
+git add <changed files>
+git commit -m "feat: <one-line>"
+# 推分支后开 PR，描述里带：动机 / 接口 / 测试 / 性能 / 回滚
+```
+
+PR 描述模板：
+
+```markdown
+## 动机
+<解决什么问题，触发场景是什么>
+
+## 接口
+<输入/输出/前置条件/失败行为>
+
+## 测试
+- [ ] 单元数值对齐
+- [ ] paged / 非 paged 等价
+- [ ] e2e prefill + decode
+
+## 性能
+| 场景 | before | after | Δ |
+|---|---|---|---|
+| 吞吐 | __ | __ | __ |
+| ITL P99 | __ | __ | __ |
+
+## 回滚
+<改回哪个 flag / revert 哪个 commit>
+```
+
+## 常见失败
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 单元测试过、e2e 挂 | 形状/分页路径没覆盖 | 补 paged + decode 测试 |
+| 吞吐掉了 10% | 新路径没走融合/多了一次拷贝 | nsys 对照 kernel 数与耗时 |
+| 只有自己机器能跑 | 后端选择依赖硬件 | 在目标卡型上复测 |
+| PR 被打回 | 接口契约没写、失败行为不明确 | 补 §步骤 2 的四项 |
+| 数值时好时坏 | 累加精度或随机种子 | 固定种子、统一 FP32 累加 |
+
+## 记录模板
+
+```markdown
+## 引擎特性变更：<特性名> @ <引擎版本/commit>
+动机：<一句话>
+改动：<文件列表，≤3>
+契约：输入 __ / 输出 __ / 前置 __ / 失败 __
+测试：单元 __ 通过；paged __ 通过；e2e __ 通过
+性能：吞吐 __ → __（Δ__）；ITL P99 __ → __（Δ__）
+回滚：<flag 或 revert>
+结论：可提交 / 需返工（原因）
+```
+
+## 小结
+
+- 引擎特性落地的顺序是**契约 → 测试 → 性能 → PR**，不是"先改代码再补测试"。
+- 正确性必须覆盖 paged 与非 paged、prefill 与 decode 四条路径。
+- 性能门禁要写成数字（-2% / +3%），否则"没变慢"永远是主观判断。
+- 一个能提交的 patch，价值远高于十个本地能跑的 demo。
+
+## 参考资料
+
+- [深挖 · 引擎特性落地：从 patch 到上线](/part2/engine-feature-implementation)
+- [引擎源码地图](/part2/engine-source-map)｜[引擎插件开发](/part2/engine-plugin-development)
+- [vLLM 仓库](https://github.com/vllm-project/vllm)｜[SGLang 仓库](https://github.com/sgl-project/sglang)

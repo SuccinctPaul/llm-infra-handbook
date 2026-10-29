@@ -1,7 +1,7 @@
 ---
 title: 5.3 vLLM 部署与调试：从单卡到多卡
 description: 生产环境 vLLM 部署调试全流程：单卡 docker/systemd 完整命令、多卡 ray 与 NCCL 环境变量、IB 诊断、分布式故障模式表、调试工具箱与上线验证清单。
-sidebar_position: 5.4
+sidebar_position: 5.3
 ---
 
 # 5.3 vLLM 部署与调试：从单卡到多卡
@@ -107,7 +107,7 @@ docker run --network host --gpus all --ipc=host \
   --model /models/DeepSeek-R1 \
   --tensor-parallel-size 8 \        # TP 组必须在同一 NVLink 域（单机 8 卡），TP 不跨机
   --distributed-executor-backend ray \
-  --pipeline-parallel-size 2          # PP=2 跨机按层切分（或改 DP 做数据并行）
+  --pipeline-parallel-size 2          # PP=2 跨机按层切分；TP×PP 必须等于总卡数，单请求延迟翻倍（见第 9.6 节）
 ```
 
 多机通信调优环境变量（**这一组变量决定了多卡性能的上限**）：

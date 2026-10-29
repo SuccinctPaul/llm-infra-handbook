@@ -1,0 +1,240 @@
+---
+title: 实验 15 · Nsight 定位与优化
+description: 用 Nsight Compute 对一个慢 GEMM 做五步定位：SpeedOfLight、访存、occupancy、stall reason，形成假设、只改一个变量、复测并写出可复核的报告。
+sidebar_position: 8.15
+---
+
+# 实验 15 · Nsight 定位与优化
+
+> 目标：不再“凭感觉调参”，而是用指标定位瓶颈、用一次只改一个变量的方法证明因果。
+>
+> 前置：完成 [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)；建议同时完成 [实验 14](/labs/flash-attention-lab) 以便做端到端复测。
+>
+> **口径**：本实验所有百分比验收都是"相对基线"——同一台机器、同一次会话内先后测；不引用外部数字，结果受 GPU 型号、驱动与 clock 影响，跨机不可比。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | 1× NVIDIA GPU；CUDA 12.x；Nsight Compute 可用；Python + Triton |
+| 采集 | 对 naive 与 tiled 各采一次，至少包含 SpeedOfLight、MemoryWorkloadAnalysis、Occupancy 三个 section |
+| 定位 | 能说出瓶颈类别（访存/算力/延迟/occupancy）并用 2 个以上指标佐证 |
+| 优化 | 只改一个变量（tile 或 mask 或 stage），kernel 时间下降 ≥ 30% |
+| 报告 | 一页：基线、证据、改动、复测、结论、下一步 |
+| 端到端 | 完成实验 14 后，在 decode 基准上复测：ITL 下降 ≥ 20% 或吞吐提升 ≥ 15%（二选一） |
+
+## 环境与版本
+
+```bash
+ncu --version
+python -c "import torch, triton; print(torch.__version__, triton.__version__)"
+```
+
+应看到 Nsight Compute 版本与 PyTorch/Triton 版本。容器或云主机上如果报 `ERR_NVGPUCTRPERM`，需要管理员开启 GPU 性能计数器权限；不要用 `sudo` 绕过团队的安全策略。
+
+## 被测代码
+
+保存为 `slow_gemm.py`。两个 kernel 形状不同，便于用 kernel 名分别采集。
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def gemm_naive_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
+                      BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < K - k * BK), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] < K - k * BK) & (offs_n[None, :] < N), other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BK
+        b_ptrs += BK * N
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(tl.float16),
+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+@triton.jit
+def gemm_tiled_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
+                      BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < K - k * BK), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] < K - k * BK) & (offs_n[None, :] < N), other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BK
+        b_ptrs += BK * N
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(tl.float16),
+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+def bench(fn, iters=100, warmup=20):
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / iters
+
+
+def main():
+    M = N = K = 4096
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
+    c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+
+    def run_naive():
+        grid = (triton.cdiv(M, 16), triton.cdiv(N, 16))
+        gemm_naive_kernel[grid](a, b, c, M, N, K, BM=16, BN=16, BK=16)
+
+    def run_tiled():
+        grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+        gemm_tiled_kernel[grid](a, b, c, M, N, K, BM=64, BN=64, BK=32)
+
+    print("naive ms:", bench(run_naive))
+    print("tiled ms:", bench(run_tiled))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## 采集
+
+```bash
+# 只看 naive：先跳过预热，再采 1 次
+ncu --kernel-name gemm_naive_kernel --launch-skip 5 --launch-count 1 \
+    --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy \
+    python slow_gemm.py
+
+# 只看 tiled
+ncu --kernel-name gemm_tiled_kernel --launch-skip 5 --launch-count 1 \
+    --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy \
+    python slow_gemm.py
+```
+
+应看到：ncu 打印每个 section 的表格。`--set full` 更全但更慢，第一次定位用这三个 section 足够。
+
+## 五步读法
+
+### 第 1 步：谁先到顶
+
+看 `SpeedOfLight` 的两个百分比：
+
+```text
+Compute (SM) % 高、Memory % 低  → 算力受限
+Memory % 高、Compute % 低      → 访存受限
+两者都低                        → 延迟/并行度不足
+```
+
+### 第 2 步：访存受限看什么
+
+| 指标 | 含义 | 判据 |
+|---|---|---|
+| `DRAM Throughput` | HBM 带宽利用率 | 接近 90% 说明确实打满 |
+| `L2 Hit Rate` | L2 命中 | 低命中 + 高 DRAM → 重复读 |
+| `Sectors / Request` | 每次请求的扇区数 | 接近 4 说明合并良好；远大于 4 说明非合并 |
+| `Shared Memory Bank Conflicts` | 共享内存冲突 | 非零且占比高 → padding/swizzle |
+
+### 第 3 步：算力受限看什么
+
+| 指标 | 含义 | 判据 |
+|---|---|---|
+| `Tensor Pipe Utilization` | Tensor Core 利用率 | 低 → tile 太小或 dtype 不对 |
+| `Issued Instruction Mix` | 指令构成 | 大量 FFMA 而非 MMA → 没走 Tensor Core |
+| `Warp Cycles Per Issued Instruction` | 发射效率 | 高 → 依赖/分支拖慢 |
+
+### 第 4 步：两者都低看什么
+
+看 `Occupancy` 与 `Warp State`：
+
+```text
+Achieved Occupancy vs Theoretical：差距大 → 启动配置/资源限制
+Occupancy Limiter：Registers / Shared Memory / Warps / Blocks
+Stall Reasons：Long Scoreboard（访存等待）、MIO Throttle（共享内存/特殊函数）、
+               Wait（依赖）、Barrier（同步）
+```
+
+### 第 5 步：形成假设，只改一个变量
+
+```text
+假设：naive 是访存受限，因为每个线程重复读 A 的行与 B 的列
+证据：DRAM 接近峰值、Sectors/Request 偏高、L2 命中低
+改动：把 16×16 tile 换成 64×64 tile（其余不变）
+复测：同形状、同 dtype、同测量方法
+结论：如果 DRAM 下降、SM 上升、时间下降，假设成立
+```
+
+## 预期结果
+
+示例（A100 80GB、BF16、4096³；数值随卡型变化）：
+
+| 版本 | 时间 | 瓶颈 | 关键证据 |
+|---|---|---|---|
+| naive 16×16 | 8–10 ms | 访存受限 | DRAM 接近峰值、L2 命中低、Sectors/Request 高 |
+| tiled 64×64 | 0.9–1.1 ms | 算力/占用率 | DRAM 下降、SM 上升、occupancy 受寄存器/SMEM 限制 |
+
+验收线：tiled 相对 naive 的时间下降 ≥ 30%（通常远高于此）；报告能指到 2 个以上指标。
+
+## 报告模板
+
+```text
+被测：kernel 名 / 形状 / dtype / 卡型 / CUDA 版本
+基线：____ ms
+瓶颈类别：访存 / 算力 / 延迟 / occupancy
+证据 1：指标名 = ____，判据 ____
+证据 2：指标名 = ____，判据 ____
+改动：只改了 ____
+复测：____ ms，下降 ____%
+结论：假设是否成立；如果不成立，下一步查什么
+端到端：ITL ____ → ____，或吞吐 ____ → ____（完成实验 14 后填）
+```
+
+## 失败模式
+
+| 现象 | 最可能原因 | 排查 |
+|---|---|---|
+| `ERR_NVGPUCTRPERM` | 性能计数器权限未开 | 找管理员开权限；不要用 `sudo` 绕过策略 |
+| ncu 很慢或卡住 | `--set full` 采集项过多 | 改用三个 section；减少 `--launch-count` |
+| 采集不到 kernel | kernel 名不匹配 | 先 `--kernel-name-base demangled` 或去掉过滤跑一次 |
+| 时间与不采集时不同 | replay 改变 cache/时钟 | 以不采集的 CUDA Event 计时为准，ncu 只用于解释 |
+| 指标全低但就是慢 | 启动开销/尾块/主机同步 | 看 launch 配置与端到端，不只看 kernel |
+
+## 小结
+
+- 先用 SpeedOfLight 判断“访存/算力/都不高”，再选对应的二级指标；顺序反了会误判。
+- 一次只改一个变量，复测必须同形状、同 dtype、同方法；否则因果不成立。
+- ncu 的数字用于解释，最终验收用 CUDA Event 的端到端时间。
+- 报告必须能指到具体指标名与判据；只写“感觉变快了”不算完成。
+- kernel 优化只有映射到 ITL/TTFT/goodput 才算闭环。
+
+## 参考资料
+
+- [Nsight Compute Documentation](https://docs.nvidia.com/nsight-compute/)｜NVIDIA，section、指标名与采集参数
+- [Nsight Compute CLI 手册](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)｜NVIDIA，`--kernel-name`、`--launch-skip` 的用法
+- [CUDA C++ Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)｜NVIDIA，occupancy 与访存合并
+- [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)｜本手册，被测 kernel 的来源
+- [实验 14 · FlashAttention 与 FlashDecoding](/labs/flash-attention-lab)｜本手册，端到端复测的基准

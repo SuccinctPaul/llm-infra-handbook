@@ -41,6 +41,11 @@ llm-infra-handbook/
 │       ├── part2/              # 引擎层 → /part2/*
 │       ├── part3/              # 平台层 → /part3/*
 │       ├── part4/              # 生态实践层 → /part4/*
+│       ├── part5/              # 自建机房 Capstone → /part5/*
+│       ├── delivery/           # 服务商篇 → /delivery/*
+│       ├── deploy-eng/         # 部署工程篇 → /deploy-eng/*
+│       ├── labs/               # 实战实验室 → /labs/*
+│       ├── reference/          # API 参考 → /reference/*
 │       └── appendix/           # 附录 → /appendix/*
 ├── public/                     # 静态资源（favicon、logo 等）
 ├── package.json
@@ -48,7 +53,7 @@ llm-infra-handbook/
 └── vocs.config.ts              # 站点元信息 + 侧边栏 + 顶部导航
 ```
 
-路由规则：`src/pages/part1/modern-architectures.mdx` 对应 `/part1/modern-architectures`。
+路由规则：`src/pages/part1/modern-architectures.mdx` 对应 `/part1/modern-architectures`；`src/pages/deploy-eng/network-and-ports.mdx` 对应 `/deploy-eng/network-and-ports`。
 
 ## Frontmatter 规范
 
@@ -58,7 +63,7 @@ llm-infra-handbook/
 |---|---|---|
 | `title` | string | 页面标题（必填） |
 | `description` | string | 页面描述，用于 SEO 与分享（必填） |
-| `sidebar_position` | number | **自定义字段**，仅作人工排序参考；权威顺序由 `vocs.config.ts` 的 `sidebar` 决定 |
+| `sidebar_position` | number | 自定义字段。**权威顺序由 `vocs.config.ts` 的 `sidebar` 决定**；本字段必须与标题里的 `N.M` 编号一致且组内不撞号，否则报 ARC-010 |
 | `layout` | `full` / `minimal` / `blank` | 页面外壳，默认 `full` |
 | `outline` | `false` / number | 右侧目录；设为数字可限制标题层级 |
 | `searchPriority` | number | 搜索权重；`0` 表示不进入索引 |
@@ -79,21 +84,26 @@ sidebar_position: 2.16
 
 ## 选择页面类型
 
-侧边栏文案的前缀决定页面类型，也决定校验器检查哪些必备章节。**前缀必须同时出现在 frontmatter `title` 与 H1 里**。
+标题（以及 H1）的前缀决定页面类型，也决定校验器检查哪些必备章节。**前缀必须同时出现在 frontmatter `title` 与 H1 里**。
 
 | 前缀 | 用途 | 读者会问 |
 |---|---|---|
 | `N. ` | 正文章节（第 1–23 章） | "这一章讲什么" |
+| `N.M ` | 交付三篇的章节（5.x Capstone / 6.x 服务商 / 7.x 部署工程） | "这一步具体怎么做" |
 | `深挖 ·` | 把一个技术挖到底 | "这个为什么这样工作" |
 | `延伸 ·` | 主干之外的一类负载或能力 | "这类负载怎么服务" |
 | `实战 ·` | 可照着做出来的流程 | "我该怎么做" |
+| `专题 ·` | 自建机房的工程深挖 | "这个领域怎么落地" |
+| `案例 ·` | 生产故障索引库 | "这个现象怎么修" |
 | `深读 ·` | 把一批论文读透 | "这篇论文到底说了什么" |
 | `综合 ·` | 把前面所有内容综合起来 | "整体该怎么设计" |
 | `前沿 ·` | 跟踪正在发生的变化 | "最近有什么新东西" |
 
-## 新增一个页面（四处登记 + 一处校验）
+> 少数页面无前缀（各部件导言、`端云协同架构`、`推理工程师能力模型`、`中国开源推理生态专题` 等）。这些页走 `part-index` 或 `default` profile，骨架要求更松；给它们加前缀反而会与全文命名习惯冲突。
 
-1. **建页**：在对应部分目录创建文件，例如 `src/pages/part2/multi-gpu-parallelism.mdx`；
+## 新增一个页面（建页 + 登记 + 校验）
+
+1. **建页**：在对应部分目录创建文件，例如 `src/pages/part2/multi-gpu-parallelism.mdx`；也可以走脚手架 `npm run new -- <profile> <slug>`（profile 取 `chapter` / `deep` / `delivery` / `deploy-eng` / `labs` 等，见 `harness.config.json` 的 `pageTypes`）；
 2. **写 frontmatter**：`title`（含类型前缀）、`description`（≤120 字符）、`sidebar_position`；
 3. **侧边栏登记**：在 `vocs.config.ts` 的对应分组追加一项，**位置与 `sidebar_position` 同序**：
 
@@ -101,18 +111,20 @@ sidebar_position: 2.16
 { text: '深挖 · 集合通信算法与拓扑', link: '/part2/collective-communication' }
 ```
 
-4. **部件导言导航**：在 `src/pages/partN/index.mdx` 的章节/篇目表加一行（漏了报 VAL-001）；
+4. **部件导言导航**：在 `src/pages/partN/index.mdx`（或 `delivery/index.mdx`、`deploy-eng/index.mdx`、`labs/index.mdx`）的章节/篇目表加一行——漏了不会自动报错，但读者从导言进不来；
 5. **全书地图**：在 `src/pages/introduction/structure.mdx` 的篇目表加一行；
 6. **附录 F**：该页有配套实验代码时，在 `src/pages/appendix/code-mapping.mdx` 登记代码目录；
 7. **附录 A / B / C**：新术语登记术语表，新论文登记资料清单，新开源项目登记清单；
 8. **校验**：
 
 ```bash
-node scripts/validate.mjs --strict        # 0 error 0 warn 才算通过
-node scripts/sync-sidebar.mjs --check     # 四处导航一致
+npm run check            # 内容校验 + MDX 隐患（日常用这个）
+npm run check:strict     # 0 error 0 warn 才算通过（提PR前用这个）
+npm run sync-nav         # 侧边栏与内容树对账（report only，发现漂移退出码 1）
+npm run sync-nav -- --write   # 自动把缺的链接插进 sidebar（改完必须人工复核位置）
 ```
 
-> **最容易漏的是第 3 与第 4 步**：只建文件不登记会报 IA-001（孤儿页）；登记了侧边栏但漏了部件导言会报 VAL-001。新增**页面类型前缀**时，还要在 `harness.config.json` 的 `profiles` 里加对应的 `nav` 正则，否则该类型会静默逃过全部结构校验。
+> **最容易漏的是第 3 步**：只建文件不登记 = 孤儿页（**ARC-002**），页面不可达；登记了但链接指错 = 悬空链接（**ARC-003**）。新增**目录**（如新的 `partN/`）时要在 `harness.config.json` 的 `pageTypes` 里加一条 `match` glob 并声明 `requireSections`，否则该目录落入 `default` profile，会静默逃过骨架校验（未匹配 profile 报 **ARC-005**）。骨架缺"小结"报 **TXT-007**，缺"参考资料"报 **TXT-006**。
 
 ## 约定
 

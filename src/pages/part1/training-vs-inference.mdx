@@ -55,6 +55,26 @@ sidebar_position: 1.21
 | **故障耦合** | 训练任务崩溃影响推理服务 | 故障域隔离、推理优先恢复 |
 | **资源碎片** | 两者申请形态不同（整卡 vs 部分） | 统一调度器 + 弹性配额 |
 
+## 4.1 干扰的定量模型
+
+把"训练占了多少带宽 / SM"折算成推理 ITL 的抬升，是一个可标定的一阶账本：
+
+```python
+# 混部干扰的简化账本：ITL 与可用带宽、可用 SM 近似成反比
+# 标定口径：同卡型/同模型/同 batch，A/B 开关训练任务，取 ITL P99 的比值反推 k_bw/k_sm
+def interference_tax(itl_alone_ms, bw_train_gbps, bw_total_gbps,
+                     sm_train_frac, k_bw=0.6, k_sm=0.4):
+    bw_headroom = max(0.05, 1 - bw_train_gbps / bw_total_gbps)   # 推理可用带宽比例
+    sm_headroom = max(0.05, 1 - sm_train_frac)                    # 推理可用 SM 比例
+    tax = k_bw / bw_headroom + k_sm / sm_headroom - 1             # 相对抬升系数
+    return itl_alone_ms * (1 + tax)
+
+# 例：H100 3.35 TB/s，训练吃掉 40% 带宽、50% SM，独占 ITL=20ms
+print(interference_tax(20, 1.34, 3.35, 0.5))   # 约 20ms × (1 + 1.27) ≈ 45ms
+```
+
+`k_bw / k_sm` 不是普适常数，必须用本机实测标定；这个账本的价值不在精度，而在于**先算出量级再决定是否混**。
+
 ## 5. 混部架构模式
 
 ```text
@@ -96,6 +116,22 @@ RL 场景的特殊性：rollout 推理与训练天然耦合（[Agentic 与 RL](/
 □ 权重同步通道就绪（时分混部与 RL 场景）
 □ 推理团队前移：模型设计评审有推理视角参与
 ```
+
+## 9. 边界：什么时候不该混部
+
+- **硬实时推理**（金融风控、竞价广告）：任何 P99 抖动都不可接受，宁可专用池。
+- **强带宽型训练**（大 batch 全参数 all-reduce、频繁 checkpoint 写盘）：会把推理的 KV 读取带宽挤到地板，干扰 tax 直接击穿 SLO。
+- **单卡显存被训练占满**：推理连 KV 池都开不出来，混部只剩"时分"一种形态。
+- **要求 GPU 故障秒级隔离**：混部放大故障域，省下的卡钱抵不过一次事故。
+
+判断顺序：先用 §4.1 的账本估算 tax → 看 tax 是否落在 SLO 的 P99 预算内 → 超预算就退回节点级隔离。
+
+## 10. 验证手段：如何量化干扰
+
+- **控制变量**：同卡型、同模型、同 batch、同 ISL/OSL，只切换训练任务的有无。
+- **采信三个信号**：ITL P50/P99 的差值、SM 占用（DCGM `DCGM_FI_PROF_SM_ACTIVE`）、HBM 带宽（`DCGM_FI_PROF_DRAM_ACTIVE`）。
+- **判据**：ITL P99 抬升超过 SLO 余量的 50%，或训练带宽占用长期高于 70%，则本次混部方案不成立。
+- **留痕**：把 A/B 曲线与 tax 标定值写入复现实验手册（[附录 D](/appendix/benchmarks)），供下次复用。
 
 ## 小结
 

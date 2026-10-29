@@ -1,7 +1,7 @@
 ---
 title: 专题 · 多模型异构部署
 description: 一个集群服务多种模型与多种卡：LoRA 多适配器、embedding 独立池、异构卡池划分与版本隔离。
-sidebar_position: 4.29
+sidebar_position: 4.28
 ---
 
 # 专题 · 多模型异构部署
@@ -14,6 +14,7 @@ sidebar_position: 4.29
 - **前置知识**：[延伸 · 多 LoRA 与适配器服务](/part3/lora-adapter-serving)、[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)。
 - **口径说明**：引擎特性与 flag 以官方文档为准；社区故障编号均可在对应仓库检索复核。
 - 分工：总体蓝图见 [5.11 多模型异构部署](/part5/multi-model)，制品流水线见 [7.6 模型加工流水线](/deploy-eng/model-artifact-pipeline)；本页是分池与版本向量的工程深挖。
+- **上下游**：上游 [专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection)（多模型入口）与 [专题 · LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering)（缓存池按模型分域）。
 
 ## 核心内容
 

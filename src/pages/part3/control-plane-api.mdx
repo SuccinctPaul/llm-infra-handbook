@@ -33,6 +33,17 @@ sidebar_position: 3.23
 /events                 审计事件流
 ```
 
+**资源的持久化契约**：上列资源不是"内存对象"，每个都要落到存储层并遵守对应纪律（表结构见[生产级 MaaS 架构](/part3/production-maas-architecture) §3.2）：
+
+```text
+/tenants /quotas /adapters   → PostgreSQL 行（强一致，秒级生效靠版本号 + 缓存失效）
+/models /deployments /routes → PostgreSQL + Git 声明双写（Git 是审计源，库是运行态）
+账本（计费事件）              → append-only，整数微元，幂等唯一键（重试不重复计费）
+/events 审计                  → append-only + 6 个月可检索（落库与归档，见安全治理页）
+```
+
+三条纪律缺一不可：**金额整数微元**（浮点对账必漂）、**幂等唯一键**（网关重试是常态）、**append-only**（账本与审计不做 update/delete，纠错用补偿记录）。
+
 ## 3. 设计原则
 
 ```text

@@ -43,6 +43,26 @@ class MyModel(nn.Module):
 3. **RoPE/位置编码**：按训练配置实现（含解耦 RoPE 的特殊分支，MLA 类模型）；
 4. **量化支持**：至少支持 FP16/BF16；FP8/INT4 按需。
 
+### 2.1 新模型接入的七道关（模型适配清单）
+
+把"一个新架构能否上线"拆成七道可验证的关，任一关不过就不能宣称"已适配"：
+
+| 关 | 关注点 | 验收方法 |
+|---|---|---|
+| 1 架构识别 | config 的 `model_type` / `architectures` 能否被引擎路由 | 加载时打印命中的模型类；未知架构要显式报错，而非静默降级 |
+| 2 权重映射 | checkpoint 键名 ↔ 实现键名 | 逐层 diff 参数量；加载后对比权重 `sum(p)`，异常立即暴露 |
+| 3 位置编码 | RoPE / 解耦 RoPE / YaRN 外推 | 与 HF 参考同 prompt 的 logits 前若干位对齐 |
+| 4 注意力变体 | MHA/GQA/MLA/线性/稀疏 | 检查 KV 布局（HND/NHD）与 mask；长序列不崩 |
+| 5 Tokenizer/模板 | chat template、特殊 token、BOS/EOS | 同 prompt 的 `input_ids` 逐 token 对齐 |
+| 6 量化兼容 | 新架构对 FP8/INT4/FP4 的支持边界 | 至少 BF16 可用；量化版精度落在验收阈值内 |
+| 7 端到端回归 | 生成质量与性能 | golden set 通过率不降；TTFT/ITL 与同类模型基线对比 |
+
+```text
+判据：七关全绿才叫"适配完成"。
+最易漏的是第 2 关（权重静默加载错键 → 生成乱码却无报错）
+与第 5 关（chat template 不同 → 模型答非所问）。
+```
+
 ## 3. Attention backend 插件
 
 ```text
@@ -58,6 +78,25 @@ class MyModel(nn.Module):
 ```
 
 经验：**先复用 FlashAttention 的接口，再换实现**——接口稳定，实现可换（FlashInfer、自研 kernel）。
+
+### 3.1 自研 attention kernel 的兼容性验收矩阵
+
+新 kernel 能不能进引擎，不看"单测过没过"，看下面这张矩阵是否全绿：
+
+| 维度 | 必须覆盖 | 验收方法 |
+|---|---|---|
+| dtype | FP16 / BF16（FP8 按需） | 与 eager 参考逐元素对齐，BF16 atol=rtol=1e-2 |
+| KV 形态 | paged / 非 paged | 同一输入两种路径输出等价 |
+| 阶段 | prefill（q_len>1）/ decode（q_len=1）/ chunked prefill | 三条路径各一组测试 |
+| 头结构 | MHA / GQA / MQA | 头偏移映射单独校验 |
+| mask | causal / 非 causal / 变长 | 边界 token 固定种子比对 |
+| 序列 | 短（小于 1k）/ 长（≥8k）/ 非 2 的幂 | 覆盖尾块与跨 tile 情况 |
+| 后端选择 | 已注册且能被命中 | 日志确认实际走新后端，而非回退 |
+| 性能 | 目标 regime 不回退 | 吞吐 ≥ -2%，ITL P99 ≤ +3% |
+
+**只做其中一行等于没做**：最常见的线上事故是"prefill 过了、paged decode 挂"，或"非 2 的幂序列越界"。
+
+完整闭环（定位 → 契约 → 测试 → 性能门禁 → PR）见[实验 17 · 引擎特性落地](/labs/engine-feature-lab)与[实战 · 引擎特性落地](/part2/engine-feature-implementation)。
 
 ## 4. Platform 硬件插件
 

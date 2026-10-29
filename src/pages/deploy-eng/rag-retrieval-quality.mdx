@@ -1,7 +1,7 @@
 ---
 title: 7.12 RAG 检索质量：分块、混合检索与重排
 description: RAG 效果的第一杠杆不是模型而是检索：分块策略与实验、BM25+向量混合检索与 RRF 融合、重排的延迟代价、检索评测指标与最小实验矩阵。
-sidebar_position: 7.13
+sidebar_position: 7.12
 ---
 
 # 7.12 RAG 检索质量：分块、混合检索与重排
@@ -119,8 +119,17 @@ embedding 模型版本 ←──决定──→ 向量维度与语义空间 ←�
 - [ ] 评测集（50–200 条，含标注，客户共有）
 - [ ] 索引版本与 embedding 绑定说明（运维手册一章）
 
+口径说明：本页评测指标（召回率、MRR、nDCG）的计算口径与混合检索参数以各组件官方文档为准；合格线为示例值，签约前按客户语料冻结，冻结后改动要走变更流程。
+
+## 本章小结
+
+- RAG 效果不满的 80% 在检索层：先跑分块扫描与混合检索实验，再考虑换模型——顺序反了就是反复返工。
+- 混合检索是标配：纯向量在专有名词与精确匹配上系统性失效；RRF 不需要分数归一化，只用排名融合。
+- 重排是延迟换精度的交易：+50–200ms 换 top-50 → top-5 的精度，代价要进网关超时预算。
+- embedding 版本与索引结构绑定：换模型 = 全量重建 + 历史向量失效，灰度前先跑 E5 验证。
+
 ## 参考资料
 
-- [rag-private-infra](/deploy-eng/rag-private-infra)：三件套部署与权限过滤
+- [rag-private-infra](/deploy-eng/rag-private-infra)：四件套部署与权限过滤
 - [embedding-rerank-serving](/part3/embedding-rerank-serving)：embedding/rerank 服务部署
 - [eval-quality-loop](/part4/eval-quality-loop)：质量评估方法论

@@ -44,6 +44,41 @@ sidebar_position: 2.0
 | 深挖 · 激活显存与 Workspace 管理 | [/part2/activation-memory-management](/part2/activation-memory-management) |
 | 深挖 · 部署拓扑图集 | [/part2/deployment-topologies](/part2/deployment-topologies) |
 | 深挖 · 多模态 Kernel 与预处理 | [/part2/multimodal-kernels](/part2/multimodal-kernels) |
+| 深挖 · 端侧与边缘推理系统 | [/part2/edge-inference](/part2/edge-inference) |
+| 深挖 · 单卡极致调优清单 | [/part2/single-gpu-tuning](/part2/single-gpu-tuning) |
+| 深挖 · 调试与诊断工具链 | [/part2/debugging-toolchain](/part2/debugging-toolchain) |
+| 深挖 · 推理引擎测试体系 | [/part2/engine-testing](/part2/engine-testing) |
+| 深挖 · 引擎源码地图 | [/part2/engine-source-map](/part2/engine-source-map) |
+| 深挖 · 引擎扩展开发指南 | [/part2/engine-plugin-development](/part2/engine-plugin-development) |
+
+### 引擎实现脊柱：从读到写
+
+主线章节回答"为什么"，这一组回答"怎么写出来、怎么证明它有效"。
+
+| 篇目 | 链接 |
+|---|---|
+| 深挖 · Kernel 编程入门：从 GEMM 到流水线 | [/part2/kernel-programming-deep-dive](/part2/kernel-programming-deep-dive) |
+| 深挖 · CUTLASS / CuTe / Triton 底层 | [/part2/cutlass-cute-triton-deep-dive](/part2/cutlass-cute-triton-deep-dive) |
+| 深挖 · FlashAttention 实现与调优 | [/part2/flash-attention-implementation-deep-dive](/part2/flash-attention-implementation-deep-dive) |
+| 深挖 · 计算图优化与编译栈 | [/part2/graph-compiler-stack-deep-dive](/part2/graph-compiler-stack-deep-dive) |
+| 深挖 · RDMA 与集合通信编程 | [/part2/rdma-collective-programming-deep-dive](/part2/rdma-collective-programming-deep-dive) |
+| 延伸 · VLM 推理服务：视觉 token 的成本与部署 | [/part2/vlm-diffusion-serving](/part2/vlm-diffusion-serving) |
+| 延伸 · 模型与引擎联合优化 | [/part2/model-engine-co-design](/part2/model-engine-co-design) |
+| 实战 · 引擎特性落地：从 patch 到上线 | [/part2/engine-feature-implementation](/part2/engine-feature-implementation) |
+| 深挖 · 计算通信 Overlap 实现 | [/part2/compute-communication-overlap-deep-dive](/part2/compute-communication-overlap-deep-dive) |
+| 深挖 · 低比特 Kernel 与反量化融合 | [/part2/low-bit-kernel-deep-dive](/part2/low-bit-kernel-deep-dive) |
+| 深挖 · MoE GroupGEMM 与专家路由算子 | [/part2/moe-grougemm-deep-dive](/part2/moe-grougemm-deep-dive) |
+| 深挖 · 图像与视频扩散模型推理 | [/part2/diffusion-serving-deep-dive](/part2/diffusion-serving-deep-dive) |
+| 深挖 · 新一代加速器与机架级系统 | [/part2/next-gen-accelerators-deep-dive](/part2/next-gen-accelerators-deep-dive) |
+
+这一组不是一条必读线。按[能力模型四轨](/part4/engineer-competency)选读：
+
+| 你主攻 | 阅读顺序 |
+|---|---|
+| K 内核 | Kernel 编程 → CUTLASS/CuTe/Triton → FA 实现 → 低比特/GroupGEMM → 实验 13/14/15/19 |
+| C 通信 | RDMA 与集合通信编程 → 计算通信 Overlap → 实验 16/18 → 计算图优化与编译栈 |
+| E 引擎 | 引擎源码地图 → 计算图优化与编译栈 → 引擎特性落地 → 实验 17 |
+| P 平台 | VLM 推理服务 → 模型与引擎联合优化 → 新一代加速器 → 第 12–17 章 |
 
 ## 一条主线
 

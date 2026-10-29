@@ -1,7 +1,7 @@
 ---
 title: 5.9 多租户管理：隔离、配额与公平
 description: 自建机房 MaaS 的多租户体系：五个隔离维度（计算/显存/网络/缓存/数据）、三级配额与 borrow/抢占、公平性算法落地、 noisy neighbor 治理与配额逃逸防范。
-sidebar_position: 5.10
+sidebar_position: 5.9
 ---
 
 # 5.9 多租户管理：隔离、配额与公平
@@ -76,7 +76,7 @@ sum(increase(gpu_time_seconds_total{tenant="team-a"}[1d])) / 3600
 
 # 每租户缓存命中 token 占比（成本优化依据）
 sum(rate(vllm_prefix_cache_hit_tokens{tenant="team-a"}[1h]))
-  / sum(rate(vllm_prompt_tokens_total{tenant="team-a"}[1h]))
+  / sum(rate(vllm:prompt_tokens_total{tenant="team-a"}[1h]))
 ```
 
 配额与计费同源（同一份指标），避免"限流说超了、计费说没超"的扯皮——这是自建平台公信力的基础。

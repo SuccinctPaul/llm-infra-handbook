@@ -1,7 +1,7 @@
 ---
 title: 7.2 镜像工程与内网制品分发
 description: 交付现场的物料工程：模型不入镜像原则、多阶段构建与瘦身、Harbor 内网仓库、模型作为 OCI artifact、SBOM 与镜像安全基线、气隙环境的 save/load 分发。
-sidebar_position: 7.3
+sidebar_position: 7.2
 ---
 
 # 7.2 镜像工程与内网制品分发
@@ -18,7 +18,7 @@ sidebar_position: 7.3
 模型权重（数据，32-200 GB，按模型）──┘
 ```
 
-理由：① 权重比镜像大一个量级且更新频率不同；② 权重入镜像会让每次模型更新都重推 15 GB+；③ 安全评审时软件与数据分开审更清晰。权重通过 NFS/对象存储/PVC 挂载（见 [rag-private-infra](/deploy-eng/rag-private-infra) 的模型仓库部分）。
+理由：① 权重比镜像大一个量级且更新频率不同；② 权重入镜像会让每次模型更新都重推 15 GB+；③ 安全评审时软件与数据分开审更清晰。权重通过 NFS/对象存储/PVC 挂载（见 [enterprise-deployment](/delivery/enterprise-deployment) 6.3 的模型分发一节）。
 
 ## 多阶段构建：生产镜像模板
 
@@ -79,6 +79,70 @@ models/Qwen3-32B-FP8/
 
 `MANIFEST.sha256` 是气隙交付的信任锚：客户拿到物料先跑校验，我们也用它证明交付完整性（6.3 的物料包规范）。
 
+### chat template：最关键也最常漏的交付物
+
+`chat_template.jinja` 决定"消息序列怎么变成 prompt 字符串"。它在 HuggingFace 仓库里常与权重分离下载，气隙交付时**极易漏带**——漏了不会报错，引擎退到默认模板，于是：工具调用格式不对、多轮对话角色混乱、前缀缓存命中率莫名偏低（变量内容位置变了）。三个症状都指向同一个缺失文件。
+
+入库前必须做一次渲染校验（本地能跑，不需要 GPU）：
+
+```bash
+# 用 transformers 直接渲染，比启动引擎快两个数量级
+python - <<'PY'
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("models/Qwen3-32B-FP8")
+msgs = [{"role": "system", "content": "你是助手"},
+        {"role": "user", "content": "你好"}]
+out = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+print(out)
+PY
+# 应该看到：含系统与用户内容的完整 prompt 字符串，结尾是模型的 assistant 起始标记
+#           （如 "assistant\n"）；若输出没有角色标记或与官方示例不符，
+#           就是 chat_template.jinja 缺失或版本不匹配——补文件，不要"先用默认的顶着"
+```
+
+判据写进模型制品的验收清单：**渲染结果与引擎官方示例逐字比对一致**才算交付物完整。模板与权重必须同版本，跨版本混用等于换了一个模型的输入契约（详见 [tokenizer-deep-dive](/part1/tokenizer-deep-dive)）。
+
+## 对象存储：权重分发的落地件
+
+「模型不入镜像」的另一半是「模型从对象存储来」。自建机房的默认答案是 S3 兼容（MinIO 纠删码 / 客户既有 OSS），**桶按用途三分**——这是把"能不能删"讲清楚的前提：
+
+| 桶 | 内容 | 策略 | 生命周期 |
+|---|---|---|---|
+| `weights` | 原始权重、量化后制品、LoRA 适配器 | 版本化开启；引擎侧**只读** | 保留全版本，删除需审批 |
+| `kv-cache` | KV L3 落盘 | 可丢；不与备份混放 | 7–30 天自动过期 |
+| `logs` | 日志与审计归档 | **只追加**（对象锁/WORM） | ≥180 天（等保口径） |
+
+```bash
+# 4 节点纠删码（单节点能跑通但不要进生产）
+minio server http://minio{1...4}/data{1...4} --console-address ":9001"
+
+# 建桶 + 版本化 + 生命周期
+mc alias set local http://minio1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+mc mb local/weights local/kv-cache local/logs
+mc version enable local/weights
+mc ilm rule add local/kv-cache --expire-days 30
+mc ilm rule add local/logs --expire-days 180
+
+# 引擎侧最小权限凭证：只允许读 weights/*
+cat > engine-ro.json <<'EOF'
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+ "Action":["s3:GetObject"],"Resource":["arn:aws:s3:::weights/*"]}]}
+EOF
+mc admin user add local engine-ro "$ENGINE_SECRET"
+mc admin policy create local engine-ro engine-ro.json
+mc admin policy attach local engine-ro --user engine-ro
+```
+
+验证判据三条（缺一条就是没配好）：
+
+```bash
+mc ls local/weights | head                                            # 桶可读、有对象
+mc stat local/weights/<模型>/MANIFEST.sha256                          # 关键制品在位
+curl -s -o /dev/null -w '%{http_code}\n' http://minio1:9000/minio/health/live   # 期望 200
+```
+
+> 口径：纠删码参数（EC 集大小）与 `mc ilm` 子命令随版本变化，**以官方文档为准**。生产必须配 TLS、只允许集群内网访问，且 **root 凭证不进任何工作负载**——用 root 跑引擎是气隙项目里最常见的安全评审不通过项。
+
 ## SBOM 与安全评审物料
 
 ```bash
@@ -86,6 +150,16 @@ models/Qwen3-32B-FP8/
 syft packages vllm:0.11 -o spdx-json > sbom-vllm.spdx.json
 # 漏洞扫描（Harbor 内置 Trivy，或手动）
 trivy image --severity HIGH,CRITICAL vllm:0.11
+```
+
+应该看到什么（写进交付清单，避免"扫了但没扫对"的返工）：
+
+```bash
+# syft：正常应输出一个非空 JSON，开头是 {"spdxVersion":"SPDX-2.3"...}
+head -c 120 sbom-vllm.spdx.json && echo
+# trivy：正常输出一张漏洞表；退出码 0 = 无高危/严重，非 0 = 有（这正是要的结果）
+trivy image --severity HIGH,CRITICAL --exit-code 1 vllm:0.11 || echo "有高危，走风险接受单流程"
+# 空 SBOM（0 个包）几乎总是镜像名/标签写错或本地没拉过镜像，先 docker pull 再重跑
 ```
 
 扫描出高危漏洞时的处理顺序：升级基础镜像补丁 → 引擎版本是否已修 → 都不行则出**风险接受单**（写明漏洞、影响面、补偿措施、客户签字）——这是流程，不是瑕疵。
@@ -118,6 +192,15 @@ K8s 侧用 Pod Security Standards `restricted` 落这些要求（配置见 [k8s-
 - [ ] Harbor 项目结构 + 漏洞扫描策略
 - [ ] 模型制品目录 + MANIFEST.sha256
 - [ ] SBOM + 漏洞扫描报告（或风险接受单）
+
+口径说明：本页镜像标签（`vllm:0.11` 等）为版本示例，实际以 [7.1 全栈版本兼容矩阵](/deploy-eng/stack-version-matrix)的黄金组合为准；`syft` / `trivy` / Harbor 的 flag 以官方文档为准。模型制品结构与 `chat_template.jinja` 的必要性说明见上文。
+
+## 本章小结
+
+- 模型不入镜像：权重与软件分开版本、分开评审、分开分发——权重入镜像让每次模型更新重推 15 GB+。
+- 气隙交付三形态按客户仓库成熟度选：Harbor（推荐）→ docker save/load（一次性）→ OCI artifact（权重也纳管）。
+- MANIFEST.sha256 是气隙交付的信任锚：客户拿到物料先校验，我们也用它证明交付完整性。
+- 高危漏洞的处置是流程不是瑕疵：升级补丁或风险接受单，二选一必留痕——安全评审卡住的项目都缺这个。
 
 ## 参考资料
 

@@ -1,7 +1,7 @@
 ---
 title: 实验 8 · Capstone：MoE 部署实战
 description: 从 EP 度扫描到 EPLB 重排的完整 MoE 部署实验：负载不均度量、regime 判定与组件级量化验收。
-sidebar_position: 7.8
+sidebar_position: 8.8
 ---
 
 # 实验 8：Capstone — MoE 部署实战
@@ -42,18 +42,24 @@ vllm serve Qwen/Qwen3-30B-A3B \
 ## 3. 实验一：EP 度扫描（核心实验）
 
 ```bash
-# 一次只改 EP 度，其余固定；每个配置跑第 6 章的压测
-for ep in 1 2 4 8; do
-  # TP=8/EP=ep（attention 部分仍 TP=8，专家分布 ep 卡）
+# EP 度扫描：vLLM 没有 --expert-parallel-size 这种独立 flag（以官方文档为准）。
+# --enable-expert-parallel 后 EP 大小自动算出：EP = TP × DP。
+# 所以"扫 EP 度"= 固定 8 卡，换 (TP, DP) 组合——注意力的 TP 随之变化，
+# 这正是实验要观察的耦合：EP 与注意力并行无法独立扫。
+run() {  # $1=TP $2=DP $3=EP 度（用于命名）
+  if [ "$2" -le 1 ]; then EP=""; else EP="--enable-expert-parallel"; fi
   vllm serve Qwen/Qwen3-30B-A3B \
-    --tensor-parallel-size 8 --enable-expert-parallel \
-    --expert-parallel-size $ep \
+    --tensor-parallel-size $1 --data-parallel-size $2 $EP \
     --max-num-batched-tokens 8192 &
   sleep 120    # 等 ready
   python bench/bench.py --model moe-baseline --concurrency $CONC --prompts 300
-  mv report.md "report_ep${ep}.md"
+  mv report.md "report_ep${3}.md"
   kill %1
-done
+}
+run 8 1 1     # EP=1：纯 TP8（MoE 走张量并行，不启用 EP）
+run 4 2 2     # EP=2：TP4+DP2
+run 2 4 4     # EP=4：TP2+DP4
+run 1 8 8     # EP=8：纯 DP8（wide-EP 形态）
 ```
 
 ```text
@@ -109,7 +115,7 @@ PY
 
 # 4) 启用 EPLB（vLLM：--enable-eplb；SGLang：--enable-eplb）
 vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel \
-  --enable-eplb --eplb-config '{"rebalance_interval": 100}'
+  --enable-eplb --eplb-config '{"step_interval": 100}'
 
 # 5) 重测负载比（验收：< 1.3）与吞吐（应改善或持平）
 ```

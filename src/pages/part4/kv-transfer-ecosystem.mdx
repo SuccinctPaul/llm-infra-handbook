@@ -1,6 +1,6 @@
 ---
 title: 第 20 章 · KV Cache 与数据传输生态
-description: LMCache / Mooncake / NIXL / FlexKV 对比、RDMA 传输技术与引擎集成路径，含 2026 的形态异构接口。
+description: LMCache / Mooncake / NIXL / FlexKV 对比、connector 实现语义（P2P/Store/Offload）、PD 传输时延分解与逐层流水线判据、RDMA 传输技术与引擎集成路径。
 sidebar_position: 4.3
 ---
 
@@ -60,7 +60,55 @@ sidebar_position: 4.3
 | 多级中转（GPU → DRAM → 网卡 → 对端） | 1–2× |
 | 反量化后再量化（目标端精度不同） | 1–1.5× |
 
-### 20.4 Redis/Valkey 生态与大 value 优化
+### 20.4 实现语义：connector 的三种集成方式
+
+以 vLLM V1 的 `KVConnectorBase_V1` 为准（以官方文档为准），connector 分**两个角色**：
+
+| 角色 | 运行位置 | 职责 |
+|---|---|---|
+| **Scheduler** | 调度进程 | `get_num_new_matched_tokens`（远端命中多少 token，可返回部分命中）、`update_state_after_alloc`（块分配后登记待传块）、`build_connector_meta`（把块表下发给 worker）、`request_finished`（返回"块由谁释放"） |
+| **Worker** | 每 GPU 进程 | `register_kv_caches`（注册显存缓冲给 RDMA）、`start_load_kv`（发起异步加载）、`save_kv_layer` / `wait_for_layer_load`（**逐层**存取）、`get_finished`（异步完成回报） |
+
+关键设计：**数据面全部异步，控制面靠元数据驱动**。scheduler 从不等待传输完成——它只决定"本 step 允许消耗多少外部 token"，worker 异步搬运，`get_finished` 把完成事件汇回调度侧。这意味着**传输慢的表现不是阻塞而是"请求晚一步进批"**：命中率虚高或 `get_finished` 丢失时，症状是并发上不去而非报错。
+
+三种集成语义，时延与放大系数完全不同：
+
+| 语义 | 代表 connector | 数据路径 | 特点 |
+|---|---|---|---|
+| **P2P 直传** | NixlConnector | 显存 → RDMA → 显存 | ZMQ 握手交换元数据后直接 DMA；必须注册显存缓冲；延迟最低，但两端必须同时在线 |
+| **Store 中转** | MooncakeStoreConnector | 写分布式 KV 池 → 对端读 | 多一次网络往返 + 持久化，换来**复用**（同一前缀可被多个 decode 实例消费）与 TTL；Coordinator 维护全局块状态 |
+| **Offload** | OffloadingConnector / CPU offload | 显存 ↔ 本机 CPU/磁盘 | 不跨机，服务于分层缓存；语义上与 20.6 的 L2/L3 同构 |
+
+还有一个隐藏变量：**两端 TP 配置可以不同**（异构 PD）。MoRIIO connector 显式处理 prefill/decode 实例 TP 数不一致时的 rank 映射与 KV 头复制校验——回忆 KV 副本份数 `r = max(1, TP/h_kv)`（第 9 篇），TP 改变时每卡持有的 KV 副本数随之改变，直传语义下两端布局必须对齐或显式转换，这正是 20.3 放大系数里"跨引擎转格式"的来源之一。
+
+### 20.5 时延分解：传输时间去哪了、能藏多少
+
+以 70B GQA、prefill 2k token、FP16 KV（320 KiB/token，第 4 篇口径）为例，单请求 KV = **640 MiB**（80 层 × 每层 8 MiB）：
+
+| 分段 | 耗时 | 说明 |
+|---|---|---|
+| 元数据握手 + 块表 | 毫秒级 | ZMQ 握手、注册校验；Store 语义另加一次查表 RTT |
+| GPU→NIC DMA | 10.5 ms | PCIe Gen5 x16（64 GB/s）；**CPU staging 翻倍到 21 ms**——GPUDirect 省的不是网络是这段 |
+| 网络 wire | **53.7 ms（100G）/ 13.4 ms（400G）/ 7.7 ms（8×200G 聚合）** | 主导项；多 NIC 聚合按块并行 |
+| 对端 NIC→GPU + 注册 | 与上行同量级 | 对称 |
+
+**逐层流水线能把 wire 时延基本藏掉**，这是 connector 提供 `save_kv_layer`/`wait_for_layer_load` 逐层语义的定量根因：第 i 层 KV 在该层 prefill 计算完成后即产生，传输与第 i+1 层计算重叠。判据是**每层传输时间 vs 每层计算时间**：
+
+```text
+每层计算 = 2·P·n/F_eff ÷ L = 72 ms ÷ 80 ≈ 0.91 ms（2k prefill，8×H100 @50% MFU）
+每层传输 = 8 MiB ÷ 有效带宽
+
+100G（12.5 GB/s）: 0.67 ms < 0.91 ms → 传输完全隐藏，TTFT 增量 ≈ 最后一层
+400G（50 GB/s）  : 0.17 ms → 更宽裕；反之若 prefill 短到每层低于 0.7 ms，100G 会开始暴露
+```
+
+推论三条（口径：按上述模型推算，未实测）：
+
+1. **单请求的传输时延几乎不影响 decode 收益**：54 ms vs decode 21 s（500 token @ 24 tok/s）= 0.26%。PD 分离的单请求收益判据在 TTFT——全量后传 +54 ms，逐层流水 +≈1 ms。
+2. **真正的约束是聚合带宽**：`QPS × 单请求 KV 字节 ≤ 传输网络总带宽`。2k prefill × 640 MiB 在 4×100G（50 GB/s）下上限 **QPS ≈ 74**——超出这个数字，PD 分离的吞吐天花板由网卡决定，不是 GPU 决定。容量规划先算这条。
+3. **前缀共享把这一账翻倍利用**：Store 语义下同一前缀传输一次、消费多次，等效放大系数降到 1 以下——这是 Store 中转比 P2P 贵一跳却仍值得的算术基础（与第 14 篇命中率模型联动）。
+
+### 20.6 Redis/Valkey 生态与大 value 优化
 
 - 定位：L3 外部存储的"到处可运行"选项；
 - 优化要点（生产实践）：C++ 客户端重写（0.3→10 GB/s）、定长 chunk 消除元数据、批量流水线、2 GB/s 检索 SLO 作为"缓存划得来"的临界；
@@ -68,7 +116,7 @@ sidebar_position: 4.3
 
 **2026 年的提示**：缓存 TTL 与 API 层 prompt caching 的 TTL 是两个概念但会互相影响——引擎侧缓存活 5 分钟，API 侧缓存断点也活 5 分钟，两者的失效时刻不同步会导致"客户端以为命中了、引擎其实重算了"。排查命中率异常时，**先把两层的 TTL 对齐**。
 
-### 20.5 传输技术
+### 20.7 传输技术
 
 | 技术 | 用途 |
 |---|---|
@@ -79,7 +127,7 @@ sidebar_position: 4.3
 | 零拷贝 | 减少拷贝层次 |
 | 可编程 I/O | 跨硬件形态的低延迟交接（专用设备） |
 
-### 20.6 与引擎的集成路径
+### 20.8 与引擎的集成路径
 
 - vLLM：KVConnector 接口（MooncakeStoreConnector、LMCacheConnector、NIXL 等）；
 - SGLang：hierarchical cache backend + Mooncake Transfer Engine；
@@ -122,7 +170,7 @@ ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
 
 ## 小结
 
-KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。2026 年的新变量是**跨硬件形态的交接接口**开始出现，以及**混合架构给 KV 接口带来的新对象**（递归状态）。
+KV 传输生态的竞争本质是"带宽 × 易用 × 生态集成"的三角。Mooncake 赢在架构完整与生产验证，LMCache 赢在标准化与引擎解耦，Redis 赢在运维普适性——组合使用是当前主流实践。工程侧的三条锚点：**逐层流水线把 wire 时延藏进 prefill 计算**（判据：每层传输 < 每层计算）、**聚合带宽决定 PD 吞吐天花板**（先算 QPS × KV 字节）、**语义选择（P2P/Store/Offload）= 时延与复用的兑换**。2026 年的新变量是**跨硬件形态的交接接口**开始出现，以及**混合架构给 KV 接口带来的新对象**（递归状态）。
 
 ## 参考资料
 

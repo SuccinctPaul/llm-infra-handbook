@@ -1,7 +1,7 @@
 ---
 title: 7.4 TLS/PKI 工程：企业证书体系集成
 description: 客户安全团队的第一道题：内部 CA 签发、cert-manager 自动化、LB/网关/引擎/Redis 各段 TLS 与 mTLS、证书轮换监控、企业根证书分发与常见踩坑。
-sidebar_position: 7.5
+sidebar_position: 7.4
 ---
 
 # 7.4 TLS/PKI 工程：企业证书体系集成
@@ -72,6 +72,28 @@ Ingress/gateway 挂 `secretName: llm-gateway-tls` 即可。**轮换监控**（�
   labels: {severity: page}
 ```
 
+### 现场验收：三条命令 + 应该看到什么
+
+```bash
+# 1) 证书链是否完整（最常见故障：缺中间证书，浏览器 OK 而 Java 客户端报错）
+openssl s_client -connect llm.internal:443 -servername llm.internal -showcerts </dev/null
+# 应该看到：Verify return code: 0 (ok)；链上 2–3 张证书（服务器 + 中间 + 根），
+#           且 -showcerts 输出的证书数与链深度一致。缺一张就是"部分客户端报错"的根因。
+
+# 2) SAN 是否覆盖客户端实际使用的名字
+echo | openssl s_client -connect llm.internal:443 -servername llm.internal 2>/dev/null \
+  | openssl x509 -noout -ext subjectAltName
+# 应该看到：DNS:llm.internal, DNS:*.llm.internal（按申请单逐条核对，少一个名字就是一次客诉）
+
+# 3) cert-manager 是否真的续期成功（不是"应该会"）
+kubectl get certificate -n inference llm-gateway-tls -o jsonpath='{.status.renewalTime}{"\n"}'
+kubectl describe certificate -n inference llm-gateway-tls | tail -5
+# 应该看到：RenewalTime 已设置；Conditions 里 Ready=True。
+#           若 Ready=False 且 Message 提到 Issuer/Secret，说明企业 CA 密钥对没导入对。
+```
+
+判据写进《客户端接入说明》：客户端侧用 `curl -v https://llm.internal/v1/models` 复核，报 `certificate signed by unknown authority` 就是根证书没装——解法在客户端不在服务端（见下文）。
+
 ## 各段落地细节
 
 ### ① LB → 网关
@@ -112,6 +134,13 @@ Redis 6+ 支持 TLS：`--tls-port 6379 --tls-cert-file ... --tls-key-file ...`�
 - [ ] cert-manager 配置（Issuer + Certificate + 过期告警）
 - [ ] 《客户端接入说明》（根证书信任指南）
 - [ ] TLS 拓扑与各段决策记录（ADR）
+
+## 本章小结
+
+- 三段 TLS 按客户安全等级裁剪：对外一段必须企业 CA，内部段默认 HTTP + 网络隔离，mTLS 的轮换重启代价要先算清。
+- 国密（SM2/SM3/SM4）支持在开源网关普遍不完整：方案阶段做技术验证，不能等交付期。
+- 证书过期是一次可预防的 P1：cert-manager 自动轮换 + 14 天过期告警，两件事必须同时有。
+- 客户端报 x509 错误的解法在客户端：交付物里的《客户端接入说明》（根证书分发）能挡掉上线日一半客诉。
 
 ## 参考资料
 

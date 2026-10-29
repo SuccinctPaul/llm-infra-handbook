@@ -1,0 +1,222 @@
+---
+title: 深挖 · RDMA 与集合通信编程
+description: 从 verbs 编程模型（设备、MR、QP/CQ）到 GPUDirect RDMA，再到 NCCL 的 ring/tree/NVLS 算法与 ALGO/PROTO 调参；给出双机微基准命令、PFC/ECN 拥塞排查与常见陷阱。
+sidebar_position: 2.30
+---
+
+# 深挖：RDMA 与集合通信编程
+
+> 目标读者：能看 NCCL 日志、会跑 `all_reduce_perf`，但说不清"一条 200G 链路为什么只跑到 24 GB/s"的工程师。
+>
+> 版本快照：rdma-core 5x、NCCL 2.2x、CUDA 12.x。接口、参数与默认值随版本变化，**以官方文档为准**。
+>
+> **口径**：本页带宽数字都是"单流、单 QP、固定消息大小"的微基准量级；多流聚合、真实训练/推理负载会不同，跨机型不可直接比较。
+
+## 0. 三个必须先建立的数量级
+
+```text
+200 Gb/s 链路 = 25 GB/s（理论峰值，Gb ÷ 8）
+实测单流 24–26 GB/s 属于"接近线速"，不是"只跑了一半"
+IB 与 RoCE 的差别在链路层与运维，不在 verbs 接口
+```
+
+很多"RDMA 很慢"的误判来自单位换算：把 200 Gbps 当成 200 GB/s，或把多流聚合值套到单流上。
+
+推理场景为什么关心这件事：**PD 分离的 KV 传输、MoE 的 all-to-all、TP 的 all-reduce** 全都落在这条链路上。通信不是"运维问题"，它直接决定 goodput。
+
+## 1. RDMA 编程模型：四个对象
+
+RDMA 的 verbs 接口只围绕四个对象转：
+
+| 对象 | 作用 | 一句话理解 |
+|---|---|---|
+| Device / Context | 打开 HCA，拿到上下文 | "找到网卡" |
+| PD（Protection Domain） | 隔离资源，防止越权访问 | "给内存和 QP 划一个安全域" |
+| MR（Memory Region） | 注册内存，拿到 `lkey/rkey` | "把这块内存交给网卡 DMA" |
+| QP（Queue Pair） | 发送队列 + 接收队列 | "一条双向通道" |
+| CQ（Completion Queue） | 完成事件队列 | "异步操作的回执" |
+
+关键约束：**RDMA 只能访问已注册的 MR**。注册（`ibv_reg_mr`）会 pin 住物理页，代价是启动时的延迟与不可换出；大模型权重与 KV 池如果要做 RDMA，必须在初始化阶段规划好内存池，而不是临时注册。
+
+### 1.1 最小控制路径伪码
+
+```cpp
+// 以 rdma-core 的 verbs 接口为准；错误检查已省略
+ibv_device **devs = ibv_get_device_list(nullptr);
+ibv_context *ctx = ibv_open_device(devs[0]);
+ibv_pd *pd = ibv_alloc_pd(ctx);
+ibv_cq *cq = ibv_create_cq(ctx, 1024, nullptr, nullptr, 0);
+
+// 注册内存：拿到 lkey/rkey，网卡才能 DMA
+ibv_mr *mr = ibv_reg_mr(pd, buf, bytes,
+                        IBV_ACCESS_LOCAL_WRITE |
+                        IBV_ACCESS_REMOTE_WRITE |
+                        IBV_ACCESS_REMOTE_READ);
+
+// 建 QP：RC（可靠连接）是集合通信最常用类型
+ibv_qp_init_attr attr{};
+attr.send_cq = cq; attr.recv_cq = cq;
+attr.qp_type = IBV_QPT_RC;
+attr.cap.max_send_wr = 128;
+attr.cap.max_recv_wr = 128;
+ibv_qp *qp = ibv_create_qp(pd, &attr);
+
+// 交换 QP 信息（LID/GID + QPN），双方执行 INIT → RTR → RTS
+// 然后投递：post_send(WRITE) → poll_cq 等完成
+```
+
+真实的生产代码不会手写这些——NCCL、NVSHMEM、Transfer Engine 已经封装。**但读懂这四步，才能定位"卡在 RTR 失败""CQ 溢出""MR 注册 OOM"这类问题。**
+
+### 1.2 一次 WRITE 的时序
+
+```text
+post_send(IBV_WR_RDMA_WRITE)
+  → 网卡从本地 MR 读数据（不经过 CPU）
+  → 封装成 IB/RoCE 包发出
+  → 对端网卡直接写入目标 MR（不通知对端 CPU）
+  → 本地 CQ 产生 completion
+```
+
+"远端 CPU 不参与"是 RDMA 相对 TCP 的核心差异，也是它能把延迟压到微秒级的原因。
+
+## 2. GPUDirect RDMA：让网卡直接读写显存
+
+默认路径是 `GPU HBM → host DRAM → NIC`，多一次 PCIe 往返。GPUDirect RDMA（GDR）让网卡直接 DMA 显存：
+
+```text
+无 GDR：GPU → pinned host buffer → NIC → 网络 → NIC → pinned host buffer → GPU
+有 GDR：GPU ←→ NIC（PCIe/NVLink 直连）
+```
+
+工程上的三个前提：
+
+1. 驱动与内核模块支持 GDR（`nvidia-peermem` 或 DMA-BUF 路径）；
+2. 显存要能注册成 MR（通过 CUDA 的 IPC / VMM 接口）；
+3. 拓扑要对齐：GPU 与网卡挂在同一个 PCIe switch / NUMA 节点下，跨 NUMA 会明显掉带宽。
+
+验证方法：
+
+```bash
+# 查看 GPU 与网卡拓扑距离
+nvidia-smi topo -m
+# 查看 GDR 是否可用（不同驱动版本命令不同，以官方文档为准）
+nvidia-smi -q | grep -i "peer" 
+```
+
+应看到：目标 GPU 与网卡在同一 PCIe switch（`PIX`/`PXB`），而不是跨 `SYS`。
+
+若不符合：先换 PCIe 插槽或调整 GPU 绑定，再谈调参——拓扑错误不是软件能补回来的。
+
+## 3. NCCL 内部：算法与协议
+
+NCCL 的日志里有两个关键字段：`ALGO`（算法）与 `PROTO`（协议）。它们是两个正交维度：
+
+| 维度 | 取值 | 特点 |
+|---|---|---|
+| ALGO | Ring | 带宽最优，延迟随节点数线性增长 |
+| ALGO | Tree | 延迟最优，适合小消息 |
+| ALGO | NVLS / CollNet | 利用 NVSwitch / SHARP 做网内归约 |
+| PROTO | Simple | 通用，消息越大越稳 |
+| PROTO | LL | 低延迟，小消息 |
+| PROTO | LL128 | 折中，中消息常用 |
+
+粗略的选型直觉（**以 NCCL 官方调优文档为准**）：
+
+```text
+小消息（KB 级）      → Tree + LL
+中消息（百 KB 级）    → Ring + LL128
+大消息（MB 级以上）   → Ring + Simple
+有 NVSwitch/SHARP    → 优先 NVLS / CollNet
+```
+
+NCCL 会自动选，但自动选择基于它的拓扑探测。**当拓扑描述错误（容器里只看到部分网卡、PCIe 拓扑被虚拟化隐藏）时，自动选择会退化成次优路径**——这是"同样的机器，容器里跑就是慢"的常见原因。
+
+### 3.1 手动指定做对照实验
+
+```bash
+# 强制算法/协议，观察带宽与延迟变化（变量名以 NCCL 文档为准）
+NCCL_ALGO=Ring NCCL_PROTO=Simple all_reduce_perf -b 8 -e 8G -f 2 -g 8
+NCCL_ALGO=Tree NCCL_PROTO=LL     all_reduce_perf -b 8 -e 8G -f 2 -g 8
+```
+
+记录每个消息大小下的 bus bandwidth 与 #wrong，做成一览表；只有对照过，才知道默认选择是不是最优。
+
+## 4. PFC / ECN：RoCE 的拥塞控制
+
+RoCEv2 把 IB 传输跑在以太网上，而以太网默认会丢包。RDMA 的可靠连接对丢包极其敏感（重传代价远高于 TCP），所以需要无损以太网：
+
+| 机制 | 作用 | 典型问题 |
+|---|---|---|
+| PFC（Priority Flow Control） | 按优先级暂停，防止缓冲区溢出丢包 | 配置风暴、死锁（PFC 扩散） |
+| ECN（Explicit Congestion Notification） | 拥塞时打标记，端侧降速 | 阈值不当 → 频繁降速或无效 |
+| DCQCN | 基于 ECN 的端侧速率控制 | 参数整定依赖交换机与网卡 |
+
+排查顺序：**先确认是否真的丢包，再查 PFC/ECN 计数**。
+
+```bash
+# 网卡侧丢包与 PFC 计数（命令与字段随驱动版本变化，以官方文档为准）
+ethtool -S <ib_or_roce_ifname> | grep -Ei "pause|discard|ecn|cnp"
+```
+
+应看到：`pause` 与 `discard` 计数持续增长说明拥塞或配置不当；全为 0 但仍慢，问题多半不在链路层。
+
+## 5. 双机微基准：先测链路，再测集合通信
+
+任何"通信慢"的排查都应该从最底层往上走：
+
+```bash
+# 1) 裸 RDMA 带宽/延迟（perftest 提供）
+ib_write_bw -d <dev> -F --report_gbits <peer_ip>
+ib_write_lat -d <dev> -F <peer_ip>
+
+# 2) NCCL 集合通信
+all_reduce_perf -b 8 -e 8G -f 2 -g 8
+
+# 3) 应用层（引擎的 PD 传输 / all-to-all）
+#    用引擎自带 benchmark 或 nsys 看通信 kernel 时间
+```
+
+判断标准：
+
+```text
+ib_write_bw ≈ 24–26 GB/s（200G 单流）→ 链路正常
+all_reduce_perf 的 busbw ≈ 单卡带宽 × 0.8 以上 → 集合通信正常
+应用层远低于以上两者 → 问题在应用（消息切分、并发流、同步点）
+```
+
+## 6. 推理场景的三个落点
+
+| 场景 | 通信形态 | 调优点 |
+|---|---|---|
+| TP all-reduce | 每层两次，消息小、频率高 | 用 LL/LL128；避免跨 NUMA |
+| MoE all-to-all | 消息大小随 batch 剧烈变化 | DeepEP 的高吞吐/低延迟两种模式分开部署 |
+| PD 的 KV 传输 | 大块连续传输 | 多 QP 并行、GDR、按 block 对齐 |
+
+一个常被忽略的事实：**通信优化不是"把带宽跑满"，而是"把通信藏进计算"**。算-通重叠（overlap）做得好，链路利用率 60% 也可能比 90% 但全串行更快。
+
+## 7. 陷阱与边界
+
+| 陷阱 | 表现 | 根因/处置 |
+|---|---|---|
+| 把 Gb/s 当 GB/s | "只跑到十分之一" | 单位换算，见 §0 |
+| MR 临时注册大块内存 | 启动卡顿、OOM | 预分配内存池，初始化期注册 |
+| 跨 NUMA 挂网卡 | 带宽减半 | `nvidia-smi topo -m` 对齐拓扑 |
+| 容器里拓扑不可见 | NCCL 选错算法 | 透传设备与拓扑信息 |
+| 单 QP 测多流带宽 | 结果偏低 | 多 QP/多流才是聚合带宽 |
+| PFC 配置扩散 | 全网 pause、吞吐塌陷 | 限定优先级与作用域 |
+| 只看平均带宽 | 长尾延迟被掩盖 | 同时看 P99 与 completion 分布 |
+
+## 小结
+
+- verbs 的四个对象（PD、MR、QP、CQ）是所有 RDMA 封装的底座；读懂它们才能定位初始化与完成队列问题。
+- GPUDirect RDMA 省掉 host 中转，但前提是拓扑对齐；拓扑错了，软件补不回来。
+- NCCL 的 ALGO 与 PROTO 是两个正交维度：小消息 Tree+LL，大消息 Ring+Simple，有 NVSwitch 优先 NVLS。
+- RoCE 的无损依赖 PFC/ECN；排查顺序永远是"先计数、再调参"。
+- 通信优化的目标是**把通信藏进计算**，而不是把单流带宽跑满。
+
+## 参考资料
+
+- [rdma-core（verbs 接口与 perftest）](https://github.com/linux-rdma/rdma-core)｜[perftest](https://github.com/linux-rdma/perftest)
+- [NCCL 仓库](https://github.com/NVIDIA/nccl)｜[NCCL 文档](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/overview.html)｜[nccl-tests](https://github.com/NVIDIA/nccl-tests)
+- [GPUDirect RDMA 文档](https://docs.nvidia.com/cuda/gpudirect-rdma/index.html)
+- [集合通信的算法与开销模型](/part2/collective-communication)｜[实验 16 · RDMA 集合通信微基准](/labs/rdma-collective-lab)

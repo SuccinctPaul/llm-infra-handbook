@@ -1,7 +1,7 @@
 ---
 title: 附录 B · 论文与资料清单
 description: 按主题分组的核心论文与资料（2017–2026）。
-sidebar_position: 5.2
+sidebar_position: 10.2
 ---
 
 # 附录 B · 论文与资料清单
@@ -13,6 +13,7 @@ sidebar_position: 5.2
 | [Attention Is All You Need](https://arxiv.org/abs/1706.03762)（2017） | Transformer 原始论文 |
 | [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)（2023） | 分组查询注意力 |
 | [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)（2024） | MLA + DeepSeekMoE + FP8 训练 |
+| [DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence](https://arxiv.org/abs/2606.19348)（2026） | CSA + HCA 混合注意力、mHC；1M 上下文下 FLOPs 27% / KV 10%（对比 V3.2） |
 | [DeepSeek-V2 Technical Report](https://arxiv.org/abs/2405.04434)（2024） | MLA 原始论文与解耦 RoPE |
 | [Kimi K2 Technical Report](https://arxiv.org/abs/2507.20534)（2025） | 万亿参数 MoE 开源实践 |
 
@@ -83,6 +84,43 @@ sidebar_position: 5.2
 | [Evaluating Inference Compute for Generative AI](https://arxiv.org/abs/2610.07094)（2026） | 推理加速器分类学与 PD 分离趋势分析 |
 | [vLLM V1 相关博文](https://blog.vllm.ai/) | V1 架构演进 |
 
+## Kernel 与编译栈
+
+| 资料 | 主题 |
+|---|---|
+| [CUTLASS 文档](https://docs.nvidia.com/cutlass/) | 分层抽象、GEMM/Conv 模板与支持矩阵 |
+| [CUTLASS 仓库（含 CuTe）](https://github.com/NVIDIA/cutlass) | `include/cute` 的布局代数与 tiled 抽象源码 |
+| [CuTe 教程：Layout、Layout Algebra](https://docs.nvidia.com/cutlass/media/docs/cpp/cute/01_layout.html) | `Layout` / `ComposedLayout` / swizzle 的官方讲解 |
+| [Triton 官方教程](https://triton-lang.org/main/getting-started/tutorials/) | matmul、fused attention、autotune 的可运行示例 |
+| [FlashAttention-3](https://arxiv.org/abs/2407.08608)（2024） | Hopper 上的异步与低精度流水（warp specialization + TMA） |
+| [CUTLASS FP8 GEMM / sparse MMA](https://github.com/NVIDIA/cutlass) | FP8 主循环与 2:4 稀疏 MMA 的工业级实现（含 epilogue 反量化） |
+| [CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/) | `cp.async` 等异步拷贝的语义与流水线写法 |
+| [NVIDIA Nsight Compute 文档](https://docs.nvidia.com/nsight-compute/) | 指标字典与 kernel 瓶颈判定 |
+| [TileLang](https://github.com/tile-ai/tilelang) | Python tile DSL，编译到 CUDA/HIP；降低手写 CUTLASS 的成本 |
+| [ThunderKittens](https://github.com/HazyResearch/ThunderKittens) | 汇编级 tile 原语，面向 Hopper/Blackwell 的注意力与 MoE |
+| [FlashInfer](https://github.com/flashinfer-ai/flashinfer) | 注意力/采样 kernel 库，Blackwell 代引擎的常用后端 |
+
+## 通信与网络
+
+| 资料 | 主题 |
+|---|---|
+| [NCCL 文档](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/) | 集合通信语义、环境变量与调优入口 |
+| [NCCL Tests](https://github.com/NVIDIA/nccl-tests) | `all_reduce_perf` 等微基准的使用方法 |
+| [RDMA Aware Networks Programming User Manual](https://docs.nvidia.com/networking/display/rdmaawareprogrammingv17) | verbs 编程模型（MR / QP / CQ）的官方手册 |
+| [RDMAmojo 博客](https://www.rdmamojo.com/) | verbs 各函数与属性的逐条解释（社区权威参考） |
+| [GPUDirect RDMA 文档](https://docs.nvidia.com/cuda/gpudirect-rdma/) | 显存直连网卡的注册与对齐要求 |
+| [DeepEP](https://github.com/deepseek-ai/DeepEP) | MoE 的专家并行通信库：高吞吐（normal）与低延迟（纯 RDMA）两种模式 |
+
+## 图像生成（扩散模型）
+
+| 资料 | 主题 |
+|---|---|
+| [DDPM](https://arxiv.org/abs/2006.11239)（2020） | 去噪扩散概率模型的基础 |
+| [Latent Diffusion（Stable Diffusion）](https://arxiv.org/abs/2112.10752)（2021） | 潜空间扩散与 VAE 编解码 |
+| [DiT: Scalable Diffusion Models with Transformers](https://arxiv.org/abs/2212.09748)（2022） | Transformer 主干的扩散模型 |
+| [Classifier-Free Guidance](https://arxiv.org/abs/2207.12598)（2022） | CFG 的原理与 guidance scale |
+| [Latent Consistency Models](https://arxiv.org/abs/2310.04378)（2023） | 步蒸馏：少步采样的代表工作 |
+
 ## 解码与量化
 
 | 资料 | 主题 |
@@ -95,6 +133,25 @@ sidebar_position: 5.2
 | [QuaRot](https://arxiv.org/abs/2404.00456)（2024） | 旋转消除离群值，4 bit 无损 |
 | [H2O](https://arxiv.org/abs/2306.14048)（2023）｜[SnapKV](https://arxiv.org/abs/2404.14469)（2024） | KV 驱逐与重要性保留 |
 | [KIVI](https://arxiv.org/abs/2402.03150)（2024） | KV Cache 的 2 bit 非对称量化 |
+
+## 模型压缩（稀疏、剪枝、蒸馏）
+
+| 资料 | 主题 |
+|---|---|
+| [SparseGPT](https://arxiv.org/abs/2301.00774)（2023） | 一次性免训练剪枝，用二阶信息逼近稀疏解 |
+| [Wanda](https://arxiv.org/abs/2306.11695)（2023） | 按权重×激活幅度剪枝的免训练方法 |
+| [Accelerating 2:4 Sparsity (NVIDIA)](https://arxiv.org/abs/2104.08378)（2021） | 2:4 结构化稀疏的硬件加速原理与上限 |
+| [Distilling the Knowledge in a Neural Network](https://arxiv.org/abs/1503.02531)（2015） | 软标签蒸馏的原始定义 |
+| [DistilBERT](https://arxiv.org/abs/1910.01108)（2019） | feature-based/在线蒸馏代表实现 |
+| [A Survey on Knowledge Distillation of LLMs](https://arxiv.org/abs/2402.13116)（2024） | LLM 蒸馏综述，white-box/black-box 分类 |
+
+## 硬件新代际（Blackwell / NVFP4）
+
+| 资料 | 主题 |
+|---|---|
+| [NVIDIA Blackwell Architecture Whitepaper](https://resources.nvidia.com/en-us-blackwell-architecture) | NVFP4、GB200、NVL72 的权威规格 |
+| [NVIDIA TensorRT-LLM FP4](https://github.com/NVIDIA/TensorRT-LLM) | NVFP4 量化的工程实现 |
+| [Microscaling (MX) Formats](https://arxiv.org/abs/2310.10537) | BlockScale/微缩放的误差与粒度分析 |
 
 ## 多适配器与检索
 
@@ -147,7 +204,10 @@ sidebar_position: 5.2
 | [vLLM 文档](https://docs.vllm.ai/) | 引擎权威参考 |
 | [SGLang 文档](https://docs.sglang.ai/) | 引擎权威参考 |
 | [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) | NVIDIA 栈 |
+| [LMDeploy 文档](https://lmdeploy.readthedocs.io/) | TurboMind 引擎、W4A16 与 KV int8 的官方参考 |
+| [LightLLM 架构文档](https://lightllm-cn.readthedocs.io/en/stable/framework/framework.html) | Router / ModelBackend 多进程分工与 Token Attention |
 | [NVIDIA Dynamo 博客](https://developer.nvidia.com/blog/introducing-nvidia-dynamo/) | 分离式推理编排 |
+| [NVIDIA Grove 文档](https://docs.nvidia.com/dynamo/latest/kubernetes/grove.html) | 层级 gang 调度、拓扑感知放置与多级弹性 |
 | [llm-d 文档](https://github.com/llm-d/llm-d) | K8s 原生服务栈 |
 | [AIBrix 文档](https://aibrix.readthedocs.io/) | 字节系控制面 |
 | [LMCache 技术报告](https://lmcache.ai/) | KV 缓存层 |

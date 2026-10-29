@@ -1,1 +1,260 @@
-{"$comment": "规则注册表（机器读）。VAL-002 保证本表与 scripts/lib/rules.mjs 的 RULES 双向一致。级别解析：harness.config.json rules[ID] → 本表 severity → 缺省 error。6 条已按最近全量构建实测标注，其余取缺省 error；如需放宽，在 harness.config.json 的 rules[ID] 覆盖。","rules": [{"id": "ARC-001", "name": "contentDir 不存在", "severity": "error"}, {"id": "ARC-002", "name": "孤儿页", "severity": "error"}, {"id": "ARC-003", "name": "sidebar 悬空链接", "severity": "error"}, {"id": "ARC-004", "name": "章节编号不连续", "severity": "error"}, {"id": "ARC-005", "name": "未匹配 profile", "severity": "error"}, {"id": "ARC-006", "name": "总纲文件缺失", "severity": "error"}, {"id": "ARC-007", "name": "总纲行数漂移", "severity": "error"}, {"id": "ARC-008", "name": "总纲章节表对账", "severity": "error"}, {"id": "ARC-009", "name": "未知目录", "severity": "error"}, {"id": "TXT-001", "name": "禁词", "severity": "error"}, {"id": "TXT-002", "name": "过程口语词", "severity": "error"}, {"id": "TXT-003", "name": "缺骨架段落", "severity": "error"}, {"id": "TXT-004", "name": "页面超长", "severity": "error"}, {"id": "TXT-005", "name": "页面过短", "severity": "error"}, {"id": "TXT-006", "name": "缺延伸阅读", "severity": "error"}, {"id": "TXT-007", "name": "缺本章小结", "severity": "error"}, {"id": "TXT-008", "name": "表格列数不一致", "severity": "error"}, {"id": "TXT-009", "name": "表格缺分隔行", "severity": "error"}, {"id": "TXT-010", "name": "连续短要点", "severity": "warn"}, {"id": "TXT-011", "name": "H1 数量", "severity": "error"}, {"id": "TXT-012", "name": "标题跳级", "severity": "error"}, {"id": "SRC-001", "name": "缺 frontmatter", "severity": "error"}, {"id": "SRC-002", "name": "缺 frontmatter 字段", "severity": "error"}, {"id": "SRC-003", "name": "数字断言无来源", "severity": "error"}, {"id": "SRC-004", "name": "占位符链接", "severity": "error"}, {"id": "SRC-005", "name": "交叉引用失效", "severity": "error"}, {"id": "SRC-006", "name": "取值不在 allowlist", "severity": "error"}, {"id": "SRC-007", "name": "未核实配肯定判定", "severity": "error"}, {"id": "SRC-008", "name": "未核实计数", "severity": "info"}, {"id": "SRC-009", "name": "缺参考资料", "severity": "error"}, {"id": "SRC-010", "name": "H1 与 title 不一致", "severity": "error"}, {"id": "SRC-011", "name": "性能断言无口径", "severity": "warn"}, {"id": "SRC-012", "name": "版本敏感无标注", "severity": "warn"}, {"id": "MDX-001", "name": "裸大括号", "severity": "error"}, {"id": "MDX-002", "name": "裸标签", "severity": "error"}, {"id": "MDX-003", "name": "标题过深", "severity": "error"}, {"id": "MDX-004", "name": "围栏语言不在白名单", "severity": "error"}, {"id": "MDX-005", "name": "标题含标点", "severity": "error"}, {"id": "MDX-006", "name": "图片外链", "severity": "error"}, {"id": "MDX-007", "name": "美元符公式", "severity": "error"}, {"id": "MDX-008", "name": "围栏未闭合", "severity": "error"}, {"id": "MDX-009", "name": "缺语言标注", "severity": "error"}, {"id": "NAV-001", "name": "站内死链", "severity": "error"}, {"id": "NAV-002", "name": "锚点失效", "severity": "error"}, {"id": "VAL-001", "name": "未知规则 ID", "severity": "error"}, {"id": "VAL-002", "name": "实现与 catalog 漂移", "severity": "error"}]}
+{
+  "$comment": "规则注册表（机器读）。VAL-002 保证本表与 scripts/lib/rules.mjs 的 RULES 双向一致。级别解析：harness.config.json rules[ID] → 本表 severity → 缺省 error。6 条已按最近全量构建实测标注，其余取缺省 error；如需放宽，在 harness.config.json 的 rules[ID] 覆盖。",
+  "rules": [
+    {
+      "id": "ARC-001",
+      "name": "contentDir 不存在",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-002",
+      "name": "孤儿页",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-003",
+      "name": "sidebar 悬空链接",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-004",
+      "name": "章节编号不连续",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-005",
+      "name": "未匹配 profile",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-006",
+      "name": "总纲文件缺失",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-007",
+      "name": "总纲行数漂移",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-008",
+      "name": "总纲章节表对账",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-009",
+      "name": "未知目录",
+      "severity": "error"
+    },
+    {
+      "id": "ARC-010",
+      "name": "sidebar_position 撞号或与标题编号不一致",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-001",
+      "name": "禁词",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-002",
+      "name": "过程口语词",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-003",
+      "name": "缺骨架段落",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-004",
+      "name": "页面超长",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-005",
+      "name": "页面过短",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-006",
+      "name": "缺延伸阅读",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-007",
+      "name": "缺本章小结",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-008",
+      "name": "表格列数不一致",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-009",
+      "name": "表格缺分隔行",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-010",
+      "name": "连续短要点",
+      "severity": "warn"
+    },
+    {
+      "id": "TXT-011",
+      "name": "H1 数量",
+      "severity": "error"
+    },
+    {
+      "id": "TXT-012",
+      "name": "标题跳级",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-001",
+      "name": "缺 frontmatter",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-002",
+      "name": "缺 frontmatter 字段",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-003",
+      "name": "数字断言无来源",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-004",
+      "name": "占位符链接",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-005",
+      "name": "交叉引用失效",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-006",
+      "name": "取值不在 allowlist",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-007",
+      "name": "未核实配肯定判定",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-008",
+      "name": "未核实计数",
+      "severity": "info"
+    },
+    {
+      "id": "SRC-009",
+      "name": "缺参考资料",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-010",
+      "name": "H1 与 title 不一致",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-011",
+      "name": "性能断言无口径",
+      "severity": "warn"
+    },
+    {
+      "id": "SRC-012",
+      "name": "版本敏感无标注",
+      "severity": "warn"
+    },
+    {
+      "id": "MDX-001",
+      "name": "裸大括号",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-002",
+      "name": "裸标签",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-003",
+      "name": "标题过深",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-004",
+      "name": "围栏语言不在白名单",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-005",
+      "name": "标题含标点",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-006",
+      "name": "图片外链",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-007",
+      "name": "美元符公式",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-008",
+      "name": "围栏未闭合",
+      "severity": "error"
+    },
+    {
+      "id": "MDX-009",
+      "name": "缺语言标注",
+      "severity": "error"
+    },
+    {
+      "id": "NAV-001",
+      "name": "站内死链",
+      "severity": "error"
+    },
+    {
+      "id": "NAV-002",
+      "name": "锚点失效",
+      "severity": "error"
+    },
+    {
+      "id": "VAL-001",
+      "name": "未知规则 ID",
+      "severity": "error"
+    },
+    {
+      "id": "VAL-002",
+      "name": "实现与 catalog 漂移",
+      "severity": "error"
+    },
+    {
+      "id": "SRC-013",
+      "name": "PromQL 指标未在 metrics-api 登记",
+      "severity": "warn"
+    },
+    {
+      "id": "ARC-011",
+      "name": "页面未被本部分导言收录",
+      "severity": "warn"
+    },
+    {
+      "id": "SRC-014",
+      "name": "深挖页缺六要素要件",
+      "severity": "warn"
+    },
+    {
+      "id": "SRC-015",
+      "name": "CLI flag 不在命令白名单",
+      "severity": "warn"
+    }
+  ]
+}

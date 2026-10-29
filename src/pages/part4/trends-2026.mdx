@@ -18,6 +18,7 @@ sidebar_position: 4.14
 | SGLang | v0.5.x | RadixAttention 内核 + HiCache；RL rollout 生态；400k+ GPU 部署（公开口径） |
 | TensorRT-LLM | v1.2.x | NVIDIA 栈性能上限；NVFP4/FP8；Wide-EP；KV 压缩 |
 | **Dynamo** | v1.5.x（1.0 GA @ GTC 2026） | 编排层：PD 分离 + KV 感知路由 + 分层卸载；公开数据：16×B200 上 KV 感知路由 + 亲和 + 卸载带来最高 8× 用户数、TTFT −85% |
+| **Grove**（Dynamo 组件） | 2025-11 起开源 | K8s API：PodClique/PodCliqueScalingGroup/PodCliqueSet 三层层级，负责 gang 调度、拓扑感知放置、多级弹性与启动顺序；解决"PD 分离下 gang scheduling 绑死 P:D 比例"的问题 |
 | llm-d | v0.10.x | K8s 原生：分级前缀缓存 + 全局 KV 索引 + Wide-EP；公开数据：GPT-OSS on B200 PD 分离 tokens/s +70% |
 | TGI | **已归档** | 2025-12 维护模式，2026-03 仓库只读——新项目不要再选 |
 
@@ -59,6 +60,7 @@ sidebar_position: 4.14
 ## 7. 硬件与内核
 
 - Blackwell 代（B200/GB200/GB300 NVL72）成为大规模训练推理主力；NVFP4/MXFP4、CuTe DSL、TMA 普及；
+- **kernel DSL 分层成形**：CUTLASS/CuTe 仍是性能上限，Triton 是默认生产力工具，**TileLang**（Python tile DSL，编译到 CUDA/HIP）与 **ThunderKittens**（汇编级 tile 原语）在 DeepSeek 系与 Hopper/Blackwell 新算子上补位；**FlashInfer** 成为注意力/采样后端的常见默认（见[深挖 · CUTLASS / CuTe / Triton](/part2/cutlass-cute-triton-deep-dive)）；
 - ROCm 生态追赶（MI 系列的 serving、FP8 blockscale、稀疏注意力 kernel）；
 - 国产卡生态继续演进（适配测评为参照，见第 11 章开放问题）。
 
@@ -76,6 +78,7 @@ sidebar_position: 4.14
 
 | 章节 | 2026 更新 |
 |---|---|
+| 架构（第 1 篇） | DeepSeek-V4：CSA + HCA 取代 MLA；1M 上下文下 KV 仅为 V3.2 的 10% |
 | 引擎选型（第 18 篇） | TGI 归档；Dynamo/llm-d 进入候选 |
 | 投机解码（第 1.10 篇） | EAGLE-3 + 自适应宽度；先测 α 原则不变 |
 | 量化（第 6 篇） | NVFP4 生产化；组件级量化 |

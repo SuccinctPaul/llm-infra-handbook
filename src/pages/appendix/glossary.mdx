@@ -1,7 +1,7 @@
 ---
 title: 附录 A · 术语表
-description: 全书核心术语的中英对照与简明定义（推理、内存、架构、并行、kernel、平台、安全）。
-sidebar_position: 5.1
+description: 全书核心术语的中英对照与简明定义（推理、内存、架构、并行、kernel、平台、安全、交付与运营）。
+sidebar_position: 10.1
 ---
 
 # 附录 A · 术语表
@@ -39,6 +39,10 @@ sidebar_position: 5.1
 | Guardrail 模型 | 内容安全审核模型，本身是一类独立推理负载 |
 | Shadow 流量 | 真实流量的副本，推理结果丢弃不返回，用于新版本上线前的差异对比 |
 | Canary / 金丝雀 | 少量真实流量进新版本，观察指标后再扩大 |
+| DiT（Diffusion Transformer） | 用 Transformer 替代 U-Net 作为扩散模型主干；计算形态是固定步数的整图前向 |
+| VAE（变分自编码器） | 扩散模型的潜空间编解码器；把像素压到潜空间再解码回图，是每张图固定的两端开销 |
+| CFG（Classifier-Free Guidance） | 无分类器引导：同一步同时跑条件与非条件两支，按 guidance scale 外推；可批成 2× 计算 |
+| 去噪步数 / 步蒸馏 | 生成一张图的前向次数；步蒸馏把 30–50 步压到 1–8 步，是扩散服务最大的成本杠杆 |
 
 ## 引擎后端与特性
 
@@ -134,6 +138,10 @@ sidebar_position: 5.1
 | NIXL | NVIDIA 推理传输库（统一内存/存储传输 API） |
 | RDMA / RoCE / IB / eRDMA | 远程直接内存访问及其承载网络 |
 | GPUDirect RDMA / NVMe-oF | GPU 显存直连网卡 / 远程块存储协议 |
+| verbs | RDMA 的用户态编程接口（`ibv_*` 一族），绕过内核直接下发到网卡 |
+| MR（Memory Region） | 注册给网卡的内存区域；注册时 pin 住页并返回 `lkey/rkey`，是零拷贝的前提 |
+| QP / CQ | 队列对（发送/接收两条队列，承载一次连接）/ 完成队列（异步事件的回收口） |
+| PFC / ECN | 基于优先级的流控 / 显式拥塞通知；RoCE 无损网络的两个关键机制 |
 | All-to-all（dispatch/combine） | MoE 的 token 分发与回收通信 |
 | Ping-pong Pipeline | 微批在模块间往返以隐藏通信（MegaScale-Infer） |
 | Ring Attention / Ulysses | 环形传递 KV / all-to-all 重布 head 维度的两种上下文并行实现 |
@@ -147,9 +155,14 @@ sidebar_position: 5.1
 | GroupGEMM | 按专家分组的批量矩阵乘（MoE 核心算子） |
 | Fused Kernel | 融合算子（如 MatMul+RMSNorm+SiLU） |
 | Occupancy / Warp / Bank Conflict | GPU 占用率 / 32 线程组 / 共享内存冲突 |
-| CUDA Graph | 捕获并回放 GPU 算子序列，降低 launch 开销 |
 | CUTLASS / Triton | NVIDIA 矩阵乘模板库 / Python 算子 DSL |
-| TMA / Tensor Core | Hopper 异步拷贝 / 矩阵乘专用单元 |
+| CuTe Layout | CUTLASS 的布局代数：用 `(shape, stride)` 描述数据在寄存器/SMEM/显存中的排布，可嵌套与组合 |
+| Tiled MMA | 把 warp 级 MMA 指令按 tile 组合成 threadblock 级矩阵乘的抽象（`make_tiled_mma`） |
+| Copy Atom | 一次原子拷贝的粒度与线程映射（`Copy_Atom`）；与 MMA atom 共同决定 tile 内数据流 |
+| Warp Specialization | warp 分工：生产者 warp 负责搬运、消费者 warp 负责计算，用 mbarrier 同步 |
+| TMA / Tensor Core | Hopper 的张量内存加速器（异步整块拷贝，省寄存器与指令）/ 矩阵乘专用单元 |
+| `cp.async` | Ampere 引入的异步全局→共享内存拷贝指令；双缓冲流水线的基础 |
+| Split-KV / FlashDecoding | 把一个请求的 KV 沿序列维切给多个 SM 并行，再做两阶段归约；小 batch decode 的并行度来源 |
 
 ## 量化
 
@@ -157,9 +170,22 @@ sidebar_position: 5.1
 |---|---|
 | PTQ / QAT | 训练后量化 / 量化感知训练 |
 | GPTQ / AWQ / SmoothQuant / QuaRot | 主流 PTQ 方法 |
-| FP8（E4M3/E5M2）/ NVFP4 | 8 位 / 4 位浮点格式 |
+| FP8（E4M3/E5M2）/ NVFP4 | 8 位浮点 / 4 位浮点 + BlockScale 微缩放（Blackwell 的默认低精度） |
 | Per-tensor / Per-token / Per-group / Per-channel | 量化粒度 |
 | expert_dtype | MoE 中专家单独的精度字段（组件级量化趋势） |
+
+## 模型压缩：稀疏与蒸馏
+
+| 术语 | 定义 |
+|---|---|
+| 2:4 结构化稀疏 / V:N:M | 每 4 个连续权重只保留 2 个的硬件友好稀疏模式；稀疏 Tensor Core 靠它做到理论 2× |
+| BlockScale | 以小块（如 32 元素）为单位共享一个 scale 的微缩放，NVFP4 的动态范围来源 |
+| SparseGPT / Wanda | 免训练（或一次性）剪枝方法，用二阶信息或激活幅度决定剪哪些权重 |
+| 蒸馏（offline/online） | 用大模型（teacher）的输出训练小模型（student）；offline 先存 logits 再训，online 两者同时训练 |
+| Logits 蒸馏 | 只用 teacher 的概率分布（软标签）对齐 student，最便宜的蒸馏形态 |
+| token permute | MoE 前把 token 按路由结果重排到专家分组，配合 grouped GEMM 的算子 |
+| comm split | 把一次集合通信切成多段，让每段的传输与下一段计算重叠 |
+| 双流流水 | 用独立 CUDA stream 让通信与计算并行，稳态只暴露 max(T_comm, T_compute) |
 
 ## 平台与运维
 
@@ -172,7 +198,7 @@ sidebar_position: 5.1
 | StormService / LeaderWorkerSet | 多节点推理编排（AIBrix / K8s） |
 | Gang Scheduling | 同起同停的组调度（Volcano） |
 | vGPU / vNPU | GPU / NPU 虚拟化切分（HAMi） |
-| Overcommit / Oversubscribe | 超售 |
+| Overcommit | 超售（详见 GPU 共享与隔离节） |
 | SLO / Error Budget | 服务等级目标 / 错误预算 |
 | Session Affinity | 会话亲和路由（agentic 必需） |
 | Early Rejection | 预测式早拒绝（Mooncake） |
@@ -186,11 +212,9 @@ sidebar_position: 5.1
 | 形态异构 | 设备连编程模型都不一致的异构：通用 GPU / 专用加速器并存 |
 | 传输放大系数 | 线上实际搬运字节数 ÷ 逻辑 KV 字节数；>1 说明存在中转或格式转换 |
 | 盈亏平衡命中率 | 缓存写入成本与读取折扣相抵的命中率；低于它则缓存是净成本 |
-| Cascade Routing | 级联路由：按请求难度分配小/大模型，成本-质量的帕累托优化 |
 | Compressed FSM | 压缩有限状态机：把确定性 token 序列压缩为单步输出的约束解码优化 |
 | Constrained Decoding | 约束解码：每步用 FSM mask 非法 token，保证输出合语法 |
 | Drain / 优雅停机 | SIGTERM 后摘流量、等在途完成、断开空闲连接再退出 |
-| Idempotency Key | 幂等键：全链路透传的请求 ID，使重试与计量安全 |
 | RTO / RPO | 恢复时间目标 / 恢复点目标；推理服务通常 RPO=0 |
 | MTTR | 平均修复时间；故障库与 runbook 的直接优化目标 |
 | Chaos Engineering | 混沌工程：主动注入故障验证韧性（杀实例/网络分区/过载） |
@@ -205,7 +229,6 @@ sidebar_position: 5.1
 | Tenant Namespace（KV） | KV 缓存按租户隔离的键空间 |
 | SBOM | 软件物料清单（依赖与漏洞治理） |
 | Token Bucket | 令牌桶限流：按速率补充、允许有限突发 |
-| DRF | 主导资源公平（多资源下按份额分配） |
 | 自适应并发限制 | 反馈式调节并发上限（类似 TCP 拥塞控制），提升利用率 |
 | 背压 | 下游消费慢时向上游传导压力，缓冲有界 |
 | 静默劣化 | 不报错、不崩溃、性能可能还变好，但输出质量悄悄下降 |
@@ -220,7 +243,7 @@ sidebar_position: 5.1
 | MPS | 多进程共享同一个 GPU 上下文；显存不隔离，上下文切换开销低 |
 | `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` | 限制 MPS client 的算力份额（%） |
 | 故障域 | 一个租户的故障能影响到哪些其他租户；决定隔离强度的下限 |
-| 超售（Oversubscribe） | 按统计口径出售超过物理容量的服务（软隔离下风险更高） |
+| 超售（Overcommit / Oversubscribe） | 按统计口径出售超过物理容量的服务（软隔离下风险更高） |
 
 ## 计量与计费
 
@@ -228,7 +251,7 @@ sidebar_position: 5.1
 |---|---|
 | 成本账 / 计量账 | 前者是平台资源开支，后者是客户应收；交汇点是缓存命中率与 goodput |
 | 三价 | 普通输入 / 缓存命中输入 / 输出，三种 token 分别计价 |
-| 幂等键 | 用于去重的请求唯一标识；计量事件以它 upsert 而非 insert |
+| 幂等键（Idempotency Key） | 全链路透传的请求唯一标识；使重试与计量安全，计量事件以它 upsert 而非 insert |
 | Fail-open / Fail-closed | 审核服务不可用时放行 / 拒绝 |
 | 级联审核 | 便宜模型先审、置信度不足再升级到强模型的审核策略 |
 | 升级率 | 级联中被送到第二级复核的请求比例，决定级联的经济性 |
@@ -294,7 +317,7 @@ sidebar_position: 5.1
 | MTTD / MTTA / MTTR | 检测 / 响应 / 恢复时间；值班体系的核心度量 |
 | 声明式管理面 | 提交期望状态由平台调和；幂等、可 diff、可回滚 |
 | Dry-run | 变更预览：返回将产生的变更清单而不执行 |
-| Cascade Routing | 按请求难度级联到不同规格模型的成本-质量优化 |
+| Cascade Routing | 按请求难度级联到不同规格模型的成本-质量优化（帕累托前沿） |
 | Encoder Cache | ViT 等编码器输出的跨实例缓存；EPD 三分离的收益来源 |
 | cached_tokens 计价 | 前缀命中 token 的折扣定价；2026 年云厂商标配 |
 
@@ -310,7 +333,6 @@ sidebar_position: 5.1
 | expandable_segments | PyTorch 分配器的抗碎片模式 |
 | X-Accel-Buffering | 代理缓冲开关；流式响应必须设为 no |
 | 增量解码器 | 处理 token→bytes 的 UTF-8 边界，暂存不完整字符的组件 |
-| Drain（排水） | 优雅停机时等待在途请求完成的阶段 |
 | 尾部采样 | 只保留慢请求/错误的 trace 采样策略（保问题不丢） |
 | 基数（Cardinality） | label 唯一组合数；高基数会打爆 TSDB |
 | 数据分级（L1–L3） | 敏感/可脱敏/公开的数据分级；决定端侧还是云端处理 |
@@ -321,6 +343,38 @@ sidebar_position: 5.1
 | 能力模型（L1–L5） | 推理工程师的五级成长阶梯：集成→运维→性能→架构→专家 |
 | 机架级系统 | NVL72 类 72 GPU 统一域；调度单位从"节点"变"机架" |
 | 自调优推理 | 按流量画像自动搜索参数并按 regime 切换的系统能力 |
+
+## 交付与运营
+
+服务商篇与部署工程篇的商务与施工术语。技术词在上方各节，这里只收"接单以后才会遇到"的词。
+
+| 术语 | 定义 |
+|---|---|
+| 气隙（Air Gap） | 与外部网络物理隔离的环境；交付时必须走离线物料通道，所有"下载一下"的思路在此失效 |
+| 信创 | 信息技术应用创新：国产 CPU / 操作系统 / 数据库 / 中间件的替代体系，政企私有化的硬门槛 |
+| 等保 | 网络安全等级保护制度（2.0 分五级）；三级是政企私有化平台的常见门槛 |
+| 备案 | 算法备案 / 生成式 AI 服务备案；对外提供生成式服务的法定前置条件 |
+| LDAP / AD | 企业目录服务；私有化平台的账号源与单点登录对接对象 |
+| SOW（Statement of Work） | 工作说明书：范围、交付物、验收标准的合同附件，是防范围蔓延的主武器 |
+| DPA（Data Processing Agreement） | 数据处理协议：界定双方对个人数据与训练数据的处理责任 |
+| SLA（Service Level Agreement） | 服务等级协议：可用性口径、响应时限与违约责任；排除项比承诺项更重要 |
+| QBR（Quarterly Business Review） | 季度业务回顾：代运营续约、扩容与问题清单的固定动作 |
+| GitOps | 以 Git 仓库为唯一事实来源的声明式交付；服务商多客户防漂移的核心手段 |
+| 漂移（Drift） | 集群实际状态与 Git 声明不一致；多客户运营的头号风险，用对账巡检发现 |
+| LTV / CAC | 客户生命周期价值 / 获客成本；代运营模式的单位经济模型 |
+| 人天 | 服务商计价与工时估算的基本单位；报价与毛利的原子量 |
+| POC / 试点 | 概念验证 / 小范围生产试用；私有化交付的两个前置门禁，都需出口准则 |
+| UAT | 用户验收测试；交付签字前的最后一道关，必须由客户方执行 |
+| 四域验收 | 功能 / 性能 / 安全 / 业务四个域的验收测试方案，是交付签字的依据 |
+| 出口准则 | 阶段完成的判定条件；没有出口准则的阶段会无限蔓延 |
+| 变更窗口 | 允许执行变更的时间段；生产变更纪律的核心，窗口外只准紧急变更 |
+| 知识转移 | 把运维能力正式交给客户团队的过程；代运营退出或降级的前提 |
+| RMA | 硬件返厂维修；GPU 备件流转按七步流程走，避免"换下来的卡去哪了"说不清 |
+| 备件周转率 | 备件库存支撑故障恢复的能力指标；过低拖长 MTTR，过高占用资金 |
+| CANN | 昇腾的异构计算架构（驱动 + 固件 + toolkit + 集合通信）；版本必须与驱动、torch_npu 严格配套 |
+| 算子缺口 | 国产卡上某算子无硬件实现，表现为报错、静默回退 CPU 或输出乱码；交付前必须逐项验 |
+| 精度对齐 | 国产卡与基线环境对同一输入的输出逐条比对；信创项目的独立验收项 |
+| 环境指纹 | 卡型 / 驱动 / 固件 / CANN / OS / 内核 / glibc 的版本快照；现场诊断与复盘的起点 |
 
 ## 开源项目速查
 

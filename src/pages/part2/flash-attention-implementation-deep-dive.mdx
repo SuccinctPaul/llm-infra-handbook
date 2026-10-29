@@ -1,0 +1,308 @@
+---
+title: 深挖 · FlashAttention 实现与调优
+description: 用 Triton 写出 FA2 前向与 split-KV decode：分块、online softmax、因果掩码、paged KV 与 GQA 的地址映射，数值对齐方法与 4k/16k 序列的性能验收线。
+sidebar_position: 2.28
+---
+
+# 深挖：FlashAttention 实现与调优
+
+> 目标读者：知道 FA “省显存、减访存”，但没有亲手实现过 online softmax 与 split-KV 的工程师。
+>
+> 版本快照：Triton 3.x、PyTorch 2.x、CUDA 12.x。Triton API 与 FlashAttention 版本变化较快，以官方文档为准。
+
+## 0. 先把问题写清楚
+
+标准注意力：
+
+```text
+S = Q × Kᵀ / sqrt(d)     形状 L×L
+P = softmax(S)
+O = P × V
+```
+
+朴素实现要把 `S` 与 `P` 物化到 HBM，显存 O(L²)，访存 4 趟。FA 的两条改动：
+
+```text
+1) 分块：Q/K/V 切成 tile，S 只在 SRAM/寄存器里存在
+2) online softmax：流式更新 running max 与 running sum，单遍扫描
+```
+
+本篇不重复“为什么快”，只回答“怎么写出来、怎么证明它对、怎么证明它快”。
+
+## 1. FA2 前向：算法与数据流
+
+### 1.1 online softmax 的三个递推
+
+```text
+对新块 S_i：
+  m_new = max(m_old, rowmax(S_i))
+  l_new = exp(m_old − m_new) · l_old + rowsum(exp(S_i − m_new))
+  O_new = exp(m_old − m_new) · O_old + exp(S_i − m_new) · (P_i × V_i)
+```
+
+`exp(m_old − m_new)` 是“老结果的重缩放系数”。没有它，最大值一变，之前累加的输出就全错。
+
+### 1.2 FA2 的循环顺序
+
+```text
+外层：Q tile（每个 CTA 负责 BM 行）
+内层：K/V tile（沿序列维扫描）
+  → 算 QKᵀ、mask、online softmax、累加 P×V
+```
+
+FA1 把 K/V 放外层、Q 放内层，导致每个 K/V tile 要被所有 Q tile 重读；FA2 反过来，减少非 GEMM 的通信与重读。
+
+### 1.3 一个 CTA 的资源账
+
+```text
+Q tile: BM × d × 2B
+K tile: BN × d × 2B
+V tile: BN × d × 2B
+acc:    BM × d × 4B（FP32 累加）
+```
+
+BM=128、BN=64、d=128、BF16：
+
+```text
+Q 32KB + K 16KB + V 16KB + acc 64KB ≈ 128KB
+```
+
+这已经接近一个 SM 的 SMEM 上限，所以 `BM/BN/d` 三者不能同时拉大。FA2 在 d=128 时常用 BM=128、BN=64 或 128。
+
+## 2. Triton 前向实现
+
+### 2.1 完整 kernel（简化版，单头、连续 KV）
+
+```python
+import torch, triton, triton.language as tl
+
+@triton.jit
+def _attn_fwd(Q, K, V, Out,
+              stride_qm, stride_qk,
+              stride_kn, stride_kk,
+              stride_vn, stride_vk,
+              stride_om, stride_ok,
+              N_CTX, sm_scale,
+              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+              HEAD_DIM: tl.constexpr):
+    start_m = tl.program_id(0)
+    off_h = tl.program_id(1)
+
+    q_offset = off_h * stride_qm * 0   # 多头时改成 off_h * stride_qh
+    Q_blk = tl.make_block_ptr(
+        base=Q + q_offset, shape=(N_CTX, HEAD_DIM),
+        strides=(stride_qm, stride_qk),
+        offsets=(start_m * BLOCK_M, 0),
+        block_shape=(BLOCK_M, HEAD_DIM), order=(1, 0))
+    K_blk = tl.make_block_ptr(
+        base=K + q_offset, shape=(N_CTX, HEAD_DIM),
+        strides=(stride_kn, stride_kk),
+        offsets=(0, 0), block_shape=(BLOCK_N, HEAD_DIM), order=(1, 0))
+    V_blk = tl.make_block_ptr(
+        base=V + q_offset, shape=(N_CTX, HEAD_DIM),
+        strides=(stride_vn, stride_vk),
+        offsets=(0, 0), block_shape=(BLOCK_N, HEAD_DIM), order=(1, 0))
+
+    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+
+    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+
+    q = tl.load(Q_blk)
+    q = (q * sm_scale).to(tl.float16)
+
+    # 因果掩码：只扫到当前 Q 块的右边界
+    for start_n in range(0, (start_m + 1) * BLOCK_M, BLOCK_N):
+        k = tl.load(K_blk)
+        qk = tl.dot(q, tl.trans(k))
+
+        causal = offs_m[:, None] >= (start_n + offs_n)[None, :]
+        qk = tl.where(causal, qk, float("-inf"))
+
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+
+        v = tl.load(V_blk)
+        acc += tl.dot(p.to(tl.float16), v)
+
+        m_i = m_new
+        K_blk = tl.advance(K_blk, (BLOCK_N, 0))
+        V_blk = tl.advance(V_blk, (BLOCK_N, 0))
+
+    acc = acc / l_i[:, None]
+    O_blk = tl.make_block_ptr(
+        base=Out + q_offset, shape=(N_CTX, HEAD_DIM),
+        strides=(stride_om, stride_ok),
+        offsets=(start_m * BLOCK_M, 0),
+        block_shape=(BLOCK_M, HEAD_DIM), order=(1, 0))
+    tl.store(O_blk, acc.to(tl.float16))
+```
+
+启动：
+
+```python
+grid = (triton.cdiv(N_CTX, BLOCK_M), batch * heads)
+_attn_fwd[grid](q, k, v, out, q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+                v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+                N_CTX, 1.0 / (HEAD_DIM ** 0.5),
+                BLOCK_M=128, BLOCK_N=64, HEAD_DIM=HEAD_DIM)
+```
+
+### 2.2 与 PyTorch 对齐
+
+```python
+ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+```
+
+BF16 的 `atol=1e-2` 是常见口径；FP16 可以收紧到 `1e-3`。**先对齐再测性能**，否则快也没有意义。
+
+### 2.3 常见数值差异的来源
+
+| 来源 | 现象 | 处理 |
+|---|---|---|
+| `-inf` 参与 `exp` | 出现 NaN | 用 `tl.where` 把 mask 后的值设为 `-inf`，并保证 `m_new` 不是 `-inf` |
+| scale 放在 `qk` 上 | 溢出/精度差 | 先缩放 `q`，再 `tl.dot` |
+| FP16 累加 | 长序列误差累积 | `acc` 用 FP32，`p` 转 FP16 再乘 V |
+| 因果掩码边界 | 最后一块多算/少算 | 用全局 `offs_m` 与 `start_n + offs_n` 比较 |
+| `HEAD_DIM` 非 16 倍数 | 编译失败或性能差 | padding 到 16/32/64/128 的倍数 |
+
+## 3. split-KV decode
+
+### 3.1 为什么 decode 要 split
+
+decode 时 `Q` 只有 1 行（或很小），`K/V` 有 L 行。标准 FA 的并行度只有 `batch × heads`，L 很长时每个 CTA 要串行扫完整条 KV，延迟高。
+
+split-KV 把 KV 切成 `S` 段：
+
+```text
+CTA(s, h) 负责第 s 段 KV：
+  算出局部 m_s、l_s、acc_s
+第二段 kernel：
+  O = Σ_s exp(m_s − m_global) · acc_s / Σ_s exp(m_s − m_global) · l_s
+```
+
+### 3.2 两阶段实现
+
+```python
+# 第一阶段：每个 split 写 partial
+partial_acc: [num_splits, batch, heads, HEAD_DIM]  # FP32
+partial_m:   [num_splits, batch, heads]
+partial_l:   [num_splits, batch, heads]
+
+# 第二阶段：归约
+m_global = max(partial_m, dim=0)
+w_s = exp(partial_m - m_global)
+O = sum(w_s[..., None] * partial_acc, dim=0) / sum(w_s * partial_l, dim=0)
+```
+
+Triton 里可以用一个 `@triton.jit` 的 reduce kernel，或者用 `torch.sum` 做第二阶段（先跑通，再优化）。生产实现通常把两阶段都放进 GPU，避免主机同步。
+
+### 3.3 split 数怎么选
+
+```text
+num_splits ≈ ceil(L / (BLOCK_N × target_blocks_per_split))
+```
+
+约束：
+
+- split 太多 → 第二阶段归约的读写变多，反而慢。
+- split 太少 → 单个 CTA 串行太长，SM 空转。
+- batch 大时，`batch × heads` 已经够并行，不需要再 split。
+
+经验：batch=1、L≥8k 时收益最大；batch≥32 时先测基线，别默认开。
+
+## 4. paged KV 与 GQA
+
+### 4.1 paged KV 的地址
+
+引擎里的 KV 不是连续张量，而是“逻辑块 → 物理块”的映射：
+
+```text
+block_table[seq_id, logical_block] = physical_block_id
+物理地址 = physical_block_id × block_size × HEAD_DIM
+```
+
+Triton 里不能用 `make_block_ptr` 直接跨块，需要手动 gather：
+
+```python
+for blk in range(start_block, end_block):
+    phys = tl.load(block_table_ptr + seq_id * max_blocks + blk)
+    offs = phys * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    k = tl.load(K_ptr + offs[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :])
+    # 同样加载 v，再做 qk / softmax / acc
+```
+
+代价是地址计算从“线性 advance”变成“每块一次 gather”。**paged KV 的 kernel 通常比连续 KV 慢 5–15%**，这是分页管理的成本，不是实现错误。
+
+### 4.2 GQA 的头映射
+
+```text
+q_head ∈ [0, num_q_heads)
+kv_head = q_head // group_size
+group_size = num_q_heads / num_kv_heads
+```
+
+在 kernel 里，`Q` 用 `q_head` 的偏移，`K/V` 用 `kv_head` 的偏移。**最常见的 bug 是两者用了同一个 head 偏移**，结果不报错但数值全错。
+
+## 5. 性能对照
+
+下表是 A100 80GB、BF16、连续 KV 的示例量级，**只用于展示趋势**；验收以本机 SDPA 为分母。
+
+| 场景 | baseline | FA2 Triton | 相对 |
+|---|---|---|---|
+| prefill L=4k, batch=8 | SDPA | 0.8–1.2× | 接近或略快 |
+| prefill L=16k, batch=8 | SDPA | 1.0–1.5× | 长序列收益更大 |
+| decode L=8k, batch=1 | 标准 attention | split-KV 1.5–3× | 并行度补足 |
+| decode L=8k, batch=64 | 标准 attention | split-KV 0.9–1.2× | batch 已够并行，收益消失 |
+
+报告里必须写：序列长度、batch、head 数、head_dim、dtype、卡型、Triton 版本、是否 causal、是否 paged。少一个，数字就不可比。
+
+**验证手段**：先用 `torch.testing.assert_close` 对齐 SDPA（BF16 口径 atol=rtol=1e-2），再用 CUDA Event 复测单 kernel 时间；完整脚本与验收命令见[实验 14 · FlashAttention 与 FlashDecoding](/labs/flash-attention-lab)。
+
+## 6. 调优顺序
+
+```text
+1) 数值对齐（atol/rtol）
+2) 单 kernel 时间（CUDA Event / do_bench）
+3) ncu 看瓶颈：Tensor Core 利用率、SMEM 带宽、occupancy
+4) 调 BLOCK_M/BLOCK_N/num_warps/num_stages
+5) 再考虑 split-KV、paged、GQA 的特化
+```
+
+不要一上来就调 `num_warps`。先确认你是算力受限、SMEM 受限还是并行度不足；三者对应的改法不同。
+
+## 7. 陷阱与边界
+
+| 陷阱 | 表现 | 根因 |
+|---|---|---|
+| mask 用 `-1e9` 而不是 `-inf` | 长序列结果偏差 | `exp(-1e9)` 仍可能非零；用 `-inf` |
+| `m_i` 初值为 0 | 第一块结果错 | 初值必须是 `-inf` |
+| `l_i` 为 0 时除 | NaN | 空序列或全 mask；加保护 |
+| split-KV 第二阶段用 FP16 | 归约误差大 | partial 用 FP32 |
+| paged block size 与 kernel 假设不一致 | 越界/错位 | 从引擎配置读 block_size，不要写死 |
+| GQA 头偏移错 | 结果全错但不报错 | `q_head` 与 `kv_head` 分开算 |
+| 只测 prefill | decode 没改善 | 两个阶段分别测，分别验收 |
+
+## 小结
+
+- FA 的核心是 online softmax 的三个递推；写对它，数值就对了。
+- FA2 的循环顺序是 Q 外层、KV 内层；资源账决定 BM/BN/d 的组合。
+- decode 的并行度不足时用 split-KV，两阶段归约的 partial 必须用 FP32。
+- paged KV 用 gather 代替线性 advance，性能会掉 5–15%，这是分页的成本。
+- 先对齐 SDPA，再测性能；4k prefill 不超过 1.2×、batch=1/8k decode 达到 1.5× 是可复现的起点。
+
+## 参考资料
+
+- [FlashAttention-2 论文](https://arxiv.org/abs/2307.08691)｜Dao，FA2 的工作划分与并行策略
+- [FlashAttention-3 论文](https://arxiv.org/abs/2407.08608)｜Shah et al.，Hopper 上的异步与 FP8
+- [FlashAttention GitHub](https://github.com/Dao-AILab/flash-attention)｜官方实现与版本说明
+- [Triton Fused Attention Tutorial](https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html)｜Triton 官方，前向与反向的参考实现
+- [PyTorch SDPA 文档](https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)｜PyTorch，数值对齐的基线
+- [PagedAttention 论文](https://arxiv.org/abs/2309.06180)｜Kwon et al.，分页 KV 的原始设计

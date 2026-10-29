@@ -1,0 +1,169 @@
+---
+title: 延伸 · VLM 推理服务：视觉 token 的成本与部署
+description: 视觉语言模型的推理账本：视觉 token 是容量的第一变量，encoder 的三种部署形态，多模态缓存的 L1/L2/L3 分层，以及和纯文本 LLM 在 KV 池、显存峰值、计费口径上的三处差异。
+sidebar_position: 2.31
+---
+
+# 延伸：VLM 推理服务——视觉 token 的成本与部署
+
+> 多模态服务不是「LLM 加个图片输入」。视觉编码有自己的一段前向开销，视觉 token 会成倍拉长 KV，容量账必须和纯文本分开算。
+>
+> 版本快照：vLLM / SGLang 的多模态支持、Qwen-VL 类的视觉 token 合并策略随版本变化，**以官方文档为准**。
+>
+> **口径**：本页所有耗时与成本都是「给定假设的估算示例」，不是实测值；套用到生产前必须用本机 benchmark 替换参数（SRC-011）。
+
+## 功能概述
+
+- 解决什么问题：把 VLM 的推理成本拆成可核算的几段，避免用纯文本 LLM 的口径去估多模态容量。
+- 目标读者：要部署图文理解服务的推理工程师，或要回答「一张图到底吃掉多少显存/多少 KV」的容量规划者。
+- 读完能做什么：算出一张图对应的视觉 token 数、其带来的额外 KV 与显存下界，并判断瓶颈在 encoder、prefill 还是 decode。
+
+## 核心内容
+
+### 1. VLM 的三段账本
+
+一次图文请求可以拆成三段，瓶颈各不相同：
+
+| 段 | 计算形态 | 主要瓶颈 | 与文本 LLM 的差异 |
+|---|---|---|---|
+| Vision encoder | ViT 类，一次前向 | 算力 + 显存峰值 | 文本没有这一段 |
+| Projector / merger | 小矩阵乘 / 拼接 | 可忽略 | 把视觉 token 映射到词嵌入空间 |
+| LLM prefill + decode | 与文本相同 | prefill 算力、decode 带宽 | 上下文被视觉 token 拉长 |
+
+**视觉 token 是容量的第一变量**。一张图切多少 patch、是否做 token merge，直接决定 KV 长度与 prefill 计算量。理解这段账，关键是把「图像像素」翻译成「LLM 认识的 token」。
+
+### 2. 视觉 token 的账本
+
+视觉编码器把图像切成 patch，每个 patch 变成一个（或合并后的几个）视觉 token：
+
+```text
+原始 patch 数 = ceil(H / patch) × ceil(W / patch)
+合并后 token = 原始 patch 数 / merge_factor²（若做 2D merge）
+
+例：1024×1024、patch=14 → 73×73 ≈ 5329 patch
+    2D merge（merge=2）→ 5329 / 4 ≈ 1332 token
+```
+
+这 1300 多个 token 会像文本一样进入 KV Cache，并且在 decode 阶段被反复读取。**一张普通分辨率的图约等于一千多到几千 token 的上下文成本**——这是 VLM 容量估算的起点，任何按「用户文字 prompt」估容量的模型都会严重低估。
+
+多图和视频是这块账的放大器：
+
+| 输入类型 | 视觉 token 估算 | 后果 |
+|---|---|---|
+| 单图 1024² | ~1300 token（merge=2） | 等于千字级上下文 |
+| 四图附图 | 4×，且拼接后可能更密 | KV 池瞬间吃紧 |
+| 视频（多帧） | 帧数 × 单帧 token，常按 time 维度再合并 | 是 VLM 最贵的输入形态 |
+
+工程经验法则：**先确定单张图/单帧在你的模型下的 patch 与 merge 参数，再乘输入数量**；不要用「大概一千 token」这种拍脑袋的常数去算多图/视频。
+
+### 3. Vision encoder 的部署形态
+
+三种常见做法，选哪种取决于图文比例与 encoder 是否为瓶颈：
+
+| 形态 | 做法 | 适用 | 代价 |
+|---|---|---|---|
+| 同卡串行 | encoder 与 LLM 同卡，先编码再 prefill | 图文混合、QPS 低 | encoder 峰值显存与 LLM 抢 |
+| Encoder 池 | 独立 encoder 服务，输出 embedding | 图像多、文本少 | 一次网络传输 + 池化调度 |
+| EPD 三分离 | Encoder / Prefill / Decode 各自扩缩 | 大规模多模态 | 运维复杂度最高 |
+
+工程判断与 PD 分离一致：**分离的收益来自「独立扩缩」，不是「架构更先进」**。当图像占比高、encoder 成为瓶颈时，才把 encoder 拆成独立池；否则同卡串行更省。EPD 三分离是 VLM 版本的 PD 分离——把「视觉编码」这个与 decode 无关的阶段单独列为可扩缩单元。
+
+### 4. 多模态缓存
+
+VLM 的缓存有三个层次，命中任何一层都能省掉它前面的所有计算：
+
+```text
+L1 原图/预处理缓存：同一张图重复请求 → 复用像素张量与预处理结果
+L2 vision embedding 缓存：同一张图 + 同一 encoder → 复用 embedding
+L3 前缀缓存：同一张图 + 同一 system prompt → 复用整段 KV
+```
+
+三层的关键区别在于**命中条件与命中率**：
+
+| 层 | 缓存键 | 命中条件 | 典型命中率 |
+|---|---|---|---|
+| L1 | 图像内容哈希 | 完全相同的图 | 低（用户图千差万别） |
+| L2 | hash(image) + encoder 版本 | 同图同版本模型 | 中（重复提问同一张图） |
+| L3 | hash(image) + 前缀 | 同图同前缀的整段对话 | 较低 |
+
+L2 是最容易被忽略的一层：embedding 只与图和 encoder 有关，与后续对话无关，命中率通常远高于 L3。**做多模态服务时，先上 L2，再谈前缀缓存**。缓存键要包含 encoder 版本与 patch/merge 配置，否则模型升级会导致脏命中。
+
+### 5. 容量与成本口径
+
+VLM 与纯文本 LLM 的容量账有三处不能直接套：
+
+| 项 | 纯文本 | VLM | 后果 |
+|---|---|---|---|
+| 上下文长度 | 用户 prompt | prompt + 视觉 token | KV 池更早耗尽 |
+| 显存峰值 | 激活 + KV | 再加 encoder 激活 | 同卡串行要留更多余量 |
+| 计费单位 | 输入/输出 token | 图像按张或按视觉 token | 成本模型不同 |
+
+KV 池账本的一个可复算示例：
+
+```text
+假设：1000 并发请求，每请求 1 张图（1300 视觉 token）+ 500 文本 token，
+      总 token 1800，KV dtype BF16（2B/元素），GQA 后每 token 每层 KV 字节数为 k。
+
+单请求 KV ≈ 层数 × k × 1800 token
+总量 ≈ 单请求 KV × 1000 并发
+
+结论：视觉 token 直接进 KV 池，把纯文本的池需求扩大 2–4 倍是常态。
+```
+
+> 具体数字取决于层数、GQA 头数与 dtype，此处只给方法；套用前填入本模型实际参数（SRC-011）。
+
+### 6. 具体模型部署要点（Qwen-VL 类为例）
+
+不同 VLM 的差异集中在「视觉 token 怎么算、KV 怎么存」，部署前先看清这几个开关（参数名以官方文档为准）：
+
+```text
+1. 动态分辨率：高分辨率图 → 更多 patch → 更多 token，设太高会 OOM
+2. patch 大小与 merge 比例：直接决定单图 token 数
+3. max pixels / min pixels：限制输入分辨率的上下界
+4. 视频帧采样与 time merge：视频输入的两级压缩
+```
+
+配置与命令参考：
+
+```bash
+# 多模态服务：确认视觉 token 上限与 encoder 配置（参数名以官方文档为准）
+vllm serve <vlm_model> \
+  --max-model-len 8192 \
+  --limit-mm-per-prompt image=4 \
+  --max-num-seqs 256
+```
+
+应看到：启动日志打印视觉 token 上限、encoder 显存占用，以及单请求的图像数上限。
+
+若不符合：VLM OOM → 降 `--limit-mm-per-prompt` 或减 `--max-model-len`，或降低输入分辨率上限；encoder 成为瓶颈 → 考虑 Encoder 池形态。
+
+### 7. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| 用文本 token 估容量 | KV 池提前耗尽 | 漏算视觉 token；先算单图 token 再乘数量 |
+| 忽略 encoder 峰值显存 | 同卡串行 OOM | encoder 激活与 LLM 抢显存；留足余量或拆池 |
+| 缓存键不带版本 | 模型升级后脏命中 | 缓存键加 encoder 版本 + patch/merge 配置 |
+| 视觉 token 只算文本计费 | 成本模型失真 | 视觉 token 与文本 token 分开计，或按张计 |
+| 视频帧无 time merge | KV 与 prefill 爆炸 | 视频必须做帧采样 + time 维度合并 |
+
+### 8. 与扩散模型的分工
+
+本页只管「视觉理解」（图 → token → 文本输出）。图像/视频的**生成**（去噪、CFG、VAE 解码）是另一种完全不同的成本结构，见 [深挖 · 图像与视频扩散模型推理](/part2/diffusion-serving-deep-dive)。
+
+## 小结
+
+- VLM 的成本 = encoder 前向 + 视觉 token 带来的额外 KV + LLM 解码；一张图约等于一千多到几千 token 的上下文。
+- 视觉 token 数由 patch 大小与 merge 比例决定，是容量估算的第一变量；多图/视频会成倍放大。
+- 图像占比高时把 encoder 拆成独立池（或 EPD 三分离）；否则同卡串行更省。
+- 多模态缓存先上 embedding 层（L2），它的命中率通常高于前缀缓存；缓存键要带模型版本。
+- 容量账有三处不能套文本口径：上下文长度、显存峰值、计费单位。
+
+## 参考资料
+
+- [vLLM 多模态输入文档](https://docs.vllm.ai/en/latest/features/multimodal_inputs.html)｜vLLM，多模态输入的官方口径
+- [SGLang 多模态支持](https://docs.sglang.ai/)｜SGLang，视觉 token 与 encoder 服务形态
+- [Qwen2-VL 技术报告](https://arxiv.org/abs/2409.12191)｜视觉 patch 与 merge 的原始口径
+- [多模态 Kernel 与预处理](/part2/multimodal-kernels)｜本书内链，视觉编码的 kernel 层实现
+- [多模态推理服务](/part3/multimodal-serving)｜本书内链，平台层的多模态编排
+- [深挖 · 图像与视频扩散模型推理](/part2/diffusion-serving-deep-dive)｜本书内链，生成侧的另一种成本结构

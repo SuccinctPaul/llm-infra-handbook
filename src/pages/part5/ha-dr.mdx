@@ -1,7 +1,7 @@
 ---
 title: 5.6 高可用、多活与容灾设计
 description: 自建机房 MaaS 的可靠性工程：故障模型五级与 RTO/RPO、三层 HA 设计、同城双活与异地多活、备份策略、高并发三板斧（限流/排队/降级）与混沌演练。
-sidebar_position: 5.7
+sidebar_position: 5.6
 ---
 
 # 5.6 高可用、多活与容灾设计
@@ -65,6 +65,27 @@ spec:
 3. **PDB `minAvailable: 75%`**：保证发布/维护期间始终有服务能力，配合 [model-release-canary](/part4/model-release-canary) 的灰度发布使用。
 
 **重试语义必须幂等**：客户端重试要在网关上做（带 trace_id + 指数退避 + 抖动），不要在引擎层做——引擎重试会把压力回灌给已经过载的系统（[reliability-and-failover](/part3/reliability-and-failover) 有完整规范）。
+
+### 裸机 / systemd 部署的对应物
+
+不在 K8s 里跑（裸机 + systemd 是不少客户的既有形态）时，上面三个决策各有对应设置，缺一个就复现"K8s 里没问题、裸机上断流"：
+
+```text
+# /etc/systemd/system/vllm.service
+[Service]
+# 1) 对应 terminationGracePeriodSeconds：默认 90s 对 LLM 不够，
+#    SIGTERM 后等这么久才 SIGKILL。设成 ≥ 最长生成时间 + 余量（与 preStop sleep 对齐）
+TimeoutStopSec=150
+# 2) 对应 readiness 摘流量：停机前先从 LB/网关摘掉自己
+ExecStop=/usr/local/bin/deregister-from-lb.sh
+# 3) 重启有界：反复崩溃不要无限重启（K8s 的 CrashLoopBackOff 在这里要自己造）
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+```
+
+对应关系：`TimeoutStopSec` ↔ `terminationGracePeriodSeconds`，`ExecStop`  deregister ↔ readiness 转失败摘流量，`StartLimitBurst` ↔ K8s 的退避重启。**裸机交付时把这张表写进运维手册**——客户自己的运维团队只会按 K8s 的经验问"PDB 在哪"。
 
 ## 第二层：同城双活
 
@@ -147,6 +168,8 @@ rate_limits:
 | 机房级 | 权重切流（模拟） | GSLB 切换时间、缓存重建曲线 |
 
 每条演练记录"检测时间 → 动作时间 → 恢复时间"，沉淀为容灾能力基线——**这套数字就是给业务方的 SLA 承诺依据**（[slo-design](/part3/slo-design)）。
+
+**客户机房的演练另有约束**（授权/边界/可回退）：代运营场景的季度演练纪律见 [6.5 代运营日常 SOP](/delivery/managed-ops-runbook)。
 
 ## 常见问题
 

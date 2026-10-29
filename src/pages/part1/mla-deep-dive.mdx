@@ -61,21 +61,112 @@ score = q^T · (W_UKA · c_t)      ← q 与潜向量直接交互，无需重构
 ## 4. 显存与并发
 
 ```text
-每 token 每层 KV 字节（近似，FP16）：
-  MHA（Llama-3 405B 级）：128+ B
-  GQA（Llama-3 8B 级）：约 64 B 量级
-  MLA（DeepSeek-V3 级）：约 8.5 B 量级（公开数据，实际以技术报告为准）
+每层 KV 字节 = KV 头数 × 头维度 × 2（K、V 各一份）× 每元素字节（FP16 = 2 B）
+
+MHA（h_kv = h_q = 128，d_h = 128）   = 128 × 128 × 4 B      = 64 KiB / token / 层
+GQA（h_kv = 8，d_h = 128）           =   8 × 128 × 4 B      =  4 KiB / token / 层
+MLA（d_c = 512，d_R = 64，无 2×）    =     576   × 2 B      = 1152 B / token / 层
+                                                            ≈ 1.125 KiB
+
+折算到整模型（每 token，FP16）：
+  Llama-3.1-8B   （32 层 × 4 KiB）      = 128 KiB
+  Llama-3.1-70B  （80 层 × 4 KiB）      = 320 KiB
+  DeepSeek-V3    （61 层 × 1.125 KiB）  ≈ 68.6 KiB（= 70.3 KB）
 ```
 
-后果：同显存下 MLA 的**并发上限高出一个量级**——DeepSeek 服务高并发的核心架构红利之一。
+口径说明：`2` 这个因子**只对 K/V 分离的架构成立**；MLA 缓存的是同一份潜向量 `c_t` 加一路解耦 RoPE，因此没有 `2×`——这是它省显存的结构性原因，也是"MLA 约等于 GQA 的 1/4"这一常见说法的来源（320 KiB ÷ 68.6 KiB ≈ 4.7）。
 
-## 5. 质量与硬件的平衡
+后果：同显存下 MLA 的**并发上限约为同等参数规模的 GQA 模型（如 Llama-3.1-70B）的 4–5 倍**；若对比 KV 头数不缩减的 MHA 布局，差距在一个数量级以上——这是 DeepSeek 服务高并发的核心架构红利之一。但要打个前提：**这份红利要先能把 KV 切开才兑现**（第 5 节）。
+
+> 一个直接推论：**MLA 模型不能照抄 GQA 的并行策略**——但理由不是"KV 小"，而是「这份 KV 没有头可以切」。下面把它算清楚。
+
+## 5. 并行：KV 为什么切不动，以及三条出路
+
+### 5.1 冗余系数 `max(1, TP / h_kv)`
+
+TP 切的是**头**。MHA/GQA 的 KV 按头存放，每卡分到自己的头，KV 自然摊薄；MLA 的潜向量 `c_t` 被**全部 query 头共享**——等价于 `h_kv = 1`，没有头维可切，于是每张卡都存一份完整的。
+
+```text
+每卡副本份数 r = max(1, TP / h_kv)
+每卡实占     = 集群总 KV × r / TP
+```
+
+| 架构 | h_kv | TP=8 时的 r | 每卡占集群总量 |
+|---|---|---|---|
+| MHA（32 头） | 32 | 1（每卡 4/32 的头） | 1/8 |
+| GQA（8 头） | 8 | 1 | 1/8 |
+| MQA（1 头） | 1 | 8 | 全量 |
+| MLA（潜向量 1 份） | 1 | 8 | 全量 |
+
+代入一个具体请求：DeepSeek-V3、128K 上下文，每 token 68.6 KiB（口径同第 4 节的账：61 层 × 576 元素 × FP16）。
+
+```text
+128K × 68.6 KiB = 8.6 GiB             ← 一个请求的 KV
+TP=8：8 张卡各存 8.6 GiB → 68.6 GiB 集群显存，只服务这 1 个请求
+DP=8：每卡 1.07 GiB      → 8.6 GiB 集群显存，同样是 8 张卡
+```
+
+80 GB 卡上，671B 模型（FP8、EP=32）的权重约占 19.5 GiB，再被一个请求吃掉 8.6 GiB KV——**这就是 TP 在 MLA 上最贵的浪费：加卡不增容量。**
+
+### 5.2 路线一：DP-Attention（按请求切）
+
+既然切不了头，就切**请求**：每个 rank 只处理自己那几条请求，attention 算全头、用全量 KV。单条请求的 KV 完整落在某一个 rank 上——不切分，也就不复制。这是 DP-Attention 唯一但决定性的收益。
+
+```text
+每一层：
+  ① attention：每 rank 只算自己的请求子集（全头、全 KV、零通信）
+  ② all-gather：各 rank 的 hidden state 拼成全局 token 批
+  ③ MoE：dispatch / combine 走 EP（all-to-all）
+  ④ slice：各 rank 取回属于自己的那部分，进入下一层
+```
+
+三个后果，部署方案里都要写清：
+
+1. **attention 输出没有 all-reduce**——它被并进了 ② 那次 all-gather。这是 DP-Attention 比"TP + attention"少一次集合通信的地方，也是它天然与 EP 配对的原因（两者都指向"全局 token 批"）。
+2. **batch 有下限**：请求数少于 DP 度时有 rank 空转；变长请求还要 padding 到等 token 数才能对齐 all-gather，长度方差大时有效算力下降。所以「大 batch 才划算」不是经验之谈，是调度范式本身的性质。
+3. **前缀缓存不再全局共享**：KV 只落在一个 rank 上，同前缀请求被路由到别的 rank 就是 miss。缓存感知路由的粒度要从「副本」细化到「rank」，否则命中率归零。
+
+还有一项常被忽略的成本：TP=1 时 attention 权重（q/kv/o 投影）不再切分，每卡复制一份。V3 的 attention 部分约占总参数 2%（按公开 config 的投影矩阵尺寸估算，约 114 亿参数），FP8 下每卡多占约 11 GB。**DP 度不是越大越好，够摊薄 KV 就停。**
+
+### 5.3 路线二：DCP（按 token 切）
+
+DP-Attention 解决"很多请求"，解决不了"**一个请求就很长**"——单条请求的 KV 全在某一卡上，上下文再长照样爆。这时只能切序列维：Decode Context Parallel（DCP）。
+
+```text
+沿 T 维交错切：token i 存在 rank (i mod DCP) 上（interleave=1），或按 block 交错
+每步：各 rank 用自己的 Q 段算局部 attention，得到「部分输出 + LSE」
+      再集合通信合并（ag_rs：all-gather + reduce-scatter；a2a：交换部分输出与 LSE）
+Q 侧：KV 被切了而 Q 没切，标准路径每步要 all-gather Q
+      → 可以把（很小的）Q 投影复制一份，跳过这次通信
+```
+
+集合通信次数：`ag_rs` 每层 3 次，`a2a` 每层 2 次（MLA 专用实现）。
+
+DCP 的取值有上界 `TP / h_kv`：它只能消掉 TP 造成的那部分冗余，消不出更多。MLA 恰好 `h_kv = 1`，所以 DCP 可以一路开到等于 TP。
+
+代价是 KV 变成跨卡交错布局：**PD 传输、分级缓存、前缀缓存哈希都要按这个布局重写**（见[上下文并行](/part2/context-parallelism)）。
+
+### 5.4 怎么选
+
+| 情形 | 选法 | 理由 |
+|---|---|---|
+| GQA，TP ≤ h_kv | 常规 TP | r = 1，KV 已摊薄 |
+| GQA，TP > h_kv（如 8 头跑 TP=16） | + DCP（≤ TP/h_kv） | 只消冗余，不改语义 |
+| MLA，多请求且请求数 ≥ DP 度 | DP-Attention + EP | 每卡 KV ÷ DP，attention 零通信 |
+| MLA，单请求 KV 超过单卡余量 | + DCP | 单请求也要跨卡 |
+| MLA，两者同时存在 | DP-Attention × DCP | 两个维度正交，可叠 |
+
+一句话判据：**能按请求切开就先按请求切（DP-Attention），切不动再按 token 切（DCP）；都不切就只能付 TP 的冗余。**
+
+> 上面的 `ag_rs` / `a2a` 与 DCP 的具体行为随版本演进，**以官方文档为准**。
+
+## 6. 质量与硬件的平衡
 
 - MLA 用低秩压缩换显存，但**训练时就是潜向量**（非事后近似），因此质量不劣于 GQA（公开基准）；
 - 代价：kernel 更复杂（潜向量 + RoPE 两路、吸收矩阵的特化实现），对 backend 要求高（见[引擎后端兼容矩阵](/part2/backend-compatibility)）；
 - 量化：潜向量可用 FP8 进一步压缩，但 RoPE 项通常保持高精度。
 
-## 6. 实现要点
+## 7. 实现要点
 
 ```python
 # 伪码：MLA decode 一步（吸收进 Q 侧）
@@ -99,21 +190,22 @@ def mla_decode_step(q, c_t, k_rope, q_rope, W_UKA, W_UV):
 2. 吸收矩阵是**权重派生量**，权重热更新后必须重算（第 4.10 篇的版本绑定）；
 3. 前缀缓存只存 `c_t` 与 `k_rope`——缓存键仍按 token 哈希，但**块内存布局与 GQA 不同**，跨架构复用需重排（第 23 章开放问题）。
 
-## 7. 选型对照
+## 8. 选型对照
 
 | 需求 | 推荐 |
 |---|---|
-| 显存紧张 / 高并发 decode | MLA（若模型原生支持） |
+| 显存紧张 / 高并发 decode | MLA（若模型原生支持）+ DP-Attention |
 | 生态兼容优先 | GQA（kernel 覆盖最广） |
 | 端侧/CPU | MQA/GQA + 量化 |
-| 长上下文 + 高吞吐 | MLA + 稀疏注意力（NSA/DSA 类）叠加 |
+| 长上下文 + 高吞吐 | MLA + 稀疏注意力（NSA/DSA 类）叠加，见[稀疏注意力深挖](/part1/sparse-attention-deep-dive) |
 
 ## 小结
 
-MLA 的真正杀手锏不是"KV 小"，而是**吸收矩阵让 decode 的每步计算与每步读取同时下降**。理解这一点，才能解释为什么 DeepSeek 类模型能在相同硬件上撑起更高并发。
+MLA 的杀手锏有两层：**吸收矩阵让 decode 的每步计算与每步读取同时下降**，而这份省下来的 KV 只有在「按请求切（DP-Attention）」或「按 token 切（DCP）」时才真正兑现——照抄 GQA 的 TP 会把它的 4 倍优势原样还回去。记住那条判据：`r = max(1, TP/h_kv)`，MLA 的 `h_kv` 是 1。
 
 ## 参考资料
 
 - [DeepSeek-V2 Technical Report（MLA 原始论文）](https://arxiv.org/abs/2405.04434)
 - [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+- [vLLM · 上下文并行部署（DCP 的冗余份数与切分上界）](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/)
 - [深挖 · 注意力机制与位置编码](/part1/attention-and-rope-deep-dive)

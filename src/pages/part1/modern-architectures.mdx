@@ -71,11 +71,35 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 - **SWA**（滑动窗口）：O(n²) → O(n·w)，Gemma 等采用；
 - **NSA**（Native Sparse Attention，DeepSeek × 北大，ACL 2025 Best Paper）：压缩 + 选择 + 滑窗三分支，硬件对齐且原生可训练，64k 下前向最高约 9× 加速；
 - **MoBA**（Moonshot）：块级路由的稀疏注意力；
-- **DSA**：NSA 的生产化演进（DeepSeek-V3.2-Exp 起采用）。
+- **DSA**（DeepSeek Sparse Attention）：NSA 之后的生产化演进（V3.2-Exp 起）——用 64 头 /128 维的 **lightning indexer** 给每个历史 token 打一个 FP8 分数，取 top-k（k=2048）后再算注意力。机制与定量账见[深挖 · 稀疏注意力](/part1/sparse-attention-deep-dive)。
 
 关键认知：**可训练稀疏**（训练时就稀疏）优于**事后稀疏**（推理时裁剪已训练好的全注意力模型），后者有训练-推理失配。
 
-稀疏化减少的是"参与计算的 token 数"，**不减少 KV 存储**——稀疏注意力模型依然要为所有 token 存 KV。这是稀疏路线与线性注意力路线的根本差别（见 1.7）。
+稀疏化减少的是"参与计算的 token 数"，**不减少 KV 存储**——稀疏注意力模型依然要为所有 token 存 KV（DSA 还多存一份索引器 K）。这是稀疏路线与线性注意力路线的根本差别（见 1.7）。
+
+#### 1.6.1 DeepSeek-V4：CSA + HCA 取代 MLA
+
+2026 年 4 月发布的 DeepSeek-V4 系列把注意力主线从 MLA 换成 **CSA（Compressed Sparse Attention）+ HCA（Heavily Compressed Attention）** 的层间混合，并把上下文推到 100 万 token：
+
+| 型号 | 总参数 / 激活 | 上下文 | 注意力 |
+|---|---|---|---|
+| DeepSeek-V4-Pro | 1.6T / 49B | 1M | CSA + HCA 混合 |
+| DeepSeek-V4-Flash | 284B / 13B | 1M | 同上（更小配置） |
+
+官方技术报告给出的推理侧账（对比 DeepSeek-V3.2，1M 上下文设置）：**单 token 推理 FLOPs 降至 27%，KV Cache 降至 10%**。这两个数字要分开读——FLOPs 降是稀疏与压缩省计算，**KV 降到 1/10 才是长上下文并发能力真正跃升的原因**，回到本章主线：记忆形态决定显存账本。
+
+另外两处架构变化只在训练侧（对推理部署没有直接影响，但读报告时容易混淆）：
+
+- **mHC（Manifold-Constrained Hyper-Connections）**：把残差流扩展成受流形约束的多路连接，改善深层训练的稳定性；
+- **Muon 优化器**：替换 AdamW 一类的优化器选择，改善收敛速度与训练稳定性，不改变推理计算图。
+
+推理工程的落点：
+
+- KV 降到 10% ⇒ 同样显存下的并发数与最大上下文都上一个量级，前缀缓存的单位成本同步下降；
+- 稀疏/压缩注意力 ⇒ 仍要为所有 token 存 KV（见本节上文），且需要索引器与压缩分支的专用 kernel，**引擎支持成熟度决定实际收益**；
+- 混合注意力 ⇒ 层间两种注意力交替，kernel 分支比 GQA 多，换版本必须重跑基线（见[深挖 · 引擎后端与特性兼容矩阵](/part2/backend-compatibility)）。
+
+> 上述比例为 DeepSeek-V4 技术报告（2026-04）的公开口径，未经本机复现；引擎侧实际收益会低于模型侧理想值，以目标引擎的实测为准。
 
 ### 1.7 混合线性注意力：把 KV Cache 换成固定大小的状态
 
@@ -112,6 +136,7 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 | Qwen3 系列 | Dense + MoE 变体 | 0.6B–235B | GQA | MoE 版含共享专家 |
 | Qwen3-Next-80B-A3B | MoE + 混合注意力 | 80B / 3.9B | GDN + Gated Attention 3:1 | 512 专家选 10 + 1 共享 |
 | DeepSeek-V3 / R1 | MoE | 671B / 37B | MLA | 256 路由 + 1 共享，top-8 |
+| DeepSeek-V4-Pro / Flash | MoE + 混合注意力 | 1.6T / 49B、284B / 13B | CSA + HCA | — |
 | Kimi K2 | MoE | 约 1T / 32B | MLA | 384 专家，top-8 |
 | Kimi Linear-48B-A3B | MoE + 混合注意力 | 48B / 3B | KDA + MLA 3:1 | — |
 | GPT-OSS 120B | MoE | 120B / 约 5B+ | GQA | 细粒度专家 |
@@ -151,6 +176,7 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 | MLA | KV Cache 小 | 更大 batch、更长上下文 |
 | GQA | KV Cache 中等 | 标准 TP/DP 即可 |
 | 稀疏注意力 | 长上下文计算下降，**KV 存储不变** | 依赖 kernel 实现成熟度 |
+| 压缩稀疏注意力（CSA/HCA） | 长上下文 FLOPs 与 KV 同时下降 | 引擎 kernel 支持决定实际收益 |
 | 混合线性注意力 | 状态 O(1)，KV 系数小 | 长上下文优先；需处理状态检查点 |
 | 扩散生成 | 前向次数少但单步更贵 | 独立模型品类、独立容量口径 |
 
@@ -225,6 +251,7 @@ print(MiniMoE(512, num_experts=8, top_k=2)(x).shape)        # torch.Size([2, 16,
 
 - [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
 - [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)
+- [DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence](https://arxiv.org/abs/2606.19348)
 - [Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention](https://arxiv.org/abs/2502.11089)
 - [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)
 - [Kimi Linear: An Expressive, Efficient Attention Architecture](https://arxiv.org/abs/2510.26692)

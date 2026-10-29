@@ -1,7 +1,7 @@
 ---
 title: 实验 7 · 故障注入实验
 description: 在受控环境中注入实例故障、网络分区、存储故障与过载，验证检测、恢复与降级路径。
-sidebar_position: 7.7
+sidebar_position: 8.7
 ---
 
 # 实验 7：故障注入实验
@@ -107,7 +107,7 @@ docker start redis
 
 ```text
 设计验证点：缓存层不可用时必须"降级"而非"报错"。
-若请求失败 → 说明缓存依赖被误设计为强依赖（第 6.3 篇的故障路径未实现）
+若请求失败 → 说明缓存依赖被误设计为强依赖（[reliability-and-failover](/part3/reliability-and-failover) 的故障路径未实现）
 ```
 
 ## 7. 故障五：过载（流量 ×5）
@@ -175,6 +175,8 @@ docker stop vllm_old    # 非 kill，发 SIGTERM
   2) 季度"游戏日"剧本（第 3.21 篇）
   3) 新架构上线前的必跑项（PD 分离/新缓存层/新引擎版本）
 ```
+
+**交付场景另有三层约束**：授权（书面变更单 + 客户审批）、边界（限定命名空间/单副本）、可回退（只注入不丢数据的故障）——客户机房版的完整纪律见 [6.5 代运营日常 SOP](/delivery/managed-ops-runbook)。
 
 ## 小结
 

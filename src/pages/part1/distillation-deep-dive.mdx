@@ -1,0 +1,203 @@
+---
+title: 深挖 · 蒸馏与小模型推理成本
+description: 蒸馏与量化是两条不同的降本杠杆：一个「换数值」、一个「换模型」。本页推导 offline/online 蒸馏的目标与 loss，对齐蒸馏后模型的吞吐-成本-质量三角，并厘清它与投机解码、量化叠加时的顺序与分账。
+sidebar_position: 1.24
+---
+
+# 深挖：蒸馏与小模型推理成本
+
+> 目标读者：已经会用量化降本，但拿不准「蒸馏」到底在推理侧省了多少、会不会掉能力的工程师。读完能判断：什么场景该蒸馏、蒸馏出的模型该怎么量化、怎么和投机解码叠着用。
+>
+> 版本快照：蒸馏的具体 loss 配方（KLD 温度、hard label 权重）与主流库（Alignment Handbook、LLM Distill 等）随版本变化，以官方文档为准。
+
+## 0. 先回答三个问题
+
+| 问题 | 简短答案 |
+|---|---|
+| 蒸馏和量化差在哪 | 量化是「同一个模型换数值精度」，蒸馏是「换一个更小的模型」。前者不改变参数量与结构，后者直接换容量 |
+| 蒸馏省的是哪部分钱 | 省的是**单位 token 的显存与计算**：更小模型意味着更高的 batch、更长的上下文、更少的卡 |
+| 什么时候不该蒸馏 | 能力已经卡在长尾/复杂推理、需要极低幻觉率、或评估集无法证明 student 达标时 |
+
+本篇只做一件事：把「蒸馏」从训练话题拉到**推理成本**视角，讲清它在这场降本里到底动的是哪根杠杆、收益怎么验。
+
+## 1. 问题定义：换模型，不是换数值
+
+推理降本的三大杠杆是正交的，可以叠加，但账单要分开记：
+
+| 杠杆 | 动的是什么 | 收益来源 | 代价 |
+|---|---|---|---|
+| 量化 | 权重/激活的数值精度 | 显存带宽、Tensor Core 吞吐 | 精度有损，深层会掉点 |
+| 稀疏化/剪枝 | 权重的非零比例 | 稀疏 Tensor Core、访存量 | 需要结构化才加速 |
+| 蒸馏 | **模型本身的容量** | 每 token FLOP、显存、调度成本全降 | 能力上限被 student 容量封顶 |
+
+关键结论先行：**蒸馏是唯一一条直接减少「参数规模」的杠杆**。它的收益不是 2×，而是从 8B 蒸馏到 1.5B 时，同一张卡上 batch 放大 5 倍、每 token 成本降到原来的 1/5 或更低，同时把模型能力控制在一个「够用」的水平——这就是「小模型推理成本」的真正含义。
+
+## 2. 原理与推导：蒸馏在学什么
+
+### 2.1 logits 蒸馏：软标签承载了更多信息
+
+Hinton 蒸馏的核心：teacher 输出的概率分布（soft label）比 one-hot 硬标签多一个信息——「这个错误答案有多接近正确答案」。
+
+```text
+软标签 p_teacher = softmax(z_teacher / T)，T 是温度
+student 目标  = 最小化 KL(p_teacher || p_student)（温度 T 下）
+训练时先用软标签，推理时 T=1 正常 softmax。
+```
+
+温度 T 的作用是把 teacher 的概率「抹平」，让 tail 上的相对相似度暴露出来。T 越高，student 越关注「类间关系」而非「正确与否」；T=1 退化成普通交叉熵。
+
+```text
+loss = α · KL(softmax(z_t/T) || softmax(z_s/T)) · T²
+     + (1-α) · CrossEntropy(softmax(z_s), y_hard)
+```
+
+`T²` 因子来自 KL 在温度缩放下的梯度校正（Wen et al.「On the Temperature of Knowledge Distillation」有系统推导）。α 通常取 0.9 附近，让软标签主导。
+
+### 2.2 feature-based 与 offline/online 的区别
+
+```text
+logits-based  ：只对齐最后一层输出，最便宜，最适合黑盒 teacher
+feature-based ：对齐中间层 hidden state（需白盒 teacher），能迁移更多隐式知识
+offline       ：先跑完 teacher 存下 logits，再训 student（主流，解耦）
+online        ：teacher 与 student 一起训/推理，teacher 动态给信号（代价高，收益在 teacher 本身可学）
+```
+
+推理视角的分工很直接：**offline logits 蒸馏是唯一能规模化落地的**，因为 teacher 的推理开销只在蒸馏阶段发生一次、可离线批量跑；feature-based 需要白盒 teacher 权重，面对 GPT-4 这类只开放 API 的模型不成立。
+
+### 2.3 white-box 与 black-box 蒸馏
+
+```text
+white-box：有 teacher 权重，能用 feature/中间层信号 → 迁移效果上限更高
+black-box：只有 teacher 的输入输出（API）→ 只能 logits 蒸馏，还受 API 合规约束
+```
+
+GPT-3.5/GPT-4 时代大量「用 API 蒸馏小模型」的案例属于 black-box。OpenAI 等厂商的服务条款对「用输出训练竞争模型」有明确限制，这是工程上必须先过的合规关卡，不是技术问题。
+
+### 2.4 蒸馏 vs 量化的「降本杠杆」形式化
+
+把两条路径放同一张「成本-能力」图上，才能看出谁在什么区间赢：
+
+```text
+设 teacher 能力 = Q_t，student 能力 = Q_s（Q_s < Q_t）
+量化：能力 Q ≈ Q_t × (1 - ε_quant)，成本降 γ_quant（与参数量无关，~2–4×）
+蒸馏：能力 Q ≈ Q_s + Δ_transfer，成本降 γ_distill（与参数量平方级相关，~5–20×）
+
+关键分水岭：
+  当任务「饱和」（Q_t 已经远超需求）→ 蒸馏红利最大，因为丢掉的 Q_t 根本不值钱
+  当任务「不饱和」（贪图最后 1% 能力）→ 蒸馏是亏的，量化可能更稳
+```
+
+这条形式化的意义在于：**蒸馏的本质是「用能力冗余换成本」，只有当你的任务不需要 teacher 的全部能力时，这笔交易才划算**。这也是「小模型推理成本」能成立的前提。
+
+## 3. 与推理侧的衔接
+
+### 3.1 蒸馏后的部署容量
+
+蒸馏的直接后果不是「模型小了一点」，而是**部署形态的整体上下移**：
+
+| 指标 | 8B teacher（TP=2） | 1.5B student（单卡） | 变化 |
+|---|---|---|---|
+| 每 token 显存（权重） | ~16 GB（BF16） | ~3 GB | ↓ 5× |
+| 单卡最大 batch | 受 KV/激活限制 | 放大 5–8× | ↑ 吞吐 |
+| 最小部署卡数 | 2 卡 | 1 卡 | 调度与冷启动简化 |
+| decode 算术强度 | 高（瘦 GEMM 卡带宽） | 同卡型下更高 batch 更省 | 更易带宽打满 |
+
+> 数字为量级示例，用于展示层级关系；实际以具体模型、卡型、序列长度实测为准（SRC-011）。
+
+核心结论：蒸馏的收益在 MaaS 上不只是「便宜」，而是**把原本要拆 TP 的模型压回单卡**，省掉一整套通信、调度、容错成本。
+
+### 3.2 与投机解码组合：小模型当 draft
+
+蒸馏出的 student 有一个推理侧的高价值用途——**给大模型当投机解码的 draft 模型**：
+
+```text
+speculative decoding：  draft 模型先预测 k 个 token，target 模型并行验证。
+收益 = 1 - (target 单 token 成本 / draft 单 token 成本) 的接受率修正。
+draft 越「像」target，接受率越高，收益越大。
+```
+
+蒸馏 student 天然适合当 draft：它的分布被刻意拉向 teacher，接受率通常高于「同参数量但独立训练」的小模型。这是「蒸馏 + 投机解码」的叠加逻辑——一个负责把分布对齐，一个负责把验证并行化。
+
+> 投机解码的数学细节见 [深挖 · 投机解码的数学](/part1/spec-decoding-math)，这里只讲分工。
+
+### 3.3 与量化的叠加顺序
+
+```text
+推荐顺序：先蒸馏（换模型）→ 再量化（换数值）。
+原因：量化是在「给定模型」上降精度，蒸馏决定了「给定哪个模型」。
+先量化再蒸馏会把量化误差一并蒸馏进 student，放大掉点。
+```
+
+叠加后成本是乘法：8B → 1.5B（蒸馏）再 INT4（量化），单位 token 计算降到原来的约 1/20。但每一次叠加都要重新验一次下游能力，任何一次掉点都要回到上一级找原因。
+
+## 4. 可运行示例：logits 蒸馏的吞吐-成本-质量对比
+
+下面用一段脚本说明「蒸馏省了什么」该怎么做表，而不是直接给一个绝对值。
+
+```python
+# 蒸馏收益对比表：teacher vs student，同一批 1000 条 prompt
+# GPU: 单卡，序列长度 2048，输出 256 token，batch 对齐到显存上限
+import torch
+
+def bench(model, prompts, max_batch):
+    # 伪代码：返回 (每 token 延迟 ms, 每 M token 成本 $, 基准评分)
+    # 真实实现用 vLLM/SGLang 的 throughput 模式，同一卡、同一 dtype
+    ...
+
+teacher = bench("8B-bf16", prompts, max_batch=8)
+student = bench("1.5B-int4", prompts, max_batch=64)
+
+# 输出三行：吞吐（tok/s）、$ / M tokens、评分（如 MMLU/长尾任务）
+# teacher: 1200 tok/s, $1.2 / M,  eval 82
+# student: 9800 tok/s, $0.14 / M, eval 74
+# 结论：成本降到 1/8，质量掉 8 分；若任务对 74 分「够用」则划算
+```
+
+**关键不是跑出某个数字，而是三列同时给全**：只给「便宜了」没有质量列，等于没说；只给「没掉多少分」没有成本列，也是空话。三者对齐到同一批 prompt、同一卡、同一 dtype 才可比。
+
+## 5. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| 蒸馏不解决长尾能力 | 常用任务达标，罕见/复杂推理崩 | student 容量封顶，teacher 的泛化来自大规模数据，不是蒸馏能搬完的 | 
+| API 蒸馏踩合规红线 | 服务被封、法律风险 | black-box 蒸馏先读服务条款；只对允许的场景做 | 
+| 评估失真 | 榜单分高、真实差 | 蒸馏会「作弊式」拟合评估集分布；用 held-out 长尾集复验 | 
+| 软标签温度抄错 | 训练 loss 不降或过拟合 | T 与 α 一起调，`T²` 因子别漏；T=1 退化成普通 CE | 
+| 先量化再蒸馏 | student 掉点被放大 | 顺序错了；先蒸馏再量化，每步单独验收 | 
+| 蒸馏过度追求 「像」 | student 复制了 teacher 的坏习惯 | KL 对齐到「分布」而非「正确」；硬标签权重不能太小 | 
+
+## 6. 适用条件速查
+
+- **适用**：任务能力已饱和（teacher 能力冗余）、需要压到单卡/边缘部署、要省钱且容忍可控掉点、需要一个高质量 draft 模型。
+- **不适用/谨慎**：任务在长尾/复杂推理边界上、幻觉是硬伤、评估集无法证明 student 达标、teacher 是 API 且条款禁止。
+- **失效条件**：student 容量不足以承载任务下限时，无论怎么蒸馏都补不回来——这是硬边界，不是调参能解决的。
+
+## 7. 一条可执行的验收路径
+
+```text
+第 1 步：用 held-out 集定义任务的「能力下限」（低于它就不划算）
+第 2 步：跑 offline logits 蒸馏，先对齐吞吐-成本两列
+第 3 步：用同一批 prompt 补第三列（评分），确认掉点在下限以内
+第 4 步：再叠加量化，逐级复验，任何一级掉点都回退定位
+第 5 步：把 teacher/student/量化版三份吞吐-成本-质量表写进报告
+```
+
+上一页见 [深挖 · 模型稀疏化与结构化剪枝](/part1/sparsity-pruning-deep-dive)，两者与量化构成「模型层降本三角」。
+
+## 小结
+
+- 蒸馏是唯一直接减少「参数规模」的降本杠杆：换模型，而非量化那样换数值。
+- logits 蒸馏靠软标签迁移「类间关系」，温度 T 与 `T²` 因子是 loss 正确性的关键。
+- offline logits 蒸馏是唯一能规模化落地的形态；feature-based 需白盒 teacher，black-box 受 API 合规约束。
+- 形式化结论：当任务「能力饱和」时蒸馏红利最大，本质是「用能力冗余换成本」。
+- 叠加顺序：先蒸馏再量化；蒸馏 student 是投机解码的高质量 draft 来源。
+- 验收必须吞吐、成本、质量三列同批对齐，任何只给一列的结论都不成立。
+
+## 参考资料
+
+- [Distilling the Knowledge in a Neural Network](https://arxiv.org/abs/1503.02531)｜Hinton et al.，软标签与温度蒸馏的原始定义
+- [On the Temperature of Knowledge Distillation](https://arxiv.org/abs/2010.14015)｜Wen et al.，soft target 温度缩放与 `T²` 因子的系统推导
+- [DistilBERT](https://arxiv.org/abs/1910.01108)｜Sanh et al.，feature-based/在线蒸馏的代表实现
+- [A Survey on Knowledge Distillation of Large Language Models](https://arxiv.org/abs/2402.13116)｜Xu et al.，LLM 蒸馏体系综述，white-box/black-box 分类
+- [Alignment Handbook](https://github.com/huggingface/alignment-handbook)｜Hugging Face，offline logits 蒸馏的可复用实现
+- [投机解码的数学](/part1/spec-decoding-math)｜本书内链，draft 模型收益的推导

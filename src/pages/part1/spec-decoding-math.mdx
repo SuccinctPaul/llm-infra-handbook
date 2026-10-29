@@ -109,7 +109,7 @@ rate(vllm:spec_decode_num_accepted_tokens_total[5m])
 / rate(vllm:spec_decode_num_draft_tokens_total[5m])     # 实际接受率 α 的估计
 
 # 3) 关注 ITL 与 goodput 的变化，而非单请求延迟
-histogram_quantile(0.9, sum(rate(time_per_output_token_seconds_bucket[5m])) by (le))
+histogram_quantile(0.9, sum(rate(vllm:time_per_output_token_seconds_bucket[5m])) by (le))
 ```
 
 ```text

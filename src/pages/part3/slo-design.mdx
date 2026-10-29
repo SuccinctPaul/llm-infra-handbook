@@ -73,6 +73,20 @@ sidebar_position: 3.22
   4) 金丝雀期观察窗口足够（覆盖流量周期）
 ```
 
+### 6.1 全链路验收矩阵：部署 → 监控 → 评测 → 发布
+
+把"一次上线"拆成四个阶段，每阶段给出**门禁指标、采信页面、不过怎么办**：
+
+| 阶段 | 门禁 | 采信页 | 不过则 |
+|---|---|---|---|
+| 部署 | 冷启动时间、权重完整性、端口/健康检查、单请求冒烟 | [vLLM 部署](/part4/vllm-production-deploy)、[部署工程](/deploy-eng) | 回退版本，查版本矩阵 |
+| 监控 | 五指标看板（TTFT P99 / ITL P99 / goodput / 命中率 / 排队深度）+ trace_id 贯通 | [可观测平台](/part4/observability-platform)、[数据工程](/part3/observability-data-pipeline) | 先补埋点再谈优化 |
+| 压测 | goodput ≥ 基线、P99 落在 SLO 内、错误率与抢占率不恶化 | [压测平台](/part4/load-testing-platform)、[容量规划](/part3/capacity-planning) | 退回容量 / 调度 |
+| 评测 | golden set 通过率不降、judge 校准、A/B 显著性达标 | [评测与质量闭环](/part4/eval-quality-loop) | 阻断发布 |
+| 发布 | 上文 §6 四条件 + 金丝雀观察窗口覆盖流量周期 | [发布灰度](/part4/model-release-canary) | 自动回滚 |
+
+一条纪律：**每一格都必须有可复现的命令与阈值**，而不是"人工看一眼"。
+
 ## 7. 度量落地
 
 ```text

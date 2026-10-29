@@ -1,7 +1,7 @@
 ---
 title: 实验 5 · PD 分离部署实验
 description: 部署 prefill/decode 双池 + LMCache + Redis + 缓存感知路由，用 goodput 口径量化分离收益。
-sidebar_position: 7.5
+sidebar_position: 8.5
 ---
 
 # 实验 5：PD 分离部署实验
@@ -54,7 +54,7 @@ services:
     image: vllm/vllm-openai:latest
     command: >
       vllm serve Qwen/Qwen2.5-7B-Instruct
-      --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_producer"}'
+      --kv-transfer-config '{"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_producer"}'
       --gpu-memory-utilization 0.90 --max-num-batched-tokens 16384
       --port 8100
     environment:
@@ -68,7 +68,7 @@ services:
     image: vllm/vllm-openai:latest
     command: >
       vllm serve Qwen/Qwen2.5-7B-Instruct
-      --kv-transfer-config '{"kv_connector": "LMCacheConnector", "kv_role": "kv_consumer"}'
+      --kv-transfer-config '{"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_consumer"}'
       --gpu-memory-utilization 0.90 --max-num-batched-tokens 2048
       --max-num-seqs 64 --port 8200
     environment:

@@ -18,6 +18,18 @@ curl -s <gateway>/v1/models; curl -s <vllm>:8000/metrics | grep -c '^vllm:'
 # 产出：环境指纹一页（版本/拓扑/容量/指标有无），与交付基线 diff
 ```
 
+每条命令的"应该看到什么"（对不上就别往下走，先收环境证据）：
+
+```bash
+nvidia-smi topo -m            # 应该看到 NV# 矩阵；同 TP 组的卡之间是 NV12/PIX，不是 SYS（SYS=走 PCIe，多卡必慢）
+nvidia-smi --query-gpu=...    # 应该看到每卡一行；温度 > 83℃ 或看到 "SW Thermal Slowdown" 即机房层问题
+kubectl get nodes             # 应该看到全部 Ready；NotReady 的节点上不该有 Running 的 Pod（有=调度层异常）
+kubectl get pods -o wide       # 应该看到副本数符合容量模型；Pending 数 > 0 即排队，记录在指纹里
+curl -s <gateway>/v1/models   # 应该返回 JSON 列表且含预期 served name；空列表=模型没注册上
+curl -s <vllm>:8000/metrics | grep -c '^vllm:'   # 应该看到 > 30（vLLM 指标族数量级）
+                              # 接近 0 = 指标端点没开或端口不通，可观测层先修，否则后面全是盲猜
+```
+
 只看不动：这 30 分钟禁止改任何配置。大部分现场问题在这一步就现形（版本漂移、拓扑异常、指标缺失）。
 
 ## 30–120 分钟：分层定位
@@ -60,6 +72,8 @@ curl -s <gateway>/v1/models; curl -s <vllm>:8000/metrics | grep -c '^vllm:'
 - 分层定位证据链
 - 修复前后数字对比
 - 复盘报告 + 预防项落地记录
+
+口径说明：本页采集命令（`nvidia-smi`、`dcgmi`、`kubectl` 等）的字段与输出格式以官方文档为准；不同驱动/版本字段名可能有差异，"应该看到什么"是量级与结构判据，不是逐字模板。指标名（`vllm:` 系列）以引擎官方文档为准。
 
 ## 本章小结
 

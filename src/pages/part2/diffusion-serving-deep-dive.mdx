@@ -1,0 +1,200 @@
+---
+title: 深挖 · 图像与视频扩散模型推理
+description: 扩散去噪与自回归逐 token 是两种完全不同的成本结构。本页推导 DiT 去噪成本 = 步数 × 单步整图 FLOP，形式化 CFG 双支 2× 计算与步蒸馏的收益上界，并拆解 VAE 两端开销与视频时间维的显存放大。
+sidebar_position: 2.37
+---
+
+# 深挖：图像与视频扩散模型推理
+
+> 目标读者：已经熟悉 LLM 推理，但没算清「文生图/文生视频为什么比同参数 LLM 贵」的工程师。读完能把一次去噪生成的成本拆成步数、单步 FLOP、CFG 倍数、VAE 四块，并知道该从哪块下手。
+>
+> 版本快照：diffusers 0.3x、SD/SDXL/Flux 系列、LCM/一致模型路线。步数、CFG 参数与模型清单随版本变化，**以官方文档为准**。
+>
+> **边界声明**：本页只管图像/视频的生成（去噪）。语言侧的掩码扩散模型（dLLM，如 LLaDA/MDTM）走 [深挖 · 扩散语言模型](/part1/diffusion-llm-inference)，两者是完全不同的成本结构，勿混用。
+
+## 0. 先回答三个问题
+
+| 问题 | 简短答案 |
+|---|---|
+| 扩散和自回归差在哪 | 自回归逐 token 串行产出；扩散是从噪声出发、整图迭代去噪 N 步，每步重算整幅潜在表示 |
+| 为什么它比同参数 LLM 贵 | 同一张图要被跑 N 步，且开 CFG 时每步跑两遍（条件 + 无条件） |
+| 最有效的降本杠杆 | 按收益排序：步蒸馏（N↓）→ CFG 优化（省一倍 batch）→ 低比特/稀疏（省单步成本） |
+
+本篇只做一件事：把「去噪生成」拆成可以逐项核算、逐项优化的四块成本，并量化每一步优化能省多少。
+
+## 1. 问题定义：去噪是「步数 × 整图」，不是「逐 token」
+
+自回归模型（GPT 类）的成本是 `总输出 token 数 × 每 token FLOP`，decode 阶段每步只算一个新 token。
+
+扩散模型完全相反：它在**潜空间**里维护一整张图的表示，每次去噪迭代都要对**整张图**做一次前向：
+
+```text
+自回归 decode 成本 ≈ Σ 每一步的单 token FLOP（增量）
+扩散去噪成本   ≈ N_steps × 单步整图 FLOP（每步都重算整图）
+```
+
+这就是「文生图为什么贵」的算术核心：不是单步贵，而是**同一张图要重算 N 次**。潜在扩散模型（LDM）把图压缩到潜空间再迭代，就是为了让「整图」变小。
+
+## 2. 原理与推导：四块成本
+
+### 2.1 去噪成本 = N_steps × 单步 FLOP
+
+DiT（Diffusion Transformer，SD3 / Flux 类）的文本条件图生成，单样本成本可形式化为：
+
+```text
+单步 FLOP ≈ 2 × P_dit × T_latent
+    其中 P_dit 是 DiT 参数量，T_latent 是潜空间的 token 数，2 来自前向的乘加
+
+总成本 ≈ N_steps × 2 × P_dit × T_latent
+```
+
+例：`P=0.6e9（600M DiT）、T_latent=4096（64×64 潜空间）、N=30`
+
+```text
+总成本 ≈ 30 × 2 × 0.6e9 × 4096 ≈ 1.5e14 FLOP
+```
+
+按有效算力 300 TFLOPS 估算，单张约 0.5 s 量级。这个数字的**每一项都是变量**：步数 N、潜空间分辨率（决定 T_latent）、模型大小 P。优化任何一项都直接线性降成本。
+
+### 2.2 CFG：classifier-free guidance 的 2× 计算
+
+CFG（无分类器引导）在每一步同时跑**条件**和**无条件**两支，再按 guidance scale 混合：
+
+```text
+ε_guided = ε_uncond + w × (ε_cond − ε_uncond)
+```
+
+其中 w 是 guidance scale。因为每步要算 `ε_cond` 和 `ε_uncond` 两次前向：
+
+```text
+成本倍数 = 2（当 w > 1 时）
+单步 FLOP_CFG = 2 × 2 × P_dit × T_latent = 4 × P_dit × T_latent
+```
+
+关键边界：**CFG 的 2× 只在 `w > 1` 时成立**。当 `w = 0`（plt 无条件生成）或 `w = 1`（纯条件）时，只需一次前向。很多「步蒸馏」模型（如 SDXL-Turbo、LCM）把 guidance 蒸馏进网络，从而把 double batch 省掉——这是步蒸馏之外的第二重收益。
+
+### 2.3 VAE：两端各一次，但显存尖峰被低估
+
+VAE 出现在生成的头尾两端，各有一次前向：
+
+```text
+编码端：像素图 → 潜空间（一次，成本低）
+解码端：潜空间 → 像素图（一次，但高分辨率时显存尖峰）
+```
+
+解码端的坑在于**输出分辨率**：从 64×64 潜空间解码到 1024×1024 像素的激活峰值，可能超过去噪网络本身。`vae-tiling` 类选项就是把大图切成 tile 分块解码，牺牲一点速度换显存。
+
+VAE 本身不是「每步」都跑（只在头尾各一次），所以它不随步数放大；但它决定**端到端延迟的下限**——即使把去噪步数压到 1，VAE 编码+解码的固定开销仍在。
+
+### 2.4 步蒸馏的收益上界
+
+步蒸馏（LCM、SDXL-Turbo、一致模型）把 30 步压到 4–8 步：
+
+```text
+收益上界 ≈ 1 − N_distill / N_orig
+例：30 → 4 步，收益 ≈ 1 − 4/30 ≈ 87%
+```
+
+这是**近似线性**的收益——步数除以几，成本就近似除以几。但它有天花板：**步数不能压到质量崩塌线以下**。步蒸馏的本质是用「单步更强的去噪函数」换「更少的步数」，当步数太少而单步函数无法一步到位时，多样性、细节、提示词跟随都会掉。
+
+## 3. 部署形态与成本分布
+
+### 3.1 模型谱系与 batch
+
+| 模型 | 潜空间规模 | 典型步数 | 单样本成本量级 |
+|---|---|---|---|
+| SD 1.5（UNet） | 512² 潜空间 | ~30 | 低（秒级） |
+| SDXL（UNet+refiner） | 1024² 潜空间 | ~30 | 中 |
+| Flux（DiT） | 更大潜空间 | ~28 | 高 |
+| 步蒸馏变体（Turbo/LCM） | 同骨干 | 4–8 | 降到 1/4–1/7 |
+
+> 量级用于展示相对关系；绝对成本随卡型、dtype、分辨率变化，套用前实测（SRC-011）。
+
+与 LLM 的不同在于：**扩散服务的吞吐单元是「每张图成本」，不是「每 token 成本」**。batch 的意义在于摊销 encoder/decoder 与调度开销，但去噪的迭代是「每样本独立」的，不共享 KV，所以 batch 放大不能像 decode 那样线性提吞吐。
+
+### 3.2 视频的时间维放大
+
+视频生成（Sora、HunyuanVideo 类）把「空间 token」扩展到「时空 token」：
+
+```text
+视频 T_latent = 帧数 × 单帧潜 token
+例：单帧 64×64=4096 token，16 帧 → 65536 token
+```
+
+去噪成本随帧数**线性放大**，且模型需要 attention 跨帧传播时序信息，显存与计算同步放大。这是视频生成比图像生成贵一个数量级以上的根本原因——不是「多一点」，而是时间维直接乘进去。
+
+视频的「状态缓存」与 LLM 的 KV Cache 不同：扩散的去噪是「对同一批潜表示逐层精化」，缓存的是**中间去噪状态**，而非「历史 token 的键值」。这个区别决定了视频扩散不能直接套用 LLM 的 KV 优化。
+
+## 4. 可运行示例：一次 SD 生成的耗时拆解
+
+用 diffusers 跑一次 SD（或 SDXL），把三段分别计时，看瓶颈在哪：
+
+```python
+import time
+import torch
+from diffusers import StableDiffusionXLPipeline
+
+pipe = StableDiffusionXLPipeline.from_pretrained(
+    "<model>", torch_dtype=torch.float16
+).to("cuda")
+
+prompt = "a photo of a cat sitting on a windowsill"
+t0 = time.time()
+latents = pipe(
+    prompt=prompt,
+    num_inference_steps=8,
+    guidance_scale=0.0,   # 关 CFG，先看纯去噪成本
+    output_type="latent",
+).images
+t1 = time.time()
+# 解码单独计时：VAE 的固定开销
+img = pipe.vae.decode(latents / pipe.vae.config.scaling_factor).sample
+t2 = time.time()
+
+print(f"去噪: {t1 - t0:.3f}s, VAE 解码: {t2 - t1:.3f}s")
+```
+
+应看到：步数=8 且关 CFG 时，去噪时间远小于默认 30 步 + CFG 的情形；VAE 解码占固定份额，步数压低后它的占比上升。
+
+复算校验（对账）：
+
+```text
+把 num_inference_steps 从 8 提到 30，观察去噪时间是否近似 ×3.75（30/8）
+把 guidance_scale 从 0 提到 5，观察去噪时间是否近似 ×2
+若偏离明显 → 检查是否做了 batch 优化、是否有缓存、或是否走了 xformers/SDPA 等价路径
+```
+
+## 5. 适用条件与失效条件
+
+- **步蒸馏适用**：对提示词跟随要求不极致、追求吞吐与低延迟的在线图生成。
+- **CFG 优化适用**：`w` 可压到 1 附近的场景；或已用 Turbo/LCM 类把 guidance 蒸馏进网络。
+- **失效条件**：追求极致细节/多样性时，步数压得过低会导致质量断崖；视频长帧场景下，时间维成本已主导，步蒸馏的边际收益被稀释。
+- **边界**：CFG 的 2× 只在 `w > 1` 成立；VAE 不是每步都跑，压步数不会压掉它的固定开销。
+
+## 6. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| CFG 双支忘了 | 我低估成本一倍 | guidance>1 时每步跑两遍；想省就蒸馏掉 CFG 或关掉 |
+| 步数压过头 | 质量断崖 | 步数有天花板；用「单步更强」的路子而非硬压 |
+| 忽略 VAE 固定开销 | 压了步数延迟没降 | VAE 头尾各一次，不随步数变；用 tiling 控显存但别指望它省时间 |
+| 视频不设帧上限 | OOM / 计算爆炸 | 视频必须限制帧数 + 潜在分辨率 |
+| 用每 token 计费 | 成本模型失真 | 扩散按「每张/每秒」计，不是 token |
+
+## 小结
+
+- 扩散的成本 = 步数 × 单步整图 FLOP，且每步重算整图，与自回归的「逐 token 增量」本质不同。
+- 单步成本形式化为 `2 × P × T_latent`；CFG 在 `w>1` 时再翻倍（每步跑条件 + 无条件两支）。
+- 步蒸馏收益近似线性（`1 − N_distill/N_orig`），但有质量天花板；CFG 蒸馏是第二重收益。
+- VAE 头尾各一次、不随步数放大，是压步数后占比升高的固定开销。
+- 视频的时间维（帧数）直接乘进 `T_latent`，是视频生成贵一个量级的根源；其状态缓存≠LLM KV Cache。
+
+## 参考资料
+
+- [High-Resolution Image Synthesis with Latent Diffusion Models](https://arxiv.org/abs/2112.10752)｜Rombach et al.，LDM/潜空间扩散的原始定义
+- [Scalable Diffusion Models with Transformers](https://arxiv.org/abs/2212.09748)｜Peebles & Xie，DiT 架构与成本结构
+- [Latent Consistency Models](https://arxiv.org/abs/2310.04378)｜Luo et al.，步蒸馏/一致模型路线
+- [SDXL-Turbo](https://arxiv.org/abs/2403.06865)｜Adversarial Diffusion Distillation，步蒸馏与 CFG 蒸馏
+- [diffusers 文档](https://huggingface.co/docs/diffusers/index)｜Hugging Face，去噪/VAE 计时的权威接口
+- [深挖 · 扩散语言模型（dLLM）推理](/part1/diffusion-llm-inference)｜本书内链，语言侧掩码扩散的分工
+- [延伸 · VLM 推理服务](/part2/vlm-diffusion-serving)｜本书内链，视觉理解侧的成本账

@@ -1,7 +1,7 @@
 ---
 title: 生产级 MaaS 架构（vLLM 参考实现）
 description: 以 vLLM 为核心的生产级 MaaS 完整参考架构：分层组件选型、四大难题（高性能/高可用/低延迟/大规模连接）的工程答案与容量参考。
-sidebar_position: 3.29
+sidebar_position: 3.26
 ---
 
 # 生产级 MaaS 架构（vLLM 参考实现）
@@ -66,6 +66,8 @@ sidebar_position: 3.29
         │              控制平面                                   │
         │  声明式管理面 API │ HPA/Variant Autoscaler │ 发布灰度   │
         │  容量规划 │ 配额计费 │ 故障自愈                          │
+        │  状态：PostgreSQL（租户/配额/Key/账本）· 事件总线（计量）│
+        │        · 对象存储（审计归档 + 权重分发）                 │
         └───────────────────────────────────────────────────────┘
 ```
 
@@ -86,10 +88,131 @@ sidebar_position: 3.29
 | 扩缩 | HPA + Variant Autoscaler | KEDA | ISL/OSL 感知 |
 | 发布 | 声明式 API + canary（Argo Rollouts） | 滚动更新 | 自动回滚判据 |
 | 存储 | 对象存储 + 节点 NVMe 缓存 | NFS | 权重分发与冷启动 |
+| 关系库 | PostgreSQL 主备（Patroni/CNPG） | MySQL / 云 RDS | 租户/配额/Key/账本需要事务与唯一约束 |
+| 计量管道 | 试点写 PG 分区表 → 上量换 Kafka | Redis Streams | 网关不能同步依赖账本库（见 3.3） |
+| 审计存储 | PG 热表 + 对象存储归档 | ES / Loki | 「可检索」比「有日志」重要（见 3.5） |
 
-## 3. 四大难题的工程答案
+## 3. 控制面存储层：MaaS 的账本
 
-### 3.1 高性能（吞吐）
+网关、路由、引擎是**数据面**；租户、配额、密钥、账本、审计是**控制面**。数据面可以无状态横扩，控制面必须有状态、必须强一致、必须可追溯。**这是自建 MaaS 最容易被整块漏掉的一层**——架构图画了一个「控制平面」的框，框底下没有库，于是"配额秒级生效""账目可对账""审计可查 6 个月"三句话全部落不了地。
+
+### 3.1 五类状态与它们的存储要求
+
+| 状态 | 内容 | 一致性要求 | 量级 | 存储 |
+|---|---|---|---|---|
+| 租户与配额 | tenant、tier、RPM/TPM/并发上限 | 强一致、读多写少、**变更秒级生效** | 10²–10⁴ 行 | PostgreSQL |
+| API Key | 哈希、归属、scopes、过期 | 强一致、**鉴权路径每请求读一次** | 10⁴–10⁵ 行 | PostgreSQL + 进程内缓存（TTL 5–30 s） |
+| 计量事件 | 每请求 token 数、模型、租户、时间 | 追加写、**不可丢、可重放** | 10⁶–10⁹ 行/月 | 事件总线 → 列存/PG 分区表 |
+| 账本与账单 | 周期聚合、扣减、冲正 | 强一致、幂等、**不可篡改** | 10⁴–10⁶ 行/月 | PostgreSQL（append-only） |
+| 审计日志 | 谁在何时对谁做了什么 | 追加写、**留存 ≥6 个月、可检索** | 10⁶–10⁸ 行 | 热表 + 对象存储归档 |
+
+**一句话判据**：凡是同时要求「秒级生效 + 不可丢 + 可追溯」的状态，都不能放在网关内存或 Redis 里。Redis 可以做缓存，不能做账本。
+
+### 3.2 PostgreSQL：最小可用表结构
+
+```sql
+-- 租户与配额：配额变更走 UPDATE + 版本号，网关据此失效本地缓存
+CREATE TABLE tenant (
+  id            text PRIMARY KEY,
+  name          text NOT NULL,
+  tier          text NOT NULL CHECK (tier IN ('free','pro','ent')),
+  rpm_limit     int    NOT NULL,
+  tpm_limit     bigint NOT NULL,
+  conc_limit    int    NOT NULL,
+  quota_version bigint NOT NULL DEFAULT 1,   -- 每次改配额 +1
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- API Key：只存哈希，永不存明文（泄露库 ≠ 泄露 key）
+CREATE TABLE api_key (
+  id         text PRIMARY KEY,
+  tenant_id  text NOT NULL REFERENCES tenant(id),
+  key_hash   bytea NOT NULL UNIQUE,          -- sha256(明文)
+  prefix     text NOT NULL,                  -- 前 8 位，用于日志与用户自查
+  scopes     text[] NOT NULL DEFAULT '{chat}',
+  expires_at timestamptz,
+  revoked_at timestamptz
+);
+CREATE INDEX ON api_key (tenant_id) WHERE revoked_at IS NULL;
+
+-- 账本：append-only，只允许 INSERT
+CREATE TABLE ledger_entry (
+  id           bigserial PRIMARY KEY,
+  tenant_id    text NOT NULL,
+  request_id   text NOT NULL,
+  kind         text NOT NULL CHECK (kind IN ('usage','grant','adjust')),
+  in_tokens    bigint NOT NULL DEFAULT 0,
+  out_tokens   bigint NOT NULL DEFAULT 0,
+  amount_micro bigint NOT NULL,              -- 微元，整数
+  occurred_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, request_id, kind)       -- 幂等键：重放不重复扣费
+);
+```
+
+三条纪律，每条都对应一类真实事故：
+
+1. **金额用整数（微元）**，不用 float/double——浮点累加对账永远差几分钱，且差在哪查不出来；
+2. **幂等靠唯一键**（`tenant_id + request_id + kind`），重试与重放天然安全；
+3. **账本只有 INSERT**（用 DB 权限 + 触发器双重禁止 UPDATE/DELETE），冲正走反向 entry——这样"不可篡改"才是机制而不是口号。
+
+### 3.3 计量事件管道：为什么不能同步写库
+
+```text
+❌ 网关 → 同步 INSERT 计费表
+   后果：DB 抖动 = 请求失败或丢账；大促时写入 QPS 与推理 QPS 同量级
+
+✅ 网关 → 本地批量缓冲 → 事件总线 → 消费者 → 账本（幂等 upsert）
+   代价：要处理重复与乱序 —— 用 request_id 做幂等键即可，远小于丢账的代价
+```
+
+| 方案 | 何时用 | 代价 |
+|---|---|---|
+| Kafka / Redpanda | 计量 QPS 上千，或需要重放与多消费者（计费 + 审计 + 分析） | 要运维一个集群 |
+| Redis Streams | 小规模（< 1k QPS）且已有 Redis | 无长期留存，重启可能丢未消费消息 |
+| 直接写 PG 分区表 | 试点期，计量 QPS < 100 | 网关强依赖 DB，可用性耦合 |
+
+**最小可用形态**：试点期直接写 PG 分区表 + 每日归档对象存储；上量后再换 Kafka。**不要在试点期就上 Kafka**——那是提前把运维复杂度买进来，而试点期最缺的恰是运维人力。
+
+### 3.4 对象存储：必需品，不是可选项
+
+四处都在用它，任一处缺失就断一条链：
+
+| 用途 | 断了会怎样 |
+|---|---|
+| 权重与适配器分发 | 引擎冷启动无处拉取，节点扩容直接失败 |
+| KV L3 / 前缀缓存持久化 | 跨天复用失效，缓存收益归零 |
+| 日志与审计归档 | 等保「留存 6 个月」无法兑现 |
+| 批处理中间态 | 离线推理的输入与结果无处落 |
+
+部署形态：S3 兼容（自建 MinIO / 云 OSS）。最小配置要点三条：**版本化 + 生命周期 + 桶策略三分**（`weights` 只读、`cache` 可丢、`logs` 只追加）；给引擎侧一个只读凭证、平台侧一个读写凭证；**任何场景都不要用 root 凭证**。
+
+### 3.5 审计日志：等保与备案的硬门槛
+
+```text
+必记四要素：who（主体 + key 前缀）· when（时间戳，全链路 NTP 对齐）
+            · what（动作 + 对象）· result（成功 / 拒绝 / 越权）
+必记事件：登录 · key 创建与吊销 · 配额变更 · 模型上下线 · 配置变更 · 越权尝试
+留存：≥6 个月（等保三级常见要求，具体以测评机构口径为准）
+检索：按 tenant + 时间范围 + 动作类型秒级返回
+```
+
+**"有日志"和"可审计"是两件事**：只把 JSON 落到对象存储、不建索引，等于存了一堆查不了的文件。落法是热冷分离——热数据入 PG（30–90 天，可查）保证日常检索，冷数据转 Parquet 归档对象存储，需要时用 Trino/DuckDB 查。
+
+### 3.6 试点最小可用 vs 生产级
+
+| 组件 | 试点（POC） | 生产级 |
+|---|---|---|
+| 关系库 | 单实例 PG + 每日 `pg_dump` | PG 主备（Patroni / CloudNativePG）+ PITR |
+| 事件管道 | 直接写 PG 分区表 | Kafka/Redpanda + 消费者幂等 |
+| 对象存储 | MinIO 单节点 | MinIO 纠删码 4 节点 / 云 OSS |
+| 审计 | PG 表 + 手工查询 | 热表 + 归档 + 查询 API |
+| 备份 | 每日全量 | PITR + 跨机房 + 季度演练（见 [7.8 备份与容灾剧本](/deploy-eng/backup-and-dr-runbook)） |
+
+> **这一节的存在理由**：数据面缺一个组件，性能差一截；控制面缺一个组件，**平台根本不能对外营业**——没有库就没法开租户，没有账本就收不到钱，没有审计就过不了等保。技术手册讲 MaaS 时最容易只讲推理链路，那是不完整的 MaaS。
+
+## 4. 四大难题的工程答案
+
+### 4.1 高性能（吞吐）
 
 | 问题 | 现象 | 方案 | 验证 |
 |---|---|---|---|
@@ -102,7 +225,7 @@ sidebar_position: 3.29
 
 **高性能基线配方**（P0→P3，第 4.8 篇）：缓存+路由 → budget/并发调优 → FP8 KV → 权重量化 → 投机解码 → PD 分离 → 分层缓存。
 
-### 3.2 高可用
+### 4.2 高可用
 
 | 问题 | 现象 | 方案 | 验证 |
 |---|---|---|---|
@@ -117,7 +240,7 @@ sidebar_position: 3.29
 
 **可用性目标参照**：副本级 RTO 秒级、AZ 级分钟级、Region 级十分钟级；SLO 99.9% → 月度错误预算 43 分钟。
 
-### 3.3 低延迟
+### 4.3 低延迟
 
 | 问题 | 现象 | 方案 |
 |---|---|---|
@@ -131,7 +254,7 @@ sidebar_position: 3.29
 
 **延迟预算分解**（第 3.17 篇）：E2E SLO 反推到每段；排队预算显式分配。
 
-### 3.4 大规模连接
+### 4.4 大规模连接
 
 | 问题 | 现象 | 方案 |
 |---|---|---|
@@ -144,7 +267,7 @@ sidebar_position: 3.29
 
 详见专题：[大规模连接工程](/part3/large-scale-connections)。
 
-## 4. 容量参考配置（一个具体例子）
+## 5. 容量参考配置（一个具体例子）
 
 ```text
 场景：200 QPS 峰值，ISL P90 2k / OSL P90 500，多轮占 60%，SLO：TTFT P99 ≤ 2s、ITL P90 ≤ 30ms
@@ -162,7 +285,7 @@ sidebar_position: 3.29
 最终：32 卡 = P 池 16 卡（4 副本 × TP4）+ D 池 12 卡（3 副本 × TP4）+ 缓冲 4 卡
 ```
 
-## 5. 从实验室到生产的演进
+## 6. 从实验室到生产的演进
 
 ```text
 实验 4（单机 compose）→ 实验 5（PD 分离）→ 本篇架构（K8s 化）
@@ -175,7 +298,7 @@ sidebar_position: 3.29
 
 对应部署实战：[生产级 MaaS 部署实验](/labs/deploy-production-maas)（完整 K8s 清单）。
 
-## 6. 反模式清单
+## 7. 反模式清单
 
 | 反模式 | 后果 |
 |---|---|
@@ -186,8 +309,11 @@ sidebar_position: 3.29
 | 只监控 GPU 利用率 | 错过排队/缓存/连接瓶颈 |
 | 容量按峰值长度规划 | 严重过配 |
 | 缓存当强依赖 | Redis 一停全线故障 |
+| 控制面只画框不建库 | 配额、账本、审计三件事全部落不了地（见第 3 节） |
+| 计量同步写计费库 | DB 抖一下，要么丢账要么拒绝请求 |
+| 审计只落文件不建索引 | 有日志但查不出来，等保过不了 |
 
-## 7. 上线前总检查清单
+## 8. 上线前总检查清单
 
 ```text
 架构完整性：
@@ -210,11 +336,19 @@ sidebar_position: 3.29
 运维：
   □ 声明式管理面 + 灰度发布 + 容量规划周期化
   □ runbook 与故障库同步
+控制面状态（第 3 节）：
+  □ 关系库主备 + PITR，且做过一次真实恢复
+  □ 配额变更秒级生效（版本号机制验证过）
+  □ 账本 append-only 且幂等键生效（重放不重复扣费）
+  □ 审计可按下发维度检索，留存 ≥6 个月
+  □ 对象存储三个桶策略分离，引擎侧只有只读凭证
 ```
 
 ## 小结
 
 生产级 MaaS 不是某个组件，而是**九层架构 × 四大难题的系统工程**。本篇给出默认答案与验证方法；真正的生产化，在于每一层都用自己的数据回答"为什么这样配"——而那正是实验 4–9 与调优手册的用途。
+
+还有一层最容易被整个忘掉：**控制面存储**（第 3 节）。数据面缺组件是性能差一截，控制面缺库是平台根本不能营业——没库开不了租户，没账本收不到钱，没审计过不了等保。选型时把它当"部署组件"而不是"业务开发"来看，是自建 MaaS 与自建 demo 的分界线。
 
 ## 参考资料
 

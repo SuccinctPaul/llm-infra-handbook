@@ -1,7 +1,7 @@
 ---
 title: 5.1 机房与异构机器部署架构
 description: 自建机房第一步：异构的三个来源（代际/厂商/形态）、NVLink 域与 IB/RoCE 网络拓扑、存储分层、供电与液冷约束、亲和域调度原则与参考拓扑。
-sidebar_position: 5.2
+sidebar_position: 5.1
 ---
 
 # 5.1 机房与异构机器部署架构
@@ -48,6 +48,17 @@ NVLink/NVSwitch 提供 900 GB/s（H100 节点）量级的域内带宽。张量�
 | InfiniBand NDR/XDR | 400 Gb/s 起 | 大规模 PP/EP/CP、KV 传输 | 网卡选型（CX-7）与 rail 设计强相关；丢包重传要监控 |
 | RoCEv2 | 100/200 Gb/s | 成本敏感的中等规模 | **必须**配 PFC/ECN，否则丢包引发 TCP -style 塌陷；和无损网络要求高的存储争抢 |
 | 普通 TCP/IP | 10/25 Gb/s | 管理面、日志、模型分发 | 不能承载 KV 传输 |
+
+**RoCE 家族不止一种，选型时问清是哪一种**（这直接决定上面"必须配 PFC/ECN"是否适用）：
+
+| 变体 | 承载 | 无损要求 | 备注 |
+|---|---|---|---|
+| RoCEv1 | 链路层 Ethertype，同二层 | PFC/ECN | 不能跨路由段，大规模组网受限 |
+| RoCEv2 | UDP 封装，可跨三层 | PFC/ECN | 主流形态，但无损配置落在交换机 DSCP 标记上，跨运营域易失效 |
+| iWARP | TCP 承载 | 依赖 TCP 自身重传 | 不需要无损网络配置，部署简单；大规模 all-to-all 性能低于 RoCE |
+| 云上变体（AWS EFA、阿里 eRDMA、部分厂商自研） | 厂商自有协议 | 由云平台托管 | 只能用在对应云/专线环境，**不要在方案里假设可迁移** |
+
+判据：客户说"有 RDMA"时要追问是 IB、RoCEv1/v2 还是云上变体——三者的组网要求、排障工具与迁移成本完全不同。跨机房场景额外注意：**RoCE 的无损配置一般不跨机房**，同城双活的第二机房通常只能跑 TCP（见 [ha-dr](/part5/ha-dr)）。
 
 **Rail-optimized 设计**（大规模标配）：网卡按 rail 编号，GPU i 只与对端 GPU i 高速互联，减少 all-to-all 的路径冲突。部署时确认交换机的 rail 连线正确——**连线错误的表现是"能通但慢 10 倍"**，这类故障极难定位（见 [troubleshooting](/part3/troubleshooting)）。
 
@@ -116,12 +127,31 @@ NVLink/NVSwitch 提供 900 GB/s（H100 节点）量级的域内带宽。张量�
 | 权重加载偶发极慢 | 多个 rank 抢同一份全量权重 | S1 磁盘 IO 监控 | 按 rank 切分 + 本地缓存 |
 | 国产卡节点"离线" | 软件栈版本不匹配 | 厂商日志 | 独立集群 + 独立发版节奏 |
 
+## 机房验收清单（进场第一周跑完）
+
+新机房/新机柜进场后，先用这张清单验收再谈部署——**在未验收的机房里做性能调优，是在给机房施工方打工**。每项都要有数字，写进《机房能力卡》（[datacenter-architecture](/part4/datacenter-architecture)）：
+
+| # | 验收项 | 命令/方法 | 通过判据 |
+|---|---|---|---|
+| 1 | 供电余量 | 机房 PDU 额定 vs 实载 | 满载后仍有余量（不低于 20%），无掉电记录 |
+| 2 | 散热能力 | 满载压测 30 分钟后 `nvidia-smi -q -d TEMPERATURE` | 温度 < 83℃ 且无 `SW Thermal Slowdown` |
+| 3 | NVLink 域完整性 | `nvidia-smi topo -m` | 同域卡间为 NV#，无 SYS（SYS = 走了 PCIe） |
+| 4 | IB/RoCE 链路 | `ibdiagnet` / 端口错误计数器 | 无错误；链路速率协商到标称值 |
+| 5 | rail 连线 | 对拍交换机连线表 | 与设计一致（错误表现是"能通但慢 10×"） |
+| 6 | 存储带宽 | S1 NVMe 顺序读实测 | 达到规格的 80% 以上 |
+| 7 | 时间同步 | `chronyc tracking` | offset 在毫秒级内，有稳定 NTP 源 |
+| 8 | 固件/驱动基线 | `nvidia-smi` + BMC 版本 | 与 Stack Manifest 一致，记录在案 |
+
+清单不过项的处理：①②不过 → 找机房方，不要自行"优化部署形态"绕过去；③④⑤不过 → 网络方整改，整改前不上多机并行；⑥⑦不过 → 存储与机房方；⑧不过 → 纳入版本矩阵管理（[stack-version-matrix](/deploy-eng/stack-version-matrix)）。
+
 ## 与其他章的关系
 
 - 资源怎么在这些域里分 → [resource-management](/part5/resource-management)
 - 通信算法与这些拓扑的匹配 → [collective-communication](/part2/collective-communication)
 - EP 度与域大小的定量关系 → [moe-serving-deep-dive](/part2/moe-serving-deep-dive)
 - KV 池的机器规划 → [lmcache-cost](/part5/lmcache-cost)
+- 机房验收的工程深挖与故障证据 → [datacenter-architecture](/part4/datacenter-architecture)
+- 施工期的网络与端口需求 → [network-and-ports](/deploy-eng/network-and-ports)
 ## 本章小结
 
 - 异构有三个来源：代际混布、厂商混布、形态分化；对策是亲和域隔离，同构池内调度，跨域流量显式声明。

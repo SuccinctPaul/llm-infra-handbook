@@ -135,6 +135,22 @@ ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
 □ overlap 行为按 batch regime 配置（而非全局开关）
 ```
 
+## 9. 从算法到代码：编程视角最小集
+
+上面的 ring/tree、消息量公式是"算法视角"；真正改通信性能时还需要"编程视角"。最小集是四步：
+
+```text
+1) verbs 四对象：PD → MR（注册内存拿 lkey/rkey）→ QP（RC）→ CQ（poll 完成）
+2) GPUDirect RDMA：让网卡直接 DMA 显存，前提是 GPU 与网卡同 PCIe switch
+3) NCCL 两旋钮：ALGO（Ring/Tree/NVLS）× PROTO（Simple/LL/LL128）
+4) 微基准分层：ib_write_bw（链路）→ all_reduce_perf（算法）→ 应用 benchmark
+```
+
+排查顺序必须是**链路 → 集合通信 → 应用**。跳过前两层直接调引擎参数，最常见的结局是把应用层的消息切分问题误判成网络问题。
+
+- 编程细节与最小伪码：[深挖 · RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive)
+- 动手跑曲线与对照表：[实验 16 · RDMA 集合通信微基准](/labs/rdma-collective-lab)
+
 ## 小结
 
 多卡性能的差距很少来自"卡不够快"，而来自**通信算法与拓扑的错配**。先测绘拓扑、再判定 regime、最后选算法——这个顺序颠倒不得。

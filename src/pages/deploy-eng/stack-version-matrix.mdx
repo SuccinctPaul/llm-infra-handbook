@@ -1,7 +1,7 @@
 ---
 title: 7.1 全栈版本兼容矩阵与升级评估
 description: 交付现场第一杀手是版本不匹配：OS/驱动/CUDA/container runtime/引擎/CANN 的全栈兼容矩阵、版本选择规则、升级评估五步法、版本不匹配的症状对照表。
-sidebar_position: 7.2
+sidebar_position: 7.1
 ---
 
 # 7.1 全栈版本兼容矩阵与升级评估
@@ -100,6 +100,20 @@ torch: "2.7.x"
 notes: "升级评估见 ADR-003；回滚镜像 registry.internal/vllm:0.10.x"
 ```
 
+**Manifest 对账命令**（交付验收时逐条跑，输出贴进 Stack Manifest 的"实测"列——版本号以官方文档与现场实测为准）：
+
+```bash
+# 每层版本的事实来源；右边是"应该看到什么"
+uname -r                                          # 5.10.0-136 之类，与 manifest 的 kernel 一致
+nvidia-smi --query-gpu=driver_version --format=csv,noheader   # 550.54.15（单值，无表头）
+nvidia-smi | grep "CUDA Version"                  # 12.4（驱动支持的上限，不是运行时版本）
+docker run --rm --gpus all vllm:0.11 nvidia-smi   # 容器内同样可见 GPU；看不到就是 toolkit 问题
+kubectl version --short 2>/dev/null | grep Server # v1.30.x
+python -c "import torch;print(torch.__version__, torch.version.cuda)"   # 2.7.x 12.4
+```
+
+判据：任何一行与 Manifest 不一致 → 先查是"记错了"还是"装错了"；两者都不是，就是镜像/驱动被换过，按 6.5 的变更纪律回溯。
+
 **这份文件的价值**：事故复盘时“第一嫌疑永远是变更”（6.5），没有版本事实的复盘是猜谜。
 
 ## 常见陷阱
@@ -118,6 +132,13 @@ notes: "升级评估见 ADR-003；回滚镜像 registry.internal/vllm:0.10.x"
 - [ ] Stack Manifest（含每层版本与理由）
 - [ ] 黄金组合清单（团队维护，≤3 个）
 - [ ] 升级评估五步记录（每次升级一份 ADR）
+
+## 本章小结
+
+- 版本栈六七层，任何两层错位都表现为"起不来"或"能跑但慢"——先画矩阵再施工，这是返工率最高的环节。
+- 客户既有环境只动必须动的层：动客户的驱动/内核是变更事故，政治风险大于技术风险。
+- 信创是强绑定不是弱兼容：验证对象是"CANN + 适配层 + 目标模型"三元组，POC 第一阶段就要跑完整模型。
+- Stack Manifest 是事故复盘的起点："第一嫌疑永远是变更"，没有版本事实的复盘是猜谜。
 
 ## 参考资料
 

@@ -1,7 +1,7 @@
 ---
 title: 附录 C · 开源项目清单
 description: 推理全栈开源项目：定位、成熟度与集成关系。
-sidebar_position: 5.3
+sidebar_position: 10.3
 ---
 
 # 附录 C · 开源项目清单
@@ -16,6 +16,8 @@ sidebar_position: 5.3
 | [TGI](https://github.com/huggingface/text-generation-inference) | HF 生态引擎 | Apache-2.0 | Inference Endpoints 后端 |
 | [MLC-LLM](https://github.com/mlc-ai/mlc-llm) | 编译式部署 | Apache-2.0 | 多平台含消费级 GPU |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | CPU/端侧 | MIT | GGUF 生态 |
+| [LMDeploy](https://github.com/InternLM/lmdeploy) | InternLM 生态、TurboMind 双引擎 | Apache-2.0 | W4A16 / KV int8；persistent batching |
+| [LightLLM](https://github.com/ModelTC/lightllm) | Token Attention、多进程模块化 | Apache-2.0 | 精简引擎，适合读码 |
 | [dInfer](https://github.com/inclusionAI/dInfer) | 扩散语言模型推理 | — | 步级调度、缓存与并行解码；LLaDA2.0 的对照组引擎 |
 
 ## 服务框架与平台
@@ -25,6 +27,7 @@ sidebar_position: 5.3
 | [llm-d](https://github.com/llm-d/llm-d) | K8s 原生推理服务栈 | CoreWeave/Google/IBM/NVIDIA/Red Hat |
 | [AIBrix](https://github.com/vllm-project/aibrix) | 推理控制面全集 | 字节跳动 |
 | [Dynamo](https://github.com/ai-dynamo/dynamo) | 分离式推理编排 | NVIDIA |
+| [Grove](https://github.com/ai-dynamo/grove) | K8s 多组件推理编排 API（层级 gang / 拓扑感知 / 多级弹性） | NVIDIA |
 | [KServe](https://github.com/kserve/kserve) | K8s 声明式服务 | CNCF |
 | [Ray Serve](https://github.com/ray-project/ray) | Python 原生分布式服务 | Anyscale |
 | [BentoML](https://github.com/bentoml/BentoML) | 模型服务化框架 | BentoML |
@@ -44,6 +47,10 @@ sidebar_position: 5.3
 | 项目 | 定位 |
 |---|---|
 | [FlashAttention](https://github.com/Dao-AILab/flash-attention) | 高效注意力 kernel |
+| [FlashInfer](https://github.com/flashinfer-ai/flashinfer) | 高性能注意力/采样 kernel 库；vLLM 在 Blackwell 上的主 kernel 后端（注意力 / MoE） |
+| [TileLang](https://github.com/tile-ai/tilelang) | Python tile DSL，编译到 CUDA/HIP（DeepSeek 系 kernel 常用） |
+| [TileKernels](https://github.com/deepseek-ai/TileKernels) | DeepSeek 用 TileLang 实现的算子库：MoE 路由、量化、Engram 等 |
+| [ThunderKittens](https://github.com/HazyResearch/ThunderKittens) | 汇编级 tile 原语，面向 Hopper/Blackwell 的注意力/MoE |
 | [DeepEP](https://github.com/deepseek-ai/DeepEP) | 专家并行通信库 |
 | [xgrammar](https://github.com/mlc-ai/xgrammar) | 约束解码 |
 | [CUTLASS](https://github.com/NVIDIA/cutlass) | GEMM 模板库 |

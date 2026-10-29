@@ -1,0 +1,216 @@
+---
+title: 7.13 国产加速卡与信创环境落地
+description: 昇腾 / DCU / MLU 三条路线的现场落地：驱动与 CANN 版本核对、容器设备透传、拓扑与集合通信、算子缺口与降级方案、信创验收口径——每条都给可执行命令与判据。
+sidebar_position: 7.13
+---
+
+# 7.13 国产加速卡与信创环境落地
+
+> 遇到“客户要求信创”时，真正的难点不是买不到卡，而是**买到了卡但跑不起来、跑起来了但精度不对、精度对了但性能只有预期的一半**。本页把这条链路拆成可验证的六步，每步给命令与判据。
+
+## 什么时候需要这一页
+
+不是所有信创项目都需要国产加速卡。先分清三种情形，处理方式完全不同：
+
+| 情形 | 客户实际要求 | 你要做的事 |
+|---|---|---|
+| **信创 OS/CPU  only** | 麒麟/统信 + 鲲鹏/海光服务器，加速卡仍是 NVIDIA | 只做 OS 与内核适配（本页第 4 节），引擎与卡的问题按 [7.1](/deploy-eng/stack-version-matrix) 常规处理 |
+| **信创 + 国产加速卡** | 全栈国产，卡换成昇腾/DCU/MLU | 本页全部六节都要走；POC 阶段就要验算子覆盖 |
+| **混合异构** | 存量 NVIDIA + 新增国产卡并存 | 分池部署（[5.11](/part5/multi-model)），两套镜像、两套监控、两套调参 |
+
+**接单判断**：如果客户是「信创 + 国产卡」且你的团队没有该卡型的交付经验，按 [6.8](/delivery/pricing-and-unit-economics) 的首单规则处理——加价 30% 或拒绝。国产卡的坑不是文档能穷举的，需要现场时间。
+
+## 1. 三条路线的技术实质
+
+国产卡不是“另一家的 GPU”，它们的软件栈差异决定了迁移成本：
+
+| 路线 | 代表卡型 | 软件栈 | 推理引擎入口 | 迁移成本主要在哪 |
+|---|---|---|---|---|
+| 昇腾 Ascend | 910B / 910C（训练推理）、310P（推理） | CANN（驱动 + 固件 + toolkit + HCCL） | vLLM-Ascend 插件、MindIE | 算子覆盖 + CANN 版本绑定 + 图模式 |
+| 海光 DCU | Z100 / K100 | ROCm 系（HIP） | vLLM ROCm 分支、SGLang | HIP 兼容性 + 部分 kernel 需重编译 |
+| 寒武纪 MLU | MLU370 / 590 | Neuware（CNToolkit + CNNL） | 厂商适配版引擎、自研服务 | 引擎生态最窄，通常要厂商驻场 |
+
+**选型判据（按优先级）**：
+
+1. **客户已采购什么就用什么**——信创项目里卡往往是上级定的，不是你能选的；
+2. 客户未定且要社区生态 → 昇腾（vLLM-Ascend 与 SGLang 都有活跃适配）；
+3. 客户已有 ROCm/HIP 经验 → DCU；
+4. 客户要“全栈可控 + 厂商兜底” → MindIE（华为自研栈，商业支持完整，但生态封闭）。
+
+> 版本对应关系（CANN ↔ 驱动 ↔ torch_npu ↔ vllm-ascend）变化极快，且**必须严格匹配**。本页所有版本号仅作示例，实际以各项目官方发布说明为准。
+
+## 2. 昇腾落地：六步验证链
+
+昇腾的问题几乎全部集中在“版本链没对齐”和“算子没覆盖”。按顺序验，任一步失败就不要往下走。
+
+### 第 1 步：驱动与固件（最底层，先确认卡是活的）
+
+```bash
+npu-smi info                        # 卡列表、健康状态、显存、温度、功耗
+npu-smi info -t board -i 0          # 单卡板卡信息（型号、固件版本）
+cat /usr/local/Ascend/driver/version.info   # 驱动版本（与固件版本必须配套）
+```
+
+判据：`npu-smi info` 能列出全部卡且 `Health` 为 `OK`；驱动版本与固件版本**成对匹配**（版本配套表以华为官方文档为准）。出现 `Health: Alarm` 或卡缺失，先查 `dmesg | grep -i davinci` 与 BMC 侧告警，不要继续装 CANN。
+
+### 第 2 步：CANN toolkit（引擎的地基）
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+echo $ASCEND_HOME_PATH                # 应输出 toolkit 安装路径
+cat $ASCEND_HOME_PATH/version.cfg     # toolkit 版本
+```
+
+判据：环境变量生效且 `version.cfg` 版本与第 1 步的驱动版本在**同一配套表**内。这一步最容易被跳过——很多“算子找不到”的报错，根因是 toolkit 与驱动版本错配。
+
+### 第 3 步：框架侧（torch + torch_npu）
+
+```bash
+python -c "import torch, torch_npu; print(torch.__version__, torch_npu.__version__)"
+python -c "import torch; print('npu available:', torch.npu.is_available()); print('count:', torch.npu.device_count())"
+python -c "import torch; x=torch.randn(1024,1024).npu(); print((x@x).sum().item())"
+```
+
+判据：`npu available: True`、`count` 等于物理卡数、矩阵乘能跑出数值。`torch_npu` 版本与 `torch` 版本是**强绑定**关系（一个 torch_npu 只支持特定 torch 小版本），装错就是一堆 `undefined symbol`。
+
+### 第 4 步：容器设备透传（私有化部署的实际形态）
+
+昇腾容器不能只挂 `--gpus`，要透传一组设备节点与驱动目录：
+
+```bash
+docker run -it --rm \
+  --device=/dev/davinci0 --device=/dev/davinci1 \
+  --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64 \
+  <image> npu-smi info
+```
+
+K8s 场景用 Ascend Device Plugin 暴露 `huawei.com/Ascend910` 资源，Pod 里 `resources.limits` 申请即可——**注意它不支持像 `nvidia.com/gpu` 那样的 MIG 细粒度切分**，隔离靠整卡或厂商的虚拟化方案（[5.9](/part5/multi-tenant) 的隔离分级在这种卡上要重新评估）。
+
+判据：容器内 `npu-smi info` 只看到申请到的卡（不是全部卡），且引擎能正常初始化。
+
+### 第 5 步：拓扑与集合通信（多卡必查）
+
+```bash
+npu-smi info -t topo          # HCCS / PCIe 连接关系
+ls /sys/class/net | grep -i hccn   # 多机 RoCE 网卡（HCCN 平面）
+```
+
+判据：TP 组内的卡走 HCCS（片间高速互联）而非 PCIe 绕行；多机 PP/EP 时 HCCN 网卡与 IP 规划正确。**昇腾多机对网络平面的要求比 NVIDIA 更严**——HCCN 配错表现为集合通信 hang 住而不是报错，排查成本极高。
+
+### 第 6 步：引擎启动与算子覆盖
+
+```bash
+# 启动方式以 vllm-ascend 官方文档为准；关键是先小规模跑通
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 python -m vllm.entrypoints.openai.api_server \
+  --model /models/Qwen3-32B --tensor-parallel-size 4 --max-model-len 8192
+curl -s localhost:8000/v1/models
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"/models/Qwen3-32B","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":16}'
+```
+
+判据：模型能加载、能出 token、**输出不是乱码或重复**（乱码往往是某算子回退到 CPU 或精度类型不对）。加载失败先看日志里有没有 `not implemented for npu` 或 `fallback to cpu` 字样——这两个关键词就是算子缺口。
+
+## 3. 算子缺口的处理顺序
+
+国产卡跑推理最常见的阻塞是“某个算子没有 NPU 实现”。处理顺序（从便宜到贵）：
+
+| 顺序 | 手段 | 代价 | 适用 |
+|---|---|---|---|
+| 1 | 换引擎版本 / 换 CANN 版本 | 低（重装） | 新版本已支持该算子 |
+| 2 | 换模型精度（FP16 而非 FP8/BF16） | 低（掉点可接受） | 该精度路径有实现 |
+| 3 | 关掉依赖该算子的特性（结构化输出、投机解码、某些量化 kernel） | 中（功能降级） | 客户能接受降级 |
+| 4 | 换模型（同能力级别的其他开源模型） | 中（重新验收） | 有等价替代 |
+| 5 | 自己写算子（Triton/Ascend C） | 高（周级） | 长期项目且算子简单 |
+| 6 | 找厂商支持 | 中（排期不可控） | 有商业合同与支持通道 |
+
+**纪律**：降级方案必须在方案设计阶段就写进文档并与客户确认——「若算子不支持，结构化输出退化为 JSON mode 并在网关侧校验」这类句子，是 [6.3](/delivery/enterprise-deployment) 明确要求的内容。验收时才发现要降级，就是返工。
+
+## 4. 信创 OS 与 CPU 层（即使卡是 NVIDIA 也要过）
+
+国产 OS 的坑集中在三处：内核版本、glibc、以及安全策略。
+
+```bash
+cat /etc/os-release                  # 发行版与版本（麒麟 / 统信 UOS / openEuler）
+uname -r                             # 内核版本（容器内核对 GPU 驱动有最低要求）
+ldd --version | head -1              # glibc 版本（预编译 wheel 常因它不匹配）
+getenforce 2>/dev/null || sestatus   # SELinux 状态（会拦截设备节点访问）
+```
+
+逐项判据与处置：
+
+| 检查项 | 常见问题 | 处置 |
+|---|---|---|
+| 内核版本 | 低于驱动要求，装驱动直接失败 | 升级内核或改用厂商提供的适配版驱动；**升级内核要客户审批**（生产机变更） |
+| glibc | 引擎 wheel 要求更高 glibc | 用容器交付（镜像内自带运行时），不要试图升宿主机 glibc——那是把主机搞坏的最快方式 |
+| SELinux / 安全加固 | 拦截 `/dev/nvidia*`、共享内存 | 加策略或容器用 `--security-opt label=disable`；生产上优先加策略而非关全部 |
+| 大页与 NUMA | 国产 CPU 多 NUMA 域，内存带宽差异大 | `numactl -H` 看域；引擎进程绑到卡的本地 NUMA 域；开 THP 或显式大页 |
+| 时间同步 | 多机集合通信依赖时钟 | 统一 NTP/chrony 源（客户内网常有自建源） |
+
+**国产 CPU 的性能预期要提前对齐**：鲲鹏/海光的多核性能与 x86 有差异，CPU 侧工作（tokenize、文档解析、Python 调度）可能成为瓶颈。压测时把 CPU 利用率一起采，否则会把“CPU 打满导致的 TTFT 高”误判为卡不行。
+
+## 5. 能力矩阵：交付前必须逐行确认
+
+这张表不是让你抄，是让你**在 POC 阶段逐行填**——填不出来的行就是风险项。
+
+| 能力 | 昇腾 | DCU | MLU | 填完后做什么 |
+|---|---|---|---|---|
+| 主力模型加载（FP16/BF16） | 待验 | 待验 | 待验 | 不支持则换模型 |
+| 量化推理（FP8/INT8/AWQ） | 待验 | 待验 | 待验 | 不支持则降精度并重跑验收 |
+| 张量并行（TP） | 待验 | 待验 | 待验 | 决定单机最大模型 |
+| 多机 PP / EP | 待验 | 待验 | 待验 | 决定能否上大 MoE |
+| 前缀缓存 / PagedAttention | 待验 | 待验 | 待验 | 影响成本模型 |
+| 投机解码 | 待验 | 待验 | 待验 | 影响 TTFT 承诺 |
+| 结构化输出（JSON Schema） | 待验 | 待验 | 待验 | 影响业务功能 |
+| 多 LoRA 热加载 | 待验 | 待验 | 待验 | 影响多租户方案 |
+| 指标导出（Prometheus） | 待验 | 待验 | 待验 | 缺失则自建采集（[5.4](/part5/observability)） |
+
+填表纪律：**“待验”不许留到验收阶段**。每一项在 POC 期用最小用例验一遍，不支持的立刻进降级方案。
+
+## 6. 信创项目的验收口径
+
+信创验收与常规项目有两点不同，必须在合同/SOW 里写清（[6.7](/delivery/contracts-and-liability)）：
+
+1. **精度对齐是独立验收项**：国产卡上同一模型、同一量化的输出，要与基线（x86 + NVIDIA 或客户既有环境）做**逐条比对**。指标用 golden set 的一致率，阈值签约前定。不要用“看起来差不多”过验收。
+2. **性能承诺要标环境**：TTFT/吞吐的承诺值必须注明测试环境（卡型、卡数、模型、量化、负载画像）。国产卡上直接沿用 NVIDIA 的数字是**交付事故的常见起点**——折算系数只能实测得出，不能拍。
+
+建议的验收顺序：功能全量（含降级项）→ 精度对齐 → 性能实测 → 72 小时稳定性。前三项任一不过，不进稳定性测试。
+
+## 常见陷阱
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 装完 `torch_npu` 一 import 就 `undefined symbol` | torch 与 torch_npu 版本不配对 | 按官方配套表重装，不要混版本 |
+| 模型能加载，输出乱码/重复 | 某算子回退 CPU 或精度类型错 | 日志搜 `fallback` / `not implemented`；换精度路径 |
+| 多机集合通信 hang 住不报错 | HCCN 平面配错 / 网卡未绑 | 查 HCCN IP 规划与网卡状态；先在单机验通 |
+| 容器内看不到卡 | 设备节点未透传或 SELinux 拦截 | 补 `--device` 与驱动目录挂载；查 `dmesg` |
+| 性能只有预期的 40% | CPU 侧瓶颈 / NUMA 跨域 / 未开大页 | 采 CPU 利用率与 NUMA 命中，绑核绑域 |
+| 升级 CANN 后原来的镜像起不来 | 镜像内 toolkit 与宿主驱动错配 | 镜像与驱动同版本交付；Stack Manifest 记录（[7.1](/deploy-eng/stack-version-matrix)） |
+
+## 交付物
+
+| 交付物 | 内容要求 |
+|---|---|
+| 环境指纹 | 卡型 / 驱动 / 固件 / CANN / OS / 内核 / glibc 全版本一页 |
+| 能力矩阵 | 第 5 节表格逐行填满，含明确标注的不支持项 |
+| 降级方案文档 | 每项不支持能力对应一条降级路径，客户书面确认 |
+| 精度对齐报告 | golden set 一致率 + 差异样例（不是"看起来差不多"） |
+| 性能实测报告 | 注明环境口径与负载画像，不沿用 NVIDIA 数字 |
+| 信创验收记录 | 四段：功能 / 精度 / 性能 / 稳定性，含签字页 |
+
+## 本章小结
+
+- 先分清三种情形：只信创 OS、信创加国产卡、混合异构——处理方式完全不同，别把 OS 适配当成卡适配。
+- 昇腾按六步验：驱动固件 → CANN → torch_npu → 容器透传 → 拓扑 → 引擎，任一步版本错配，后面全是假的失败。
+- 算子缺口有六种处理手段，从换版本到自研；降级方案必须在方案阶段写进文档，不能留到验收。
+- 信创验收的精度对齐与性能口径是独立验收项，性能数字必须标环境——沿用 NVIDIA 的数字是交付事故起点。
+
+## 参考资料
+
+- [6.3 企业私有化特有工程](/delivery/enterprise-deployment)：信创与国产化的商务与技术边界
+- [深挖 · 加速器硬件与路线](/part2/accelerators)：昇腾/DCU 的硬件规格与软件栈结构（本页只讲怎么施工）
+- [7.1 全栈版本兼容矩阵](/deploy-eng/stack-version-matrix)：版本事实与 Stack Manifest
+- [中国开源推理生态专题](/part4/china-ecosystem)：昇腾路线与国产 GPU 路径的生态视角
+- [5.11 多模型异构部署](/part5/multi-model)：混合异构的分池方案
+- 华为 CANN / vllm-ascend、海光 ROCm、寒武纪 Neuware 官方文档（版本配套表与接口以各自官方文档为准）

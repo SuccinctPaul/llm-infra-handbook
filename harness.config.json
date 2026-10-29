@@ -4,106 +4,423 @@
   "sidebarConfig": "vocs.config.ts",
   "structureSpec": "structure.md",
   "rulesCatalog": ".agents/rules/catalog.json",
-
   "pageTypes": {
-    "deep": {
-      "match": ["part*/*-deep-dive.mdx", "part*/*-deep-dive.md"],
+    "delivery-index": {
+      "match": [
+        "delivery/index.mdx",
+        "deploy-eng/index.mdx"
+      ],
+      "extension": ".mdx",
+      "requireSections": [],
+      "maxLines": 300
+    },
+    "delivery": {
+      "match": [
+        "delivery/*.mdx"
+      ],
       "extension": ".mdx",
       "requireSections": [
-        ["小结", "TL;DR"],
-        ["参考资料", "延伸阅读"]
+        [
+          "小结",
+          "TL;DR"
+        ],
+        [
+          "参考资料",
+          "延伸阅读"
+        ],
+        [
+          "交付物"
+        ]
+      ],
+      "maxLines": 700,
+      "requireReferenceSection": true
+    },
+    "deploy-eng": {
+      "match": [
+        "deploy-eng/*.mdx"
+      ],
+      "extension": ".mdx",
+      "requireSections": [
+        [
+          "小结",
+          "TL;DR"
+        ],
+        [
+          "参考资料",
+          "延伸阅读"
+        ],
+        [
+          "交付物"
+        ]
+      ],
+      "maxLines": 700,
+      "requireReferenceSection": true
+    },
+    "deep": {
+      "match": [
+        "part*/*-deep-dive.mdx",
+        "part*/*-deep-dive.md"
+      ],
+      "extension": ".mdx",
+      "requireSections": [
+        [
+          "小结",
+          "TL;DR"
+        ],
+        [
+          "参考资料",
+          "延伸阅读"
+        ]
       ],
       "maxLines": 700,
       "requireReferenceSection": true
     },
     "labs": {
-      "match": ["labs/**"],
+      "match": [
+        "labs/**"
+      ],
       "extension": ".mdx",
       "requireSections": [
-        ["小结", "TL;DR"],
-        ["参考资料", "延伸阅读"]
+        [
+          "小结",
+          "TL;DR"
+        ],
+        [
+          "参考资料",
+          "延伸阅读"
+        ]
       ],
       "maxLines": 700,
       "requireReferenceSection": true
     },
     "part-index": {
-      "match": ["part*/index.mdx", "part*/index.md"],
+      "match": [
+        "part*/index.mdx",
+        "part*/index.md"
+      ],
       "extension": ".mdx",
       "requireSections": [],
       "maxLines": 300
     },
     "chapter": {
-      "match": ["part*/*.mdx", "part*/*.md"],
+      "match": [
+        "part*/*.mdx",
+        "part*/*.md"
+      ],
       "extension": ".mdx",
       "requireSections": [
-        ["小结", "TL;DR"],
-        ["参考资料", "延伸阅读"]
+        [
+          "小结",
+          "TL;DR"
+        ],
+        [
+          "参考资料",
+          "延伸阅读"
+        ]
       ],
       "maxLines": 700,
       "requireReferenceSection": true,
       "requireChapterSummary": true
     },
     "appendix": {
-      "match": ["appendix/**"],
+      "match": [
+        "appendix/**"
+      ],
       "extension": ".mdx",
       "requireSections": [],
       "maxLines": 900
     },
     "reference": {
-      "match": ["reference/**", "introduction/**"],
+      "match": [
+        "reference/**",
+        "introduction/**"
+      ],
       "extension": ".mdx",
       "requireSections": [],
       "maxLines": 900
     },
     "default": {
-      "match": ["**/*"],
+      "match": [
+        "**/*"
+      ],
       "requireSections": [],
       "maxLines": 700
     }
   },
-
   "thresholds": {
     "maxLines": 700,
     "maxHeadingDepth": 4,
     "maxConsecutivePoints": 5,
     "pointLengthForCollapse": 60
   },
-
   "bannedTerms": [
-    "赋能", "一站式", "强大", "海量", "革命性", "颠覆", "显著提升", "大幅改善",
-    "值得注意的是", "需要指出的是", "总而言之", "综上所述", "让我们", "深入探讨",
-    "在当今", "这标志着", "值得一试", "前景广阔", "本文认为", "本手册认为"
+    "赋能",
+    "一站式",
+    "强大",
+    "海量",
+    "革命性",
+    "颠覆",
+    "显著提升",
+    "大幅改善",
+    "值得注意的是",
+    "需要指出的是",
+    "总而言之",
+    "综上所述",
+    "让我们",
+    "深入探讨",
+    "在当今",
+    "这标志着",
+    "值得一试",
+    "前景广阔",
+    "本文认为",
+    "本手册认为"
   ],
-  "noteismTerms": ["本轮", "本次调研", "下一轮", "待补", "抓取失败", "未取到"],
-
+  "noteismTerms": [
+    "本轮",
+    "本次调研",
+    "下一轮",
+    "待补",
+    "抓取失败",
+    "未取到"
+  ],
   "allowedFenceLangs": [
-    "bash", "sh", "shell", "python", "py", "js", "javascript", "ts", "typescript", "json", "jsonc",
-    "yaml", "yml", "toml", "text", "plaintext", "diff", "console", "sql", "html", "xml", "csv",
-    "dockerfile", "dockerignore", "gitignore", "nginx", "conf", "makefile", "latex", "mermaid",
-    "protobuf", "env", "markdown", "rust", "rs", "go", "cpp", "c", "java", "kotlin", "swift",
-    "r", "julia", "haskell", "scala", "lua", "perl", "ruby", "php", "cs", "vb", "asm", "wasm",
-    "graphql", "proto", "cuda", "cmake", "docker", "nginxconf", "prometheus", "grafana", "yamlconf"
+    "bash",
+    "sh",
+    "shell",
+    "python",
+    "py",
+    "js",
+    "javascript",
+    "ts",
+    "typescript",
+    "json",
+    "jsonc",
+    "yaml",
+    "yml",
+    "toml",
+    "text",
+    "plaintext",
+    "diff",
+    "console",
+    "sql",
+    "html",
+    "xml",
+    "csv",
+    "dockerfile",
+    "dockerignore",
+    "gitignore",
+    "nginx",
+    "conf",
+    "makefile",
+    "latex",
+    "mermaid",
+    "protobuf",
+    "env",
+    "markdown",
+    "rust",
+    "rs",
+    "go",
+    "cpp",
+    "c",
+    "java",
+    "kotlin",
+    "swift",
+    "r",
+    "julia",
+    "haskell",
+    "scala",
+    "lua",
+    "perl",
+    "ruby",
+    "php",
+    "cs",
+    "vb",
+    "asm",
+    "wasm",
+    "graphql",
+    "proto",
+    "cuda",
+    "cmake",
+    "docker",
+    "nginxconf",
+    "prometheus",
+    "grafana",
+    "yamlconf"
   ],
   "headingPunctuation": [],
-
-  "frontmatterExtensions": [".mdx"],
-  "requiredFrontmatter": ["title", "description"],
-
+  "frontmatterExtensions": [
+    ".mdx"
+  ],
+  "requiredFrontmatter": [
+    "title",
+    "description"
+  ],
   "requireSections": {
-    "extendedReading": ["延伸阅读", "扩展阅读"],
-    "chapterSummary": ["本章小结", "小结"],
-    "references": ["参考资料", "延伸阅读"]
+    "extendedReading": [
+      "延伸阅读",
+      "扩展阅读"
+    ],
+    "chapterSummary": [
+      "本章小结",
+      "小结"
+    ],
+    "references": [
+      "参考资料",
+      "延伸阅读"
+    ]
   },
-
   "rules": {
     "enabled": null,
-    "disabled": ["SRC-003"]
+    "disabled": [
+      "SRC-003"
+    ],
+    "SRC-006": "warn"
   },
   "ignore": [],
-
-  "numberAllowlist": [],
-  "verifiedArtifacts": { "pypi": [], "github": [] },
+  "numberAllowlist": [
+    {
+      "name": "H100 SXM",
+      "pattern": "[0-9.]+\\s?TB/s",
+      "allowed": [
+        "3.35 TB/s",
+        "3.35TB/s",
+        "2.68 TB/s"
+      ]
+    },
+    {
+      "name": "H100 SXM",
+      "pattern": "[0-9.]+\\s?(TFLOPS|TF/s)",
+      "allowed": [
+        "989 TFLOPS",
+        "989 TF/s",
+        "495 TFLOPS"
+      ]
+    },
+    {
+      "name": "稠密算力",
+      "pattern": "[0-9.]+\\s?(TFLOPS|TF/s)",
+      "allowed": [
+        "989 TFLOPS",
+        "989 TF/s",
+        "495 TFLOPS"
+      ]
+    },
+    {
+      "name": "DGX-2",
+      "pattern": "[0-9.]+\\s?GB/s",
+      "allowed": [
+        "215 GB/s",
+        "50 GB/s"
+      ]
+    },
+    {
+      "name": "70B GQA",
+      "pattern": "[0-9.]+\\s?KiB",
+      "allowed": [
+        "320 KiB",
+        "640 KiB"
+      ]
+    }
+  ],
+  "verifiedArtifacts": {
+    "pypi": [],
+    "github": []
+  },
   "knownChapterNumbers": [],
   "checkCitationTraceability": true,
-  "defaultRequireReferenceSection": false
+  "defaultRequireReferenceSection": false,
+  "promqlExtraMetrics": [
+    "http_requests_total",
+    "redis_memory_used_bytes",
+    "redis_memory_max_bytes",
+    "moe_layer_seconds_bucket",
+    "gpu_time_seconds_total"
+  ],
+  "cliFlagAllowlist": {
+    "serve": [
+      "tensor-parallel-size",
+      "pipeline-parallel-size",
+      "data-parallel-size",
+      "enable-expert-parallel",
+      "all2all-backend",
+      "enable-eplb",
+      "eplb-config",
+      "expert-placement-strategy",
+      "distributed-executor-backend",
+      "numa-bind",
+      "numa-bind-nodes",
+      "numa-bind-cpus",
+      "api-server-count",
+      "gpu-memory-utilization",
+      "kv-cache-dtype",
+      "calculate-kv-scales",
+      "block-size",
+      "max-model-len",
+      "max-num-seqs",
+      "max-num-batched-tokens",
+      "enable-chunked-prefill",
+      "load-format",
+      "dtype",
+      "quantization",
+      "rope-scaling",
+      "seed",
+      "trust-remote-code",
+      "enforce-eager",
+      "swap-space",
+      "enable-prefix-caching",
+      "host",
+      "port",
+      "api-key",
+      "served-model-name",
+      "disable-log-stats",
+      "enable-lora",
+      "lora-modules",
+      "max-loras",
+      "max-lora-rank",
+      "enable-mixed-moe-lora-format",
+      "limit-mm-per-prompt",
+      "speculative-config",
+      "runner",
+      "convert",
+      "pooler-config",
+      "attention-backend",
+      "attention-config"
+    ],
+    "bench": [
+      "model",
+      "dataset-name",
+      "dataset-path",
+      "num-prompts",
+      "max-concurrency",
+      "request-rate",
+      "burstiness",
+      "save-result",
+      "percentile-metrics",
+      "metric-percentiles",
+      "seed",
+      "input-len",
+      "output-len",
+      "random-input-len",
+      "random-output-len",
+      "base-url",
+      "host",
+      "port"
+    ],
+    "client": [
+      "host",
+      "port",
+      "model",
+      "url"
+    ],
+    "sglang": [
+      "model-path",
+      "tp-size",
+      "dp-size",
+      "mem-fraction-static",
+      "chunked-prefill-size",
+      "schedule-policy",
+      "host",
+      "port"
+    ]
+  }
 }

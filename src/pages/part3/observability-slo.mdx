@@ -169,7 +169,7 @@ P99 端到端 ≈ T_s × ln(100) / (1 − ρ)
 histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))
 
 # 前缀缓存命中率
-sum(rate(vllm:gpu_prefix_cache_hits[5m])) / (sum(rate(vllm:gpu_prefix_cache_hits[5m])) + sum(rate(vllm:gpu_prefix_cache_queries[5m])))
+sum(rate(vllm:prefix_cache_hits_total[5m])) / (sum(rate(vllm:prefix_cache_hits_total[5m])) + sum(rate(vllm:prefix_cache_queries_total[5m])))
 
 # GPU 利用率（DCGM）
 DCGM_FI_DEV_GPU_UTIL

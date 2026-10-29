@@ -1,0 +1,174 @@
+---
+title: 深挖 · 低比特 Kernel 与反量化融合
+description: FP8/INT4/FP4 权重在 kernel 里怎么存、怎么反量化、为什么不融合就白算：per-tensor/per-group/per-token scale 的布局差异、量化误差传播上界、NVFP4 BlockScale，以及 KV FP8 反量化在 decode 下的净收益判断。
+sidebar_position: 2.35
+---
+
+# 深挖：低比特 Kernel 与反量化融合
+
+> 目标读者：已经在线上开过 FP8/INT4 但说不出「反量化这一步花掉了多少收益」的工程师。读完能算清 dequant 的开销账，并知道该把它融进哪里。
+>
+> 版本快照：FP8/INT4/NVFP4 的硬件支持范围、CUTLASS 的 epilogue 接口随版本变化，以官方文档为准。
+
+## 0. 问题定义：低比特省的是带宽，dequant 花的是额外计算
+
+```text
+权重从 FP16 压到 INT4 → 读同样的字节，能推进 4 倍的权重数据
+代价：算之前要把 INT4 还原成 FP16 → 这一步叫 dequant（反量化）
+若不融合： [ 读 INT4 ] → [ dequant 成一整块 FP16 ] → [ GEMM ]
+这样写，中间多了一次 HBM 往返，把省的带宽又花回去了
+```
+
+结论先行：**低比特的收益只在你把 dequant 融进 GEMM 的 mainloop/epilogue 时才成立**，先解压再算等于没省。
+
+## 1. 存储格式与加载路径
+
+### 1.1 三种 scale 布局
+
+| 布局 | granularity | 存储 | 精度 | 带宽开销 |
+|---|---|---|---|---|
+| per-tensor | 整个张量 1 个 scale | 最省 | 最粗 | 最小 |
+| per-group | 每 128/256 个元素 1 个 scale | 中 | 中 | 中 |
+| per-token（激活侧） | 每个 token 1 个 scale | scale 随 M | 较细 | 动态 |
+
+**权重侧用 per-group、激活侧用 per-token** 是 FP8/INT4 GEMM 的常见组合：权重静态离线算 scale，激活动态在线算 scale。
+
+```text
+per-group INT4 的存储 = int4 数据(每字节 2 个) + scale(FP16，每 group 1 个)
+例：128 权重元素 + 1 scale = 128×0.5B + 2B = 66B，比 FP16 的 256B 省 74%
+```
+
+### 1.2 FP8 的两种格式
+
+| 格式 | 指数位 | 尾数位 | 用途 |
+|---|---|---|---|
+| E4M3 | 4 | 3 | 前向权重/激活（精度优先） |
+| E5M2 | 5 | 2 | 梯度/大动态范围（训练侧更常用） |
+
+推理前向用 E4M3 为主；E5M2 的更大动态范围对激活异常值更鲁棒，但精度更粗。
+
+### 1.3 INT4 的逐位解包
+
+```text
+一个字节装 2 个 INT4： 高 4 bit 是元素 0，低 4 bit 是元素 1
+dequant： x_fp16 = (int4_value - zero_point) × scale
+```
+
+对称量化（zero_point=0）可以省掉减法，是推理侧的主流选择。
+
+## 2. 量化误差传播（第一性推导）
+
+设权重 `W` 量化后为 `W + ΔW`，输出 `Y = Wx` 的误差：
+
+```text
+‖ΔY‖ ≤ ‖ΔW‖ · ‖x‖
+每元素的量化误差 ‖ΔW‖ 上界 ≈ scale / 2（均匀量化、四舍五入）
+
+所以相对误差的上限，取决于 scale 的相对大小，也就是
+多粗的 group 决定了 scale 有多「错」。
+```
+
+per-group 比 per-tensor 更准的原因就在这里：group 越小，`scale` 越贴合该段的量级，`ΔW` 上界越小。代价是 scale 本身占的带宽随 group 变细而上升——**这是个「精度 vs 带宽」的对偶**。
+
+```text
+scale 带宽占比 = scale_bytes / (data_bytes + scale_bytes)
+per-group(128) 时 ≈ 2 / (64 + 2) ≈ 3%
+per-tensor 时 ≈ 2 / (N×0.5 + 2) → 趋于 0
+```
+
+所以工业上几乎都选 per-group：用约 3% 的额外带宽，换来明显更好的精度。
+
+## 3. 源码走读：dequant 融在哪
+
+### 3.1 CUTLASS 的 epilogue
+
+CUTLASS 把反量化放在 epilogue（MMA 之后的输出处理），避免 mainloop 里反复解压：
+
+```cpp
+// 伪码：epilogue 里对累加器做 scale + 类型转换
+// mainloop 用低比特数据直接喂 Tensor Core（Ampere 起的 IMMA/SPARSE）
+cute::copy(smem_g, gmem_g);          // 低比特权重进 SMEM
+auto acc = make_tiled_mma(...)(sA, sB, acc);   // MMA 直接算低比特
+acc = acc * scale;                    // epilogue 里反量化
+```
+
+### 3.2 KV FP8 的反量化账
+
+```text
+KV 用 FP8 存 → 读 KV 时带宽减半 → 但 attention 前要反量化回 FP16/BF16
+decode 带宽受限场景：反量化的计算被带宽掩盖，净收益为正
+prefill 算力受限场景：反量化多花的计算可能与减半的带宽互相抵消，需实测
+```
+
+**验证手段**：同一模型分别开 FP8 KV 与 FP16 KV，在 decode（batch=1，长序列）测 ITL，看是否真的下降；数字只在同机同负载下有可比性，跨机不可比。
+
+## 4. NVFP4 与 BlockScale
+
+Blackwell 引入 NVFP4：FP4 权重 + per-block（32 元素）scale，即「BlockScale」：
+
+```text
+NVFP4 = FP4 数据 + 每 32 元素 1 个 FP8 scale
+2:4 稀疏 + FP4 联合：Tensor Core 直接吃「稀疏 FP4」的压缩表示
+```
+
+这条线把「量化」（FP4）和「稀疏」（2:4）绑在一起，是新一代硬件的核心：**低比特不再单独博弈，而是和稀疏联合供货**。
+
+## 5. 可运行示例：Triton 写 per-group INT4 dequant + matmul
+
+```python
+import torch, triton, triton.language as tl
+
+@triton.jit
+def int4_gemm(A, B, B_scale, C, M, N, K, GROUP_K: tl.constexpr):
+    # A: (M,K) fp16；B: (K,N) 已打包成 int8（每字节 2 个 int4）；B_scale: (K/GROUP_K, N) fp16
+    pid = tl.program_id(0)
+    offs_m = pid * 64 + tl.arange(0, 64)
+    offs_n = tl.arange(0, N)
+    acc = tl.zeros((64, N), dtype=tl.float32)
+    for k in range(0, K, GROUP_K):
+        offs_k = k + tl.arange(0, GROUP_K)
+        a = tl.load(A + offs_m[:, None] * K + offs_k[None, :])       # (64, GROUP_K)
+        b_packed = tl.load(B + offs_k[:, None] * N + offs_n[None, :])  # int8 打包
+        # 解包高低 4 bit
+        b_lo = (b_packed & 0x0F).to(tl.float16)
+        b_hi = (b_packed >> 4).to(tl.float16)
+        scale = tl.load(B_scale + (k // GROUP_K) * N + offs_n[None, :])
+        acc += tl.dot(a, (b_lo - 8).to(tl.float16) * scale)
+        acc += tl.dot(a, (b_hi - 8).to(tl.float16) * scale)
+    tl.store(C + offs_m[:, None] * N + offs_n[None, :], acc.to(tl.float16))
+```
+
+数值对齐：与 `torch.matmul` 的 FP16 参考实现对照，`atol=1e-2` 量级；凑不齐先查 scale 的 group 大小与 zero-point 处理。
+
+## 6. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| dequant 未融合 | 低比特反而更慢 | 中间多一次 HBM 往返；把反量化放进 epilogue |
+| per-tensor 精度崩 | 输出对不上参考 | 动态范围被一个 scale 压扁；改 per-group |
+| scale 带宽被忽略 | 收益不如预期 | group 太细时 scale 占比上升；量级预估先算 |
+| 非 128 对齐尾块 | 边界 shape 崩或变慢 | K/N 不整除 group 时的 padding 与掩码 |
+| FP8 KV 在 prefill 不划算 | prefill 没变快 | 反量化计算抵消带宽收益；只在 decode 受益 |
+
+## 7. 适用条件
+
+```text
+低比特收益成立 = decode 带宽受限 + dequant 已融合 + 精度经对齐全量评估
+失效 = prefill 算力受限、dequant 未融合、精度掉点超过评估门禁
+```
+
+## 小结
+
+- 低比特省带宽，dequant 花计算；不融合等于白省——把反量化放进 epilogue。
+- per-group 权重 + per-token 激活是主流；per-group 用约 3% 带宽换明显精度。
+- 量化误差上界 ≈ scale 的一半，group 越细上界越小，但要付 scale 带宽。
+- NVFP4 = FP4 + per-block scale，与 2:4 稀疏联合供货，是下一代硬件主线。
+- KV FP8 只在 decode 带宽受限下有净收益，prefill 需实测判断。
+
+## 参考资料
+
+- [CUTLASS Documentation](https://docs.nvidia.com/cutlass/)｜NVIDIA，FP8/INT4 GEMM mainloop 与 epilogue
+- [NVIDIA FP8 (E4M3/E5M2) Format](https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/examples/fp8_primer.html)｜NVIDIA，两种 FP8 格式的定义
+- [NVFP4 / Blackwell Tensor Cores](https://developer.nvidia.com/blog/accelerating-ai-inference-with-nvidia-blackwell/)｜NVIDIA，BlockScale 与 2:4 稀疏联合量化
+- [LLM.int8 TIM](https://arxiv.org/abs/2208.07339)（2022）｜动态量化与异常值处理，per-token scale 的动机
+- [Triton Tutorials](https://triton-lang.org/main/getting-started/tutorials/)｜Triton，matmul 与反量化融合的可运行示例

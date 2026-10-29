@@ -8,13 +8,15 @@ sidebar_position: 7.8
 
 > 备份的价值不在"备了"，而在"恢复演练通过了"。本页定义备份分级、恢复剧本与演练纪律。
 
+**可执行版**：本页的 L1–L4 剧本已落成脚本仓库 `code/deploy-eng/backup-dr/`（`dr.sh` 统一入口，dry-run 默认开启，`--drill` 记录检测/动作/恢复三段时间）。页面是剧本的事实源，脚本是剧本的执行态——两者改动必须同步，**写进客户 runbook 前先在演练环境跑通一次**。
+
 ## 备份分级表
 
 | 等级 | 内容 | RPO | RTO | 手段 |
 |---|---|---|---|---|
 | P0 | 模型权重（内容寻址） | 零丢失（不可变） | 随分发速度 | 对象存储多副本，checksum 校验 |
 | P0 | K8s 清单 + 网关 + 告警配置（Git） | 提交即备份 | 分钟级 | Git 仓库 + CI 回放 |
-| P1 | Redis/Valkey 快照 + 复制位点 | 分钟级 | 十分钟级 | 定时快照 + 主从 |
+| P1 | 业务 Redis/Valkey（限流/配额/幂等）快照 + 复制位点 | 分钟级 | 十分钟级 | 定时快照 + 主从；**KV 专用 Redis 除外**——其内容可重算，按下行 P2 处理，持久化口径见 [LMCache 成本工程](/part4/lmcache-cost-engineering) |
 | P1 | 监控历史数据 | 小时级 | 按需 | Thanos/Cortex 长期存储 |
 | P2 | KV 缓存内容 | 可丢（重算恢复） | 随预热 | 不备份，备份的是预热剧本 |
 | P2 | 日志 | 天级 | 按需 | 对象存储归档 |
@@ -23,14 +25,82 @@ KV 缓存内容不进备份：它是可重算的派生数据，备份它等于�
 
 ## 恢复剧本（按故障分级）
 
-| 分级 | 场景 | 剧本 |
-|---|---|---|
-| L1 单实例 | Pod 挂、单卡 Xid | 自动重调度 + 健康摘除，无需人工（演练验证自愈时间） |
-| L2 单节点 | 整机宕机 | 污点 + 驱逐 + 新节点接管；权重从本地盘或对象存储拉取 |
-| L3 机房级 | 断电断网 | 切流到备机房（见 5.6），缓存冷启动按预热剧本重建 |
-| L4 数据坏 | 坏权重、坏配置全量推送 | 停发布 + 回滚上一版本 + 清问题缓存键 |
+每个剧本四要素：**触发条件**（谁宣布进入剧本）、**执行步骤**（命令级）、**退出条件**（什么算恢复成功）、**回退步骤**（剧本本身失败时退到哪）。命令以标准 K8s + Argo CD + Redis 栈为例，客户环境换成等价物（华为云 Stack 的应用编排、客户既有消息队列）后逻辑不变。
 
-每个剧本三要素：触发条件（谁宣布进入剧本）、执行步骤（命令级）、退出条件（什么算恢复成功）。
+### L1 单实例故障（Pod 挂、单卡 XID）
+
+- **触发**：readiness 连续失败、NPD 报告 XID、或 `kubectl get pod` 出现 CrashLoopBackOff；
+- **执行**（多数情况自动，人工只做确认）：
+
+```bash
+# 1. 确认故障域——单 Pod 还是整节点
+kubectl get pod -o wide | grep -v Running        # 故障 Pod 的 RESTARTS 与所在 node
+# 2. 单 Pod 挂：K8s 自动重建，人工只观察——新 Pod 应变 Running 且 READY 1/1
+kubectl get pod -w                               # 应看到新 Pod Running、RESTARTS 停止增长
+# 3. 单卡 XID：先摘节点再等重建（判定表见 gpu-hardware-ops）
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+```
+
+- **退出**：新实例 readiness=True、`/health` 返回 200、错误率回落到基线（约 5 分钟内）；
+- **回退**：新 Pod 同样崩溃（怀疑坏权重/坏配置）→ 不进 L2，直接进 L4。
+
+### L2 单节点故障（整机宕机）
+
+- **触发**：节点 NotReady 超过阈值、或机房通知整机下架；
+- **执行**：
+
+```bash
+# 1. 摘掉故障节点，防止调度器继续往里放 Pod
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data --force
+kubectl taint node <node> node.kubernetes.io/unreachable:NoSchedule   # 已失联时补污点
+# 2. 副本在健康节点自动重建；确定不回来的节点直接移除
+kubectl delete node <node>
+# 3. 确认重建：新 Pod 落在健康 node，引擎日志走完权重加载
+kubectl get pod -o wide | grep vllm               # 新 Pod 的 node 应不再是故障机
+kubectl logs <new-pod> | grep -i "loading model"  # 应看到加载开始到完成的完整行
+# 4. 权重若在故障节点本地盘：从对象存储副本回填，校验通过才算数
+sha256sum -c MANIFEST.sha256                      # 全部 OK；有 FAILED 就是坏副本
+```
+
+- **退出**：全部副本 readiness=True、错误率回落、预热剧本跑完（KV 池回到目标水位，见 [lmcache-cost](/part5/lmcache-cost)）；
+- **回退**：权重回填失败 → 用上一可用版本先行恢复服务，坏副本隔离后排查（转入 L4）。
+
+### L3 机房级故障（断电断网）
+
+- **触发**：机房级网络中断或供电故障，同城双活/异地容灾架构已就位（[ha-dr](/part5/ha-dr)）；
+- **执行**：
+
+```bash
+# 1. 入口切换：DNS/GSLB 把流量切到备机房（切换命令本身要提前演练）
+# 2. 备机房按 Git 清单重建——CI 回放，不是手工搭
+argocd app sync <app> --revision <last-good-commit>   # SYNC 状态应转 Synced
+# 3. 缓存冷启动：预热剧本对 Top N 前缀发构造请求
+python warmup.py --top-n 50 --concurrency 8           # L2 命中率向目标爬升（目标值为示例口径，以容量模型与 5.5 压测实测为准）
+# 4. 渐进切流：5% → 25% → 100%，每档观察 TTFT P99 与错误率再放下一档
+```
+
+- **退出**：备机房 SLO 达标且切流 100% 完成（切流完成度以 GSLB 权重实测为准）；
+- **回退**：原机房恢复更快时切回原入口；双跑期间 KV 属租户数据，双写/回切的数据一致性风险要在 DPA 与 6.7 合同里预先覆盖。
+
+### L4 数据坏（坏权重、坏配置全量推送）
+
+- **触发**：golden set 通过率骤降、输出异常被客户发现、或监控发现缓存键版本错配；
+- **执行**：
+
+```bash
+# 1. 停发布：冻结流水线，防止坏版本继续铺向更多副本
+argocd app set <app> --sync-policy none
+# 2. 回滚到上一版本——Git 即事实源
+argocd app sync <app> --revision <last-good-commit>
+# 3. 清问题缓存键：坏版本产出的 KV 必须全清（版本维度键设计见 multi-tenant-context）
+redis-cli --scan --pattern "kv:*:<bad-version>:*" | wc -l          # 先计数，确认范围再删
+redis-cli --scan --pattern "kv:*:<bad-version>:*" | xargs -n 100 redis-cli del
+# 4. 验证：golden set 跑一轮输出比对
+python eval_golden.py --baseline v1.2            # 通过率应回到基线（如 ≥95%）
+```
+
+- **退出**：服务可用且 golden set 通过率回到基线；
+- **回退**：上一版本同样坏（说明问题在数据/配置而非模型）→ 回到 Git 更早 commit，同时排查现场配置 drift。
 
 ## 恢复演练纪律
 
@@ -54,8 +124,10 @@ KV 缓存内容不进备份：它是可重算的派生数据，备份它等于�
 ## 交付物
 
 - 备份分级表与 RPO/RTO 承诺
-- L1–L4 恢复剧本（命令级）
+- L1–L4 恢复剧本（命令级）+ 可执行脚本（`code/deploy-eng/backup-dr/`）
 - 最近一次演练报告（三段时间 + 发现的问题 + 改动）
+
+口径说明：本页命令的 flag 与子命令（`argocd app sync`、`kubectl drain`、`redis-cli --scan` 等）以官方文档为准；版本间参数可能变化，写进 runbook 前先在演练环境跑通一次。预热目标命中率、切流档位等数字为流程示例，实际以容量模型与 [5.5 压测平台](/part5/benchmark-platform)实测为准。
 
 ## 本章小结
 
@@ -68,3 +140,4 @@ KV 缓存内容不进备份：它是可重算的派生数据，备份它等于�
 - [5.6 高可用多活与容灾](/part5/ha-dr)：故障分级与切流
 - [incident-management](/part3/incident-management)：事故分级与复盘
 - [chaos-lab](/labs/chaos-lab)：七类故障注入实验
+- [6.5 代运营日常 SOP](/delivery/managed-ops-runbook)：客户机房版演练纪律（授权/边界/可回退）

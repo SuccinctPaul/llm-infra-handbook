@@ -60,7 +60,7 @@ sidebar_position: 4.18
   - 模型架构的推理影响（MLA/MoE/稀疏）能反哺模型团队
   - 开源社区领导力（设计文档、评审、路线图）
 标志能力：你的改动在开源引擎里被数千集群使用；或定义了一家公司的推理路线
-本书路径：源码地图 → 扩展开发 → 论文精读 → 开源贡献
+本书路径：源码地图 → 引擎实现脊柱（2.26–2.33 篇）→ 实验 13–17 → 扩展开发 → 论文精读 → 开源贡献
 ```
 
 ## 6. 横向知识地图
@@ -102,6 +102,48 @@ sidebar_position: 4.18
 4) 每季度写一篇内部技术复盘（把经验变资产）
 5) 跟踪 2026 前沿追踪（避免技能过期）
 ```
+
+## 10. 四轨与 G1–G4 Gate
+
+把"能力模型"落到可验收的四条轨道。每个人选一条主轨，其余作为辅轨：
+
+| 轨 | 目标 | 必做 | Gate |
+|---|---|---|---|
+| K 内核 | 能写/改 kernel | [Kernel 编程](/part2/kernel-programming-deep-dive)、[CUTLASS/CuTe/Triton](/part2/cutlass-cute-triton-deep-dive)、实验 13/14/15 | G2 |
+| C 通信 | 能调集合通信 | [RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive)、实验 16 | G3 |
+| E 引擎 | 能改引擎 | [引擎特性落地](/part2/engine-feature-implementation)、[源码地图](/part2/engine-source-map)、实验 17 | G3 |
+| P 平台 | 能设计与运营 | 第 12–17 章、实验 4/5/12 | G1 / G4 |
+
+Gate 定义（每条都要有交付物，不接受口头达标）：
+
+| Gate | 名称 | 判据 | 交付物 |
+|---|---|---|---|
+| G1 | 会算 | 定量题 + 容量模型 | 一份容量/成本测算 |
+| G2 | 会写 | 实验 13/14 达标 | GEMM 阶梯 + FA 实现报告 |
+| G3 | 会改 | 实验 16 或 17 达标 + 一次线上优化 | 通信曲线或可提交 PR |
+| G4 | 会定路线 | 设计评审 + ADR | 一份含回滚条件的 ADR |
+
+**顺序约束**：G2 未过不进 G3；G3 未过不承担架构决策。这与 §7 的"内核修改必须 L5 或有 L5 评审"是同一条原则的课程化版本。
+
+## 11. JD 能力覆盖矩阵
+
+用岗位 JD 的 11 条要求逐条对账：每条都要能指到至少一页正文与一个动手实验。空缺处即内容增补的优先级。
+
+| # | JD 要求 | 正文页 | 实验 | 判定 |
+|---|---|---|---|---|
+| R1 | 引擎整体设计与构建（开源/闭源、Transformer/MoE） | [引擎源码地图](/part2/engine-source-map)、[引擎插件开发](/part2/engine-plugin-development)、[MoE 服务深挖](/part2/moe-serving-deep-dive)、[MoE GroupGEMM](/part2/moe-grougemm-deep-dive) | 实验 17 | 达标 |
+| R2 | 编译/通信/低比特/投机；LLM/VLM/SD | [计算图与编译栈](/part2/graph-compiler-stack-deep-dive)、[VLM 推理服务](/part2/vlm-diffusion-serving)、[扩散推理](/part2/diffusion-serving-deep-dive)、[低比特 Kernel](/part2/low-bit-kernel-deep-dive)、[量化](/part1/quantization)、[投机解码数学](/part1/spec-decoding-math) | 实验 17/19 | 达标 |
+| R3 | 多维并行、调度、PD 分离、KV Cache | [多卡并行](/part2/multi-gpu-parallelism)、[PD 分离](/part2/pd-disaggregation)、[调度器深挖](/part2/scheduler-deep-dive)、[KV 基础设施](/part3/kv-cache-infra) | 实验 16 | 达标（多机 EP/EPLB 仍靠自建环境） |
+| R4 | 与算法/业务联合优化 | [模型与引擎联合优化](/part2/model-engine-co-design) | 实验 17 | 达标 |
+| R5 | 前沿预研 | [开放问题](/part4/open-problems)、[2026 前沿](/part4/trends-2026)、[论文精读](/part4/paper-readings) | —（以论文复现代替） | 达标 |
+| E1 | 异构芯片与软硬件优化 | [加速器](/part2/accelerators)、[后端兼容矩阵](/part2/backend-compatibility) | 实验 17 | 达标（缺真实国产卡移植环境） |
+| E2 | CUTLASS / CuTe / Triton 底层 | [CUTLASS / CuTe / Triton](/part2/cutlass-cute-triton-deep-dive)、[Kernel 编程](/part2/kernel-programming-deep-dive)、[低比特 Kernel](/part2/low-bit-kernel-deep-dive)、[MoE GroupGEMM](/part2/moe-grougemm-deep-dive) | 实验 13/19 | 达标 |
+| E3 | FlashAttention / FlashDecoding / 计算通信 Overlap | [FA 实现与调优](/part2/flash-attention-implementation-deep-dive)、[集合通信](/part2/collective-communication)、[计算通信 Overlap](/part2/compute-communication-overlap-deep-dive) | 实验 14/18 | 达标 |
+| E4 | 并行/图优化/内存/低比特 | [计算图与编译栈](/part2/graph-compiler-stack-deep-dive)、[激活显存管理](/part2/activation-memory-management)、[低比特 Kernel](/part2/low-bit-kernel-deep-dive) | 实验 15/19 | 达标 |
+| E5 | 高性能网络编程（IB/RoCE/Ethernet） | [RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive) | 实验 16 | 达标（需 2 节点 IB/RoCE） |
+| E6 | 计算优化理论 + HPC 实践 | [推理数学工具箱](/part1/inference-math-toolkit)、[单卡极致调优](/part2/single-gpu-tuning) | 实验 15 | 达标 |
+
+读法：**正文给"为什么"，实验给"能不能做出来"**。任何一行只剩正文、实验列为空，就说明该能力的验收还停在纸面。
 
 ## 小结
 

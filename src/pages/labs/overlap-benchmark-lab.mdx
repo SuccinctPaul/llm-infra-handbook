@@ -1,0 +1,158 @@
+---
+title: 实验 18 · 计算通信 Overlap 微基准
+description: 在 8 卡上量化「串行 all-to-all + GEMM」与「双流 overlap」的墙钟差：跑出 batch 2–64 的 overlap 收益曲线，用 nsys 时间线截图证明通信真的藏进了计算，并归因到 comm/compute 比。
+sidebar_position: 8.18
+---
+
+# 实验 18 · 计算通信 Overlap 微基准
+
+> 目标：不用「我感觉 overlap 快了」，而用一条 batch→收益的曲线 + 一幅 nsys 时间线，量化通信被藏掉了多少。
+>
+> 前置：读过[计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)；有 ≥2 卡，最好是 8 卡（NVLink 或 RoCE 均可）。
+>
+> **口径**：所有收益都是「同集群、同负载、串行 vs 重叠先后各测三次取中位数」的相对值；数字受卡型、拓扑、NCCL 版本影响，跨集群不可比。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | ≥2 卡（建议 8）；PyTorch + NCCL 可用 |
+| 收益曲线 | 跑出 batch ∈ [2,4,8,16,32,64] 的「串行 vs 重叠」墙钟曲线 |
+| 时间线 | 串行与重叠各一份 nsys 截图，重叠版可见 comm 与 GEMM 时间重叠 |
+| 归因 | 结论归因到 comm/compute 比：说明哪个 batch 起 overlap 收益转正 |
+| 记录 | 一张对照表 + 一幅曲线 + 一句话结论 |
+
+## 环境与版本
+
+```bash
+# 确认拓扑（NVLink 还是 RoCE，决定临界 batch）
+nvidia-smi topo -m
+
+# 确认 NCCL 可用
+python -c "import torch.distributed as dist; print(torch.__version__, torch.cuda.nccl.version())"
+```
+
+应看到拓扑矩阵与 NCCL 版本号。若只有 1 卡，走[降级路径](#降级路径单卡)。
+
+## 步骤 1：串行基线
+
+先写一个「每个 step 都做完 all-to-all 再算 GEMM」的串行版，记录墙钟：
+
+```python
+import torch, torch.distributed as dist
+
+dist.init_process_group("nccl")
+rank, world = dist.get_rank(), dist.get_world_size()
+torch.cuda.set_device(rank)
+
+def serial_step(batch, hidden, experts):
+    # 每个 rank 持有一部分 token，先 all-to-all 交换给专家，再本地 grouped GEMM
+    x = torch.randn(batch, hidden, device="cuda")
+    comm_out = torch.zeros_like(x)
+    dist.all_to_all_single(comm_out, x)       # 阻塞，通信
+    # 伪 GEMM（用大 matmul 占位真实算力）
+    w = torch.randn(hidden, hidden, device="cuda")
+    y = comm_out @ w                          # 计算
+    return y
+```
+
+## 步骤 2：双流 overlap 版
+
+把 all-to-all 放进独立 stream，让前一步的通信与当前步计算重叠：
+
+```python
+comm_stream = torch.cuda.Stream()
+def overlap_step(batch, hidden, experts, prev_comm):
+    x = torch.randn(batch, hidden, device="cuda")
+    # 等上一轮通信（非阻塞，通常已完成）
+    torch.cuda.current_stream().wait_stream(comm_stream)
+    with torch.cuda.stream(comm_stream):
+        dist.all_to_all_single(comm_out, x)   # 当前步通信进入独立流
+    y = x @ w                                  # 主流继续算（用本步 x 占位）
+    return comm_out, y
+```
+
+关键：`comm_stream` 与主计算流分离，`wait_stream` 只在真正需要通信结果时同步。
+
+## 步骤 3：测量与对照
+
+```bash
+# 用 CUDA Event 计时，每个 batch 测 3 次取中位数
+python overlap_bench.py --batches 2 4 8 16 32 64 --iters 50
+```
+
+```text
+预期曲线形状：
+  batch 小（2–4）  → overlap 收益 ≈ 0 甚至为负（通信本就小，多流同步反而不划算）
+  batch 中（16+）  → overlap 收益转正并随 batch 上升
+  batch 大        → 收益趋于「被藏掉的那部分通信时间」
+```
+
+## 步骤 4：nsys 时间线
+
+```bash
+nsys profile -o serial --force-overwrite true python overlap_bench.py --batch 32 --iters 10
+nsys profile -o overlap --force-overwrite true python overlap_bench.py --batch 32 --iters 10 --overlap
+nsys stats --report cuda_gpu_trace serial.nsys-rep    # 看串行：comm 与 GEMM 首尾相接
+nsys stats --report cuda_gpu_trace overlap.nsys-rep   # 看重叠：两者时间区间相交
+```
+
+验收判据：重叠版里 `all_to_all` 与 GEMM 的时间区间**存在交集**，交集面积 ≈ 藏掉的墙钟。
+
+## 步骤 5：归因
+
+把每个 batch 的 `T_comm`（纯 all-to-all 时间）与 `T_compute`（纯 GEMM 时间）分开测，画出 comm/compute 比：
+
+```text
+收益 = 串行时间 − 重叠时间
+收益 > 0 的 batch 恰是 T_compute > T_comm 且通信可分段的那段
+```
+
+结论要落到一句话：在什么 batch 下、哪种拓扑上，overlap 值得做。
+
+## 降级路径（单卡）
+
+只有 1 卡时，用 `cp.async` 双缓冲替代，验证「计算-搬运」重叠（不是「计算-通信」）：
+
+```bash
+# 复用实验 13 的 gemm_ladder，对比 cp.async 版与串行版的时间线
+nsys profile -o single ./gemm_ladder --m 2048 --n 2048 --k 2048 --iters 10
+```
+
+**注意**：这只能验证同一块卡内的「访存藏进计算」，结论不能外推到跨卡通信。记录里必须显式标注这一限制。
+
+## 常见失败
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| overlap 收益为负 | batch 太小或多流同步开销 | 增大 batch，或减少 stream 同步点 |
+| 时间线没有重叠 | 通信仍阻塞在主流上 | 确认 all-to-all 真在独立 stream |
+| 单机比跨机好很多 | RoCE 延迟高，T_comm 大 | 临界 batch 因拓扑而异，别照搬单机结论 |
+| 数字跳变 | 未取中位数、时钟未稳 | 每 batch 至少 3 次取中位数 |
+
+## 记录模板
+
+```markdown
+## Overlap 微基准 @ <日期> / <卡型 + 拓扑>
+拓扑：<NVLink / RoCE / 单卡降级>
+| batch | 串行 ms | 重叠 ms | 收益 % | comm/compute 比 |
+|---|---|---|---|---|
+| 2 | __ | __ | __ | __ |
+| ... | __ | __ | __ | __ |
+时间线：<serial.nsys-rep / overlap.nsys-rep 链接>
+结论：<收益转正的 batch + 一句话归因>
+```
+
+## 小结
+
+- 用「batch→收益曲线」取代「感觉快了」：batch 是 overlap 盈亏的分水岭。
+- nsys 时间线的交集面积才是「通信被藏掉」的直接证据。
+- comm/compute 比决定了临界 batch；NVLink 与 RoCE 临界点不同。
+- 单卡降级只能验证算内 overlap（cp.async），不能外推到跨卡通信。
+
+## 参考资料
+
+- [计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)
+- [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)
+- [NCCL Tests](https://github.com/NVIDIA/nccl-tests)｜NVIDIA，集合通信微基准
+- [Nsight Systems](https://docs.nvidia.com/nsight-systems/)｜NVIDIA，时间线采集

@@ -1,0 +1,251 @@
+---
+title: 深挖 · 计算图优化与编译栈
+description: 分清"图捕获"与"图优化"：融合、常量折叠、布局转换、死代码消除各自在哪一层做；TensorRT-LLM build、torch.compile/Inductor、XLA/TVM 的定位与引擎集成点。
+sidebar_position: 2.29
+---
+
+# 深挖：计算图优化与编译栈
+
+> 目标读者：已经会开 CUDA Graph，但说不清"图优化到底优化了什么"的工程师。
+>
+> 版本快照：PyTorch 2.x、TensorRT-LLM 0.1x、CUDA 12.x。API、flag 与目录结构随版本变化，**以官方文档为准**。
+>
+> **口径**：本页的耗时与加速比都是"同机、同 batch、同输入形状"的相对值；不同 GPU、驱动、编译器版本不可直接比较。
+
+## 0. 先分清两个"图"
+
+工程里最常见的混淆，是把 CUDA Graph 当成"图优化"。两者不在同一层：
+
+| | CUDA Graph 捕获 | 计算图优化 |
+|---|---|---|
+| 对象 | 已编译好的 kernel 调用序列 | 框架层的算子 DAG |
+| 输入 | 一串 kernel launch | `nn.Module` / FX graph / ONNX |
+| 改变什么 | **不改 kernel**，只消除 launch 开销与 CPU gap | **改 kernel**：融合、换布局、删算子 |
+| 收益来源 | 调度开销（µs 级，小 kernel 多时明显） | 访存与计算量（ms 级，结构性问题） |
+| 失效条件 | 形状/地址变化 → 重捕获 | 动态控制流、数据依赖形状 → 回退 eager |
+
+一句话：**CUDA Graph 让同样的活干得更顺，图优化让活本身变少。** 两者可以叠加，但不能互相替代。
+
+## 1. 计算图优化的四类 pass
+
+### 1.1 算子融合
+
+把相邻算子合成一个 kernel，省掉中间结果写回 HBM 与一次 launch：
+
+```text
+LayerNorm → Linear → GELU
+融合后：一个 kernel 内完成 norm、matmul、activation
+收益：中间张量（batch × hidden）不再落 HBM
+```
+
+推理侧收益最大的三类融合：
+
+| 融合 | 省掉什么 | 适用条件 |
+|---|---|---|
+| QKV 投影 + RoPE | 两次 K/V 往返 | 注意力前置 |
+| RMSNorm + Residual | 一次读 + 一次写 | 每层都有 |
+| MatMul + Bias + Activation | 一次写回 + 一次读 | FFN / MLP |
+
+### 1.2 常量折叠与代数化简
+
+权重固定，所以很多计算可以在加载期算完：
+
+```text
+fold:   x @ W1 @ W2        → x @ (W1 @ W2)        （仅推理、无中间非线性时成立）
+fold:   RMSNorm 的 1/sqrt(d) → 提前乘进权重
+simplify: x * 1 → x，x + 0 → x，dropout(eval) → identity
+```
+
+边界：**中间有非线性、归一化或依赖 batch 统计量时不能折叠**；折叠后的权重需要重新做量化校准，否则精度账要对不上。
+
+### 1.3 布局与精度转换
+
+编译器会把"反复转置/连续化"的算子合并，或把 FP32 计算降到 BF16/FP8：
+
+```text
+B, S, H, D 的 permute 链 → 一次 layout 转换 + 后续 kernel 直接读目标布局
+FP32 权重 → BF16/FP8  → 只在 GEMM 入口转换一次，而非每个算子各转一次
+```
+
+这类 pass 的错误最隐蔽：数值上"能跑"，但精度可能已经掉出验收线。**任何布局/精度 pass 都必须配 golden set 回归。**
+
+### 1.4 死代码消除与公共子表达式
+
+```text
+删掉：推理不需要的 loss 分支、dropout、训练专用的 all-reduce
+合并：同一子图被多个输出引用时只算一次（KV 复用、tied embedding）
+```
+
+## 2. 引擎在哪个阶段做哪类优化
+
+同一份模型，不同引擎把优化放在不同阶段。这张表是排查"为什么换了引擎性能画像全变"的入口：
+
+| 引擎/栈 | 优化时机 | 主要手段 | 运行时还能改吗 |
+|---|---|---|---|
+| TensorRT-LLM | **离线 build** | 层融合、kernel 自动选择、量化、in-flight batching 图 | 不能（需重新 build） |
+| vLLM | 启动时 + 每步调度 | 算子选择、CUDA Graph、prefix cache、chunked prefill | 部分（flag 重启生效） |
+| SGLang | 启动时 + JIT | RadixAttention、torch.compile 子图、CUDA Graph | 部分 |
+| torch.compile | 首次运行（JIT） | Dynamo 抓图 → Inductor 生成 Triton kernel | 形状变化会重编译 |
+| XLA / TVM | 离线或首次运行 | HLO/Relay 级融合、布局分配、自动调优 | 视部署形态 |
+
+读法：**离线 build 的引擎（TensorRT-LLM）性能上限高、迭代慢；JIT 的栈（torch.compile、Triton）迭代快、但会遇到重编译与形状分桶问题。**
+
+## 3. TensorRT-LLM build：输入、输出与约束
+
+TensorRT-LLM 的核心是"把模型编译成 engine 文件"，部署时只加载 engine：
+
+```bash
+# 以官方文档为准：不同版本的转换脚本与参数名有变化
+python convert_checkpoint.py \
+  --model_dir <hf_model_dir> \
+  --output_dir <trt_ckpt_dir> \
+  --dtype bfloat16 \
+  --tp_size 8
+
+trtllm-build \
+  --checkpoint_dir <trt_ckpt_dir> \
+  --output_dir <engine_dir> \
+  --gemm_plugin bfloat16 \
+  --max_batch_size 64 \
+  --max_input_len 4096 \
+  --max_seq_len 8192
+```
+
+**输入**：HF 权重 + 精度/tp 配置 + 最大形状；**输出**：与 GPU 架构、CUDA/TensorRT 版本强绑定的 engine 文件。
+
+三条硬约束：
+
+1. **engine 不可跨架构**：A100 上 build 的 engine 不能拿到 H100 跑；
+2. **最大形状在 build 时固化**：`max_batch_size` / `max_seq_len` 决定显存与 kernel 选择，猜小了上线要重建；
+3. **版本三角**：TensorRT-LLM ↔ TensorRT ↔ CUDA 驱动必须匹配，否则加载即失败。
+
+应看到：`engine_dir` 下生成 `*.engine` 与 `config.json`；加载日志里打印 max batch / max seq len，与 build 参数一致。
+
+若不符合：报 "serialization version mismatch" → 查 TensorRT 版本三角；报 OOM → 降 `max_batch_size` 或 `max_seq_len` 重建。
+
+## 4. torch.compile / Inductor：JIT 路线的代表
+
+`torch.compile` 的分层与上面那张表对应：
+
+```text
+Dynamo     抓 FX graph（Python 层），遇到不支持的操作就 graph break
+AOTAutograd 把 forward/backward 变成函数化的图
+Inductor   生成 Triton kernel（GPU）或 C++/OpenMP（CPU）
+```
+
+推理场景的正确用法是"编译一次、复用多次"，并把形状分桶：
+
+```python
+import torch
+
+model = torch.compile(model, mode="reduce-overhead", dynamic=False)
+
+# 形状分桶：每档预热一次，避免线上首次请求触发重编译
+for bs in (1, 8, 32, 64):
+    x = torch.randint(0, 1000, (bs, 512), device="cuda")
+    model(x)
+```
+
+`mode="reduce-overhead"` 会启用 CUDA Graph，所以它同时吃到"图优化"与"图捕获"两份收益；代价是显存占用上升、动态形状支持变差。
+
+## 5. XLA / TVM 的定位
+
+| 栈 | 强项 | 不适合 |
+|---|---|---|
+| XLA | TPU/GPU 上的整图融合、跨算子布局优化 | 动态 shape 频繁变化的在线服务 |
+| TVM | 自动调优（auto-scheduling）、多后端代码生成 | 需要快速跟进新模型结构的场景 |
+
+它们更像"另一个编译器后端"，而不是引擎特性。**选型的判断标准是：你的瓶颈在整图融合，还是在调度/缓存/并发？** 后者应该回到 vLLM/SGLang 这一层解决。
+
+## 6. 引擎集成点：优化发生在哪一行代码
+
+以 vLLM 为例，三类优化的落点不同：
+
+```text
+启动期：
+  - attention backend 选择（见后端兼容矩阵）
+  - CUDA Graph 捕获（按 batch 桶）
+  - 权重量化与布局转换
+
+每步调度：
+  - chunked prefill 的 token 预算
+  - prefix cache 命中与块复用
+
+子图级（可选）：
+  - torch.compile 包裹 model runner 中的热点子图
+  - 自定义 fused kernel 替换多算子链
+```
+
+排查顺序：**先确认优化是否真的生效（日志/指标），再谈收益**。开了一个 flag 但走了回退路径，是这类问题最常见的假阳性。
+
+## 7. 可运行的最小对照
+
+用一个两层 MLP 观察"编译前后 kernel 数与耗时"：
+
+```python
+import time, torch
+
+torch.manual_seed(0)
+m = torch.nn.Sequential(
+    torch.nn.Linear(4096, 4096),
+    torch.nn.GELU(),
+    torch.nn.Linear(4096, 4096),
+).cuda().half()
+
+x = torch.randn(64, 4096, device="cuda", dtype=torch.half)
+
+def bench(fn, iters=50):
+    for _ in range(10):
+        fn(x)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(x)
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / iters * 1e3
+
+eager = bench(m)
+compiled = torch.compile(m, mode="reduce-overhead", dynamic=False)
+compiled(x)  # 触发编译
+fast = bench(compiled)
+print(f"eager {eager:.3f} ms / compiled {fast:.3f} ms")
+```
+
+预期量级（A100、FP16、batch=64）：eager 与 compiled 的差距通常在 **10–30%**，具体取决于算子融合空间与是否吃到 CUDA Graph。**若 compiled 更慢**，先查 graph break（`TORCH_LOGS=graph_breaks`）与是否发生重编译。
+
+用 Nsight Systems 对照两次运行的 kernel 数，是最直接的证据：
+
+```bash
+nsys profile -o eager --force-overwrite true python bench_eager.py
+nsys profile -o compiled --force-overwrite true python bench_compiled.py
+nsys stats --report cuda_gpu_kern_sum eager.nsys-rep | head -20
+nsys stats --report cuda_gpu_kern_sum compiled.nsys-rep | head -20
+```
+
+应看到：compiled 版的 kernel 总数下降、单 kernel 平均时长上升（融合的结果），端到端耗时下降。
+
+若不符合：kernel 数没降 → 有 graph break，用 `TORCH_LOGS=graph_breaks` 定位；耗时反而上升 → 检查是否每次都在重编译（`TORCH_LOGS=recompiles`）。
+
+## 8. 陷阱与边界
+
+| 陷阱 | 表现 | 根因/处置 |
+|---|---|---|
+| 把 CUDA Graph 当图优化 | 开了 graph，算子数没变 | 两者层次不同，见 §0 |
+| 动态 shape 下强开 compile | 反复重编译，延迟抖动 | 形状分桶或 `dynamic=True` |
+| 融合后精度掉点 | golden set 回归失败 | 布局/精度 pass 必须配回归 |
+| engine 跨卡复用 | 加载失败或性能异常 | TensorRT engine 与架构绑定 |
+| build 时形状猜小 | 线上长请求被拒 | `max_seq_len` 按 P99 留余量 |
+| 只看编译后单算子 | 端到端没变快 | 总收益看 e2e，不看单 kernel |
+
+## 小结
+
+- **图捕获 ≠ 图优化**：前者省 launch 开销，后者改算子本身；排查性能问题先分清在哪一层。
+- 图优化的四类 pass 是融合、常量折叠、布局/精度转换、死代码消除；每一类都要配数值回归。
+- 引擎的优化时机决定迭代速度：离线 build（TensorRT-LLM）上限高但慢，JIT（torch.compile/Triton）快但有重编译成本。
+- 判断该不该上编译栈：瓶颈在整图融合才值得，瓶颈在调度/缓存/并发应回到引擎层。
+
+## 参考资料
+
+- [torch.compile 官方文档](https://pytorch.org/docs/stable/torch.compiler.html)｜[TorchInductor](https://github.com/pytorch/pytorch/tree/main/torch/_inductor)
+- [TensorRT-LLM 仓库与文档](https://github.com/NVIDIA/TensorRT-LLM)
+- [TVM 文档](https://tvm.apache.org/docs/)｜[OpenXLA](https://openxla.org/xla)

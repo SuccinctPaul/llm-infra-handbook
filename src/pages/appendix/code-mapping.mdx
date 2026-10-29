@@ -1,7 +1,7 @@
 ---
 title: 附录 F · 文档与代码映射
-description: 手册章节与配套代码/实验的对应关系与仓库结构规划。
-sidebar_position: 5.6
+description: 手册章节与配套代码/实验的对应关系与仓库结构规划（含实验、Capstone、服务商篇与部署工程篇）。
+sidebar_position: 10.6
 ---
 
 # 附录 F · 文档与代码映射
@@ -30,10 +30,14 @@ llm-inference-handbook/
 │   ├── ch13-gateway-bench/    # 网关级压测（mock 后端）与限流参数推导
 │   ├── ch23-eval-gate/        # 评测分层门禁 + 样本量/bootstrap 统计
 │   ├── ch23-release-canary/   # 版本化键设计、灰度路由与回滚状态机
-│   ├── ch24-metering-billing/ # 计量事件、三价口径与三层对账
-│   ├── ch24-batch-serving/    # 批通道参数、凑批窗口与成本测算
-│   ├── ch24-guardrails/       # 级联审核成本延迟模型与误杀/漏放评测
-│   └── ch25-gpu-sharing/      # MIG profile 与多租户切分测算
+│   ├── metering-billing/      # 计量事件、三价口径与三层对账（原 ch24）
+│   ├── batch-serving/         # 批通道参数、凑批窗口与成本测算（原 ch24）
+│   ├── guardrails/            # 级联审核成本延迟模型与误杀/漏放评测（原 ch24）
+│   ├── gpu-sharing/           # MIG profile 与多租户切分测算（原 ch25）
+│   ├── labs/                  # 实验 1–12 的可运行实现（mini 引擎 → 生产部署）
+│   ├── part5-capstone/        # 第五部分 Capstone 的 K8s 清单、values 与脚本
+│   ├── deploy-eng/            # 部署工程篇的端口表、TLS/备份/诊断脚本与模板
+│   └── delivery/              # 服务商篇的调研问卷、四域验收方案、巡检与报告模板
 └── traces/                    # 脱敏生产 trace（流量画像）
 ```
 
@@ -66,21 +70,84 @@ llm-inference-handbook/
 | 延伸 · 网关性能与限流 | `code/ch13-gateway-bench` | 工具 + 压测 | 规划 |
 | 延伸 · 评测与质量闭环 | `code/ch23-eval-gate` | 实验 + 工具 | 规划 |
 | 延伸 · 模型发布与灰度 | `code/ch23-release-canary` | 工具 | 规划 |
-| 延伸 · 计量与计费 | `code/ch24-metering-billing` | 工具 + 实验 | 规划 |
-| 延伸 · 批处理与异步离线推理 | `code/ch24-batch-serving` | 部署 + 实验 | 规划 |
-| 延伸 · 内容安全与 Guardrails | `code/ch24-guardrails` | 实验 | 规划 |
-| 深挖 · GPU 共享原语 | `code/ch25-gpu-sharing` | 工具 | 规划 |
+| 延伸 · 计量与计费 | `code/metering-billing` | 工具 + 实验 | 规划 |
+| 延伸 · 批处理与异步离线推理 | `code/batch-serving` | 部署 + 实验 | 规划 |
+| 延伸 · 内容安全与 Guardrails | `code/guardrails` | 实验 | 规划 |
+| 深挖 · GPU 共享原语 | `code/gpu-sharing` | 工具 | 规划 |
 | 深挖 · 后端与特性兼容矩阵 | —（矩阵与决策树入正文） | — | 已完成（矩阵级） |
 | 深挖 · 混合线性注意力与状态缓存 | `code/ch05-long-context`（状态账本与命中对比部分） | 实验 | 规划 |
 | 深挖 · 扩散语言模型（dLLM）推理 | `code/ch16-bench`（dLLM 口径对比部分） | 实验 | 规划 |
-| 延伸 · Prompt 缓存语义与计费 | `code/ch24-metering-billing`（三价与命中核算部分） | 工具 | 规划 |
+| 延伸 · VLM 推理服务 | `code/ch16-bench`（多模态口径部分） | 实验 | 规划 |
+| 深挖 · 模型稀疏化与结构化剪枝 | —（cuSPARSELt 对照脚本入正文） | 实验 | 规划 |
+| 深挖 · 蒸馏与小模型推理成本 | —（吞吐-成本-质量对比脚本入正文） | 实验 | 规划 |
+| 深挖 · 计算通信 Overlap 实现 | `code/labs/lab18-overlap`（复用） | 实验 | 规划 |
+| 深挖 · 低比特 Kernel 与反量化融合 | `code/labs/lab19-lowbit-sparse`（复用） | 实验 | 规划 |
+| 深挖 · MoE GroupGEMM 与专家路由算子 | —（Triton 分组 GEMM 脚本入正文） | 实验 | 规划 |
+| 深挖 · 图像与视频扩散模型推理 | —（diffusers 耗时拆解脚本入正文） | 实验 | 规划 |
+| 深挖 · 新一代加速器与机架级系统 | —（NVFP4 校验清单入正文） | — | 已完成（清单级） |
+| 延伸 · 模型与引擎联合优化 | —（接口清单与 ADR 模板入正文） | — | 已完成（清单级） |
+| 实战 · 引擎特性落地 | `code/labs/lab17-engine-feature` | 工程闭环 | 规划 |
+| 延伸 · Prompt 缓存语义与计费 | `code/metering-billing`（三价与命中核算部分） | 工具 | 规划 |
+| 实验 1 · mini 推理引擎 | `code/labs/lab01-mini-engine` | 教学实现 | 规划 |
+| 实验 2 · mini 投机解码 | `code/labs/lab02-mini-spec` | 教学实现 | 规划 |
+| 实验 3 · mini RadixAttention | `code/labs/lab03-mini-radix` | 教学实现 | 规划 |
+| 实验 4 · 单机部署 | `code/labs/lab04-single-node` | 部署 | 规划 |
+| 实验 5 · PD 分离部署 | `code/labs/lab05-pd-disagg` | 部署 | 规划 |
+| 实验 6 · 压测实验室 | `code/labs/lab06-bench` | 工具 + 压测 | 规划 |
+| 实验 7 · 故障注入 | `code/labs/lab07-chaos` | 实验 | 规划 |
+| 实验 8 · Capstone MoE 部署 | `code/labs/lab08-capstone-moe` | 部署 | 规划 |
+| 实验 9 · Capstone Agentic 栈 | `code/labs/lab09-capstone-agentic` | 部署 | 规划 |
+| 实验 10 · 练习题库 | —（题目与判分口径入正文） | — | 已完成（题目级） |
+| 实验 11 · 团队项目库 | —（选题与验收口径入正文） | — | 已完成（清单级） |
+| 实验 12 · 生产级 MaaS 部署 | `code/part5-capstone` | 集成 | 规划 |
+| 实验 13 · GEMM Kernel 阶梯 | `code/labs/lab13-gemm-kernel` | 教学实现 + 调优 | 规划 |
+| 实验 14 · FlashAttention 实现 | `code/labs/lab14-flash-attention` | 教学实现 + 调优 | 规划 |
+| 实验 15 · Nsight 性能剖析 | `code/labs/lab15-nsight` | 工具 + 实验 | 规划 |
+| 实验 16 · RDMA 集合通信微基准 | `code/labs/lab16-rdma-collective` | 脚本 + 实验 | 规划 |
+| 实验 17 · 引擎特性落地 | `code/labs/lab17-engine-feature` | 工程闭环 | 规划 |
+| 实验 18 · 计算通信 Overlap 微基准 | `code/labs/lab18-overlap` | 脚本 + 实验 | 规划 |
+| 实验 19 · 低比特与稀疏 Kernel 验收 | `code/labs/lab19-lowbit-sparse` | 脚本 + 实验 | 规划 |
+| 5.1 机房与异构机器部署架构 | `code/part5-capstone/architecture` | 清单 + 工具 | 规划 |
+| 5.2 机器资源管理 | `code/part5-capstone/resource-management` | 部署（K8s/Volcano 清单） | 规划 |
+| 5.3 vLLM 部署与调试 | `code/part5-capstone/vllm-deploy` | 部署 + 脚本 | 规划 |
+| 5.4 可观测平台 | `code/part5-capstone/observability` | 部署 + 看板 | 规划 |
+| 5.5 性能测试平台 | `code/part5-capstone/benchmark` | 工具 + 报告模板 | 规划 |
+| 5.6 高可用、多活与容灾 | `code/part5-capstone/ha-dr` | 部署 + 演练脚本 | 规划 |
+| 5.7 AI 网关 | `code/part5-capstone/ai-gateway` | 部署 + 配置 | 规划 |
+| 5.8 LMCache 与成本工程 | `code/part5-capstone/lmcache` | 部署 + 实验 | 规划 |
+| 5.9 多租户管理 | `code/part5-capstone/multi-tenant` | 部署 + 配额模板 | 规划 |
+| 5.10 多租户上下文管理 | `code/part5-capstone/context` | 实验 | 规划 |
+| 5.11 多模型异构部署 | `code/part5-capstone/multi-model` | 部署 + 注册表 | 规划 |
+| 6.1 需求调研与方案设计 | `code/delivery/discovery` | 模板（问卷 + 方案文档） | 规划 |
+| 6.2 项目 Playbook | `code/delivery/playbook` | 模板（阶段门禁 + 报价表） | 规划 |
+| 6.3 企业私有化特有工程 | `code/delivery/enterprise` | 脚本（气隙导入 + LDAP 联调） | 规划 |
+| 6.4 服务目录与 SLA | `code/delivery/sla` | 模板（服务目录 + 月报） | 规划 |
+| 6.5 代运营日常 SOP | `code/delivery/ops-sop` | 脚本（日巡检 + 变更单） | 规划 |
+| 6.6 服务商多客户运营 | `code/delivery/multi-tenant` | 工具（GitOps 仓库模板） | 规划 |
+| 6.7 合同与责任边界 | `code/delivery/contracts` | 模板（SOW + 责任矩阵） | 规划 |
+| 6.8 定价与单位经济 | `code/delivery/pricing` | 工具（单价表 + 毛利模型） | 规划 |
+| 6.9 合规备案与 License 审查 | `code/delivery/compliance` | 脚本（SBOM + License 扫描） | 规划 |
+| 6.10 客户接入与联调支持 | `code/delivery/onboarding` | 模板（接入服务包 + UAT） | 规划 |
+| 7.1 全栈版本兼容矩阵 | `code/deploy-eng/stack-matrix` | 工具（矩阵生成 + 升级评估） | 规划 |
+| 7.2 镜像工程与制品分发 | `code/deploy-eng/artifacts` | 脚本（多阶段构建 + Harbor 同步） | 规划 |
+| 7.3 网络需求与端口清单 | `code/deploy-eng/network` | 工具（端口表 + 连通性探测） | 规划 |
+| 7.4 TLS/PKI 工程 | `code/deploy-eng/tls-pki` | 脚本（证书签发 + 轮换监控） | 规划 |
+| 7.5 K8s GPU 生产配置 | `code/deploy-eng/k8s-gpu` | 部署（values + 探针分层） | 规划 |
+| 7.6 模型加工流水线 | `code/deploy-eng/model-pipeline` | 脚本（量化五阶段 + 完整性校验） | 规划 |
+| 7.7 私有化 RAG 基础设施 | `code/deploy-eng/rag-infra` | 部署 + 权限过滤配置 | 规划 |
+| 7.8 备份与容灾恢复剧本 | `code/deploy-eng/backup-dr` | 脚本（备份 + 恢复剧本） | **已有**（dr.sh + L1–L4 剧本 + warmup/golden） |
+| 7.9 现场诊断 SOP | `code/deploy-eng/on-site-diag` | 脚本（环境指纹 + quick wins） | 规划 |
+| 7.10 交付文档八件套 | `code/deploy-eng/docs-kit` | 模板（手册 + 应急预案 + API 文档 + 四域验收方案） | 规划 |
+| 7.11 GPU 硬件运维与 RMA | `code/deploy-eng/gpu-ops` | 脚本（XID 判定 + 自动隔离） | 规划 |
+| 7.12 RAG 检索质量 | `code/deploy-eng/rag-quality` | 工具（分块实验 + 检索评测） | 规划 |
 
 ## 维护约定
 
 1. 新增章节页面时，同步在本表登记代码目录；
 2. 代码合并前必须通过对应章节文档中的"验收标准"；
 3. 每季度核对一次映射完整性，清理失效条目；
-4. 所有代码示例必须与文档中的命令保持一致（改一处必改另一处）。
+4. 所有代码示例必须与文档中的命令保持一致（改一处必改另一处）；
+5. 第五部分、服务商篇、部署工程篇三个交付篇新增页面时，代码目录按 `part5-capstone/`、`delivery/`、`deploy-eng/` 三个前缀登记，不要新开 `chNN-` 目录——那套编号只属于第 1–23 章。
 
 ## 环境基线
 
@@ -88,4 +155,5 @@ llm-inference-handbook/
 Python 3.12+ / PyTorch 2.x / CUDA 12.x
 Node.js 20+（文档站）
 Docker + Kubernetes 1.28+（部署实验）
+Harbor 2.x + cert-manager（交付现场）
 ```

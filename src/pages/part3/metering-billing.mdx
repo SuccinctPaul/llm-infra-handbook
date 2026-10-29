@@ -170,12 +170,14 @@ sidebar_position: 3.14
 ```text
 管线：
   计量事件（每请求一条）
-    → 事件总线（Kafka/Pulsar 等）
+    → 事件总线（试点可直写 PG 分区表；上量换 Kafka/Redpanda）
     → 聚合层：按 (tenant, model, region, 小时) 聚合
     → 账本库（不可变事件 + 可更新快照）
     → 账单生成（按定价模型）
     → 对账与异常检测
 ```
+
+**为什么不在网关里同步写计费库**：DB 抖一下，要么拒绝请求要么丢账；大促时写入 QPS 与推理 QPS 同量级。网关只做"本地批量缓冲 + 异步投递"，落库由消费者幂等写入。三种形态的选型（Kafka / Redis Streams / 直写 PG 分区表）与各自的代价见 [生产级 MaaS 架构 3.3](/part3/production-maas-architecture)。
 
 **三个必须处理的技术细节**：
 

@@ -1,48 +1,165 @@
 ---
 title: 深挖 · Prefill 优化专题
-description: prefill 的计算特性、chunked prefill 算法、split-KV 并行、前缀缓存命中路径、长 prompt 的 TTFT 工程。
+description: prefill 的两段式时间模型与脊线、chunked prefill 的定量代价与反解、注意力二次项占比、前缀缓存与长 prompt 的 TTFT 下界。
 sidebar_position: 2.13
 ---
 
 # 深挖：Prefill 优化专题
 
-> Prefill 是 compute-bound 阶段，目标是在不伤害 decode 的前提下尽快产出首 token。本篇汇总其全部优化杠杆。
+> Prefill 是 compute-bound 阶段，目标是在不伤害 decode 的前提下尽快产出首 token。本篇把它写成可代入的模型：给定机器与模型，算出"一步多长、切几刀、ITL 抖多少、TTFT 的下界在哪"。
 
-## 1. 成本结构
+> **口径**：本页时间数字按 H100 SXM 的 BF16 稠密算力 989 TFLOPS、HBM 3.35 TB/s，取 MFU 50%、带宽效率 80%（有效 495 TFLOPS / 2.68 TB/s）推算；是一阶解析模型，未计入 kernel 效率差、CPU 调度与通信开销，用于判断量级与相对关系，**不是实测值**。实测标定见第 8 节。
+
+## 1. 一步的时间由两项取 max
+
+推理引擎的一步同时处理两拨 token：B 个在途请求各 1 个 decode token，加上一个 prefill 块 C 个 token。这一步的耗时是：
 
 ```text
-prefill 计算 ≈ 线性层（2 × P_active × S）+ 注意力（O(S²)，可被稀疏化）
-prefill 时间 ≈ max(计算, 访存) —— 长 prompt 下通常是 compute-bound
-TTFT = 排队 + prefill + 调度开销 + 网络
+t(n) = max( 2·P_active·n / F_eff ,  W_bytes / Bw_eff )
+       └ 算力项：n 个 token 的矩阵乘    └ 带宽项：权重至少要读一遍
+
+n       = B + C
+W_bytes = P_total × bytes_per_param + 该步要读的 KV      ← 稠密 P_total = P_active；MoE 不等
 ```
 
-关键特性：**prefill 的总计算量固定**（chunked prefill 不减少总 FLOPs，只改变排程——这是最常见的误解）。
+> 本文后面把权重当 `W_bytes` 的主要项，是因为 decode 的 KV 读取另有一本账（见 [Decode 优化专题](/part2/decode-optimization)）。但方向要记住：**上下文越长，KV 读取越把带宽地板抬高，`n*` 越靠右，chunk 对 ITL 的伤害越小**——长上下文服务反而更能容忍大 chunk。
 
-## 2. 杠杆一：前缀缓存（第一优先）
+两条曲线在**脊线**处相交：
 
 ```text
-命中率 h 时：
-  实际 prefill 计算 = (1 − h) × 全量
-  TTFT 大幅下降（命中部分零计算）
+n* = P_total × bytes × F_eff / (2 × P_active × Bw_eff)
+稠密模型（P_total = P_active）：n* = bytes × F_eff / (2·Bw_eff)
+```
+
+把 8B FP16 代入 H100：
+
+```text
+带宽地板  W/Bw_eff = 16 GB / 2.68 TB/s            = 5.97 ms
+脊线      n* = 2 B × 495 TF / (2 × 2.68 TB/s)     = 185 token
+交叉验算  t(185) = 2 × 8e9 × 185 / 495e12         = 5.97 ms  ✓ 两式相等
+```
+
+三个推论，后面每一节都在用：
+
+| 区间 | 行为 | 后果 |
+|---|---|---|
+| `n < n*` | 时间被带宽地板钉住，**加 token 不加时间** | batch decode 免费提速；小 chunk 不打扰 decode |
+| `n > n*` | 时间与 n 成正比，斜率 `1/F_eff` | chunk 每多切一个 token 都在涨 ITL |
+| 精度换算 | FP8 算力翻倍 × 权重字节减半 → `n*` 不变 | 仍是 185，但地板从 5.97 降到 2.99 ms |
+
+**MoE 的脊线整体右移**：V3（总 671B / 激活 37B，FP8）的 `n*` 是 **3348 token**，为稠密口径的 18 倍——因为带宽项要读全部 671B，算力项只按 37B 算。这意味着 MoE 的 decode 在带宽侧更"冤"，它的 chunk 也应该切得更大；反过来，同样的 chunk 在 MoE 上对 ITL 的伤害比稠密模型小得多。
+
+## 2. 二次项何时超过一次项
+
+prefill 的 FLOPs 有两项：对所有 token 都要做的线性层（一次项），和 token 两两交互的注意力（二次项）：
+
+```text
+FLOPs(S) = 2·P_active·S  +  2·L·(d_qk + d_v)·S²
+交叉点   S* = 2·P_active / (2·L·(d_qk + d_v))
+```
+
+| 模型 | 注意力系数 | 交叉点 S\* | 8k 时占比 | 32k 时占比 | 128k 时占比 |
+|---|---|---|---|---|---|
+| Llama-3.1-8B | 524,288·S² | 30.5k | 21% | 52% | **81%** |
+| Llama-3.1-70B | 2,621,440·S² | 53.4k | 13% | 38% | 71% |
+| DeepSeek-V3（MLA） | 4,997,120·S² | 14.8k | 36% | 69% | **90%** |
+
+三行读法不同：
+
+1. **8k 以下注意力都是小头**（8B 只有 21%），这个长度上调 prefill 其实就是调 GEMM：更大 chunk、FP8、序列并行都直接见效；
+2. **30k 以上注意力变主角**，此时再抠 MFU 收益有限，要靠稀疏（DSA）或 CP 才能改量级；
+3. **V3 的交叉点反而更低（14.8k）**，不是因为它注意力更贵，而是因为 MoE 每 token 只算 37B 激活参数——一次项小，二次项就提前主导。
+
+第 3 条正好解释了 DSA 为什么出现在 V3.2：128k 时稠密 MLA 的 prefill 有 **90% 的 FLOPs 落在注意力上**，砍注意力就是砍整个 prefill（机制与 4.5× 上限见 [深挖 · 稀疏注意力](/part1/sparse-attention-deep-dive)）。
+
+还要注意一件容易混淆的事：**chunk 大小不改变任何一个 FLOPs 项**。它只决定"这些 FLOPs 摊在几步里"，所以它对 S=128k 的 TTFT 下界毫无帮助（见第 7 节）。
+
+## 3. 杠杆一：前缀缓存（第一优先）
+
+```text
+命中 h 时：实际 prefill 计算 = (1 − h) × 全量 → TTFT 近似按 (1 − h) 缩
+成立条件：命中的必须是"从第 0 个 token 起的连续前缀"
 优化点：
   - 引擎侧：块哈希 + LRU（见源码走读篇）
   - 平台侧：缓存感知路由 + 分层卸载（第 14 篇）
   - 提示工程侧：稳定前缀、变量后置（第 4 篇案例）
 ```
 
-## 3. 杠杆二：chunked prefill（排程层）
+这是唯一能突破第 7 节那条算力下界的手段——因为命中的 token 根本不参与计算。
+
+## 4. 杠杆二：chunked prefill 的定量模型
+
+### 4.1 两个公式
 
 ```text
-目的：长 prompt 切块与 decode 混批，避免单个大 prefill 独占一步
-代价：TTFT 略升（需多步完成），ITL 更稳
-算法（SARATHI 思想）：
-  固定 token 预算 T：
-    本步 = min(剩余 prompt 块, 预算 − decode 占用)
-  调度优先级：decode 优先 → prefill 填剩余
-调参：T 大 → TTFT 好、ITL 差；T 小 → 反之（见调度器深挖的预算表）
+TTFT / TTFT_opt = max(n*, B + C) / C           ← 每多切一刀，多付一份 decode 的账
+ITL  / ITL_base = max(n*, B + C) / max(n*, B)  ← 超出脊线的部分，全部转成 ITL 抖动
 ```
 
-## 4. 杠杆三：prefill 并行（计算层）
+推导只有一行：S 个 token 被切成 ⌈S/C⌉ 步，每步处理 `B + C` 个 token，于是 `TTFT = ⌈S/C⌉ · t(B+C)`；而理想值（C 恰好等于 n*、一步算完）是 `S · t(n*) / n*`。两式相除即得第一条，第二条同理。
+
+这两个式子把 chunk 的两个代价说清楚了：**TTFT 付的是"刀数 × decode 的账"（比例为 `1 + B/C`），ITL 付的是"超脊线的那部分 token"（比例为 `(B+C)/n*`）**。
+
+### 4.2 代价曲线（8B FP16，B=32，S=8192）
+
+| C | t(B+C) | TTFT | TTFT 放大 | ITL 放大 |
+|---|---|---|---|---|
+| 32 | 6.0 ms | 1528 ms | 5.77× | 1.0× |
+| 64 | 6.0 ms | 764 ms | 2.88× | 1.0× |
+| 128 | 6.0 ms | 382 ms | 1.44× | 1.0× |
+| 153（= n\*−B） | 6.0 ms | 323 ms | 1.21× | 1.0× |
+| 185（= n\*） | 7.0 ms | 316 ms | 1.17× | 1.2× |
+| 256 | 9.3 ms | 298 ms | 1.12× | 1.6× |
+| 512 | 17.6 ms | 282 ms | 1.06× | 2.9× |
+| 768 | 25.9 ms | 285 ms | 1.04× | 4.3× |
+| 1024 | 34.2 ms | 273 ms | 1.03× | 5.7× |
+| 2048 | 67.3 ms | 269 ms | 1.02× | 11.3× |
+| 8192（不切） | 266 ms | 266 ms | 1.00× | **44.6×** |
+
+> 两列口径不同，别混算：**TTFT 列**按 `⌈S/C⌉` 离散步数计；**放大列**是 4.1 解析式的连续近似（不计上取整）。两者相差不超过一个步长——例如 C=185 时解析式给 1.17×，按 45 步离散算是 1.19×。
+
+这张表有三段，形状比数值更重要：
+
+- **C ≤ 153 时 ITL 完全不动**（1.0×），因为这一步本来就在等权重读完，多算 128 个 token 不花额外时间；代价全落在 TTFT 上。
+- **C 在 n\* 附近是拐点**：再往下切，TTFT 开始按 `n*/C` 陡增；再往上加，ITL 开始按 `(B+C)/n*` 线性上涨。
+- **大 chunk 的 TTFT 收益迅速饱和**：从 768 加到 8192（10.7 倍），TTFT 只降 7%（285 → 266 ms），ITL 却涨了 10 倍（4.3× → 44.6×）。**"默认 8192"最容易被忽略的就是这笔账——它用 10 倍 ITL 换 7% TTFT。**
+
+### 4.3 反解：给定 ITL SLO 求 chunk 上限
+
+令 `t(B+C) ≤ SLO`，算力项当道时直接解出：
+
+```text
+C_max = SLO × F_eff / (2·P_active) − B
+```
+
+| ITL SLO | 本步 token 上限 | C_max（B=32） |
+|---|---|---|
+| 20 ms | 618 | 586 |
+| 30 ms | 928 | 896 |
+| 50 ms | 1546 | 1514 |
+| 100 ms | 3092 | 3060 |
+
+8B 单卡、30 ms ITL SLO 的答案是"预算给 896 就够"，而 8192 是默认值的 9 倍。这也顺带纠正一个常见判断：**关掉 chunked prefill 不是"降低延迟"，而是把延迟集中到少数几步上**——均值可能好看，P99 直接失信。
+
+### 4.4 三个反直觉结论
+
+**一、B 越大，chunk 越不痛。** 同一个 C=2048：
+
+| B | t(B) | t(B+C) | ITL 放大 |
+|---|---|---|---|
+| 1 | 5.97 ms | 66.3 ms | 11.1× |
+| 32 | 5.97 ms | 67.3 ms | 11.3× |
+| 128 | 5.97 ms | 70.4 ms | 11.8× |
+| 512 | 16.6 ms | 82.8 ms | 5.0× |
+| 2048 | 66.2 ms | 132.5 ms | 2.0× |
+
+baseline 自己越过脊线之后（B=512 已需 16.6 ms），chunk 就不再是"插队"，而是"再多算一点"。所以**低并发系统对 chunk 更敏感**，用高并发场景的压测结论去指导低并发配置会低估风险。
+
+**二、小到脊线以下的 chunk 完全不打扰 decode。** C ≤ n\*−B 时 ITL 放大是 1.0×。"切小一定伤 ITL"不成立，代价只在 TTFT。
+
+**三、chunk 不省 FLOPs，也不减 KV 写入量。** 它唯一改变的是"这些 FLOPs 摊在几步里"。所以它是 goodput 工具，不是吞吐工具——拿它去解释"吞吐提升了"通常是测量噪声或批组成变化。
+
+## 5. 杠杆三：prefill 并行（计算层）
 
 | 技术 | 思想 | 适用 |
 |---|---|---|
@@ -51,26 +168,54 @@ TTFT = 排队 + prefill + 调度开销 + 网络
 | **prefill 专用池（PD 分离）** | prefill 用算力卡、独立扩缩 | 大规模 |
 | **投机 prefill**（prompt lookup） | 用输入文本本身做草稿，减少 decode 步数 | 摘要/续写 |
 
-## 5. 杠杆四：kernel 与后端
+与第 4 节的关系：并行改的是 `F_eff`（把算力项的分母做大），chunk 改的是 `n`。两者正交，可以叠加——但 **CP 的分块不能小于 CP 度**，否则每张卡分不到一个完整块，通信摊销不下去。
+
+## 6. 杠杆四：kernel 与后端
 
 ```text
-- FlashAttention v2/v3：prefill 主力（compute-bound 下充分利用 Tensor Core）
+- FlashAttention v3/v4：prefill 主力（compute-bound 下充分利用 Tensor Core；v3 靠异步重叠、v4 靠把 exp 搬离 SFU，选型判据见 [Kernel 深挖 2.6](/part2/kernel-deep-dive)）
 - 稀疏注意力 kernel（NSA/MoBA）：模型原生支持时才可用
-- FP8 激活/权重：计算吞吐近乎翻倍（需精度验收）
+- FP8 激活/权重：F_eff 近似翻倍、权重字节减半（n* 不变，地板减半）
 - CUTLASS/Triton 融合：线性层融合（QKV 投影一次算出）
 ```
 
-## 6. 长 prompt 的 TTFT 工程
+注意第 2 节的分工：**kernel 只作用于 `F_eff` 与常数项**。当归一化后注意力占 90%（128k 的 V3），再好的 GEMM kernel 也只能碰到剩下的 10%。
+
+## 7. 长 prompt 的 TTFT：先算下界，再谈优化
+
+`TTFT ≥ 2·P_active·S / (F_eff × TP)`，与 chunk 大小、调度策略、并发全部无关。8B FP16 在 H100 上：
+
+| S | 单卡 | TP=8 | TP=8 + 前缀命中 90% |
+|---|---|---|---|
+| 2k | 66 ms | 8 ms | 1 ms |
+| 8k | 265 ms | 33 ms | 3 ms |
+| 32k | 1.06 s | 132 ms | 13 ms |
+| 128k | **4.24 s** | 530 ms | 53 ms |
+
+> 128k prompt 在单张 H100 上的纯算力下界是 4.2 秒——无论怎么切块、怎么调预算都改变不了。**chunk 只能救"别人被卡住"，救不了"自己慢"。**
+
+这解释了为什么长 prompt 的 TTFT 工程全是"改分母"或"改分子"的手段：
+
+| 手段 | 动的是哪一项 | 代价 |
+|---|---|---|
+| 分层路由：按 ISL 分池（长 prompt 池用算力卡 + CP） | 分母（更大的 F_eff） | 需要两套池，利用率下降 |
+| 前缀缓存 / 文档 KV 预计算 | 分子（S 变小） | 存储与失效管理 |
+| PD 分离，prefill 池独立扩容 | 分母 + 隔离 | 传输 KV，成本见第 10 章 |
+| 准入控制：超长 prompt 排队上限 + 明确 413 | 不改量级，改尾部 | 产品体验要能接受拒绝 |
+| 优先级：交互请求优先于批任务 | 排队时间 | 批任务完成时间变长 |
+
+观测上还有一条纪律：**TTFT 必须按 ISL 分桶看**。整体 P99 会被 512 token 的短请求稀释，掩盖掉长 prompt 的真实分布。
+
+## 8. 实测与定标
+
+模型里的 `F_eff`、`Bw_eff`、`n*` 都该用两次测量标定出来，而不是照抄标称值：
 
 ```text
-1) 分层路由：按 ISL 分池（长 prompt 池用算力卡 + CP）
-2) 准入控制：超长 prompt 排队上限 + 明确 413
-3) 预计算：对已知长文档做离线 prefill 并缓存 KV（RAG 场景的标准做法）
-4) 优先级：交互请求优先于批任务（批任务让路）
-5) 观测：TTFT 按 ISL 分桶看板（整体 P99 会掩盖长 prompt 问题）
+取 C1 < n*_guess（如 64）与 C2 >> n*（如 4096），固定 B、--output-len 1：
+  t1 = TTFT(C1) × C1 / S     ← 落在带宽地板，t1 ≈ W_bytes / Bw_eff
+  t2 = TTFT(C2) × C2 / S     ← 落在算力侧，t2 ≈ 2·P_active·(B+C2) / F_eff
+  反解：Bw_eff = W_bytes / t1 ；F_eff = 2·P_active·(B+C2) / t2 ；n* = bytes·F_eff/(2·Bw_eff)
 ```
-
-## 7. 实测方法
 
 ```bash
 # TTFT vs ISL 曲线（固定并发）
@@ -82,36 +227,46 @@ vllm bench serve --model <m> --dataset-name random \
 ```
 
 ```text
-记录：ISL 分桶的 TTFT P50/P99、prefill 吞吐（token/s）、
-     命中率、chunk 数（prompt 被切了几刀）
+记录：ISL 分桶的 TTFT P50/P99、prefill 吞吐（token/s）、命中率、
+     chunk 数（prompt 被切了几刀）、以及 ITL P99 与"带 prefill 的步"的占比
 ```
 
-## 8. 常见失败模式
+按第 4.1 节的第二式，**P99 ITL 的上界就是 `t(token_budget)`**——预算是一个硬上限，这一步最多只能塞进去这么多 token。所以 `ITL P99 ≤ t(预算)` 可以直接用来反查配置是否与 SLO 自洽，不必先做压测。
+
+> 参数名与默认值随引擎版本演进（vLLM 侧是 `--max-num-batched-tokens`，SGLang 侧是 `--chunked-prefill-size`），**以官方文档为准**。
+
+## 9. 常见失败模式
 
 | 现象 | 原因 | 处置 |
 |---|---|---|
-| TTFT 随并发陡增 | 预算过小或 prefill 池不足 | 增大预算 / PD 分离 |
-| 长 prompt 一到达全体 ITL 抖动 | chunked prefill 未生效 | 检查引擎版本与预算参数 |
-| 命中率高但 TTFT 没降 | 命中 token 占比低 | 查 `cached_tokens` 占比 |
+| TTFT 随并发陡增 | 预算过小或 prefill 池不足 | 按 4.3 节反解后调预算 / PD 分离 |
+| 长 prompt 一到达全体 ITL 抖动 | 预算远大于 `n*`，单步被 prefill 撑长 | 把预算降到 `C_max` 附近，而非关掉 chunking |
+| 命中率高但 TTFT 没降 | 命中 token 占比低（非连续前缀） | 查 `cached_tokens` 占比与命中块位置 |
+| 小预算下 TTFT 反而翻倍 | `C < n*−B`，每步都在等权重读完 | 让 `C ≥ n*`，否则 1/C 恶化 |
 | prefill 吞吐远低于峰值 | kernel 后端不匹配 | 换 FA 后端/升级引擎 |
 | 量化后 TTFT 变差 | 精度路径 kernel 退化 | 回退或换 kernel |
 
-## 9. 检查清单
+## 10. 检查清单
 
 ```text
 □ 前缀缓存启用且路由亲和（第一杠杆）
-□ chunked prefill 生效（长 prompt 不独占 step）
-□ TTFT 按 ISL 分桶观测
+□ 用实测标定过 F_eff / Bw_eff / n*（第 8 节），不是照抄标称值
+□ 预算与 ITL SLO 自洽：C_max = SLO·F_eff/(2·P_active) − B
+□ 知道自己的 S* 在哪（8B≈30k、V3≈15k），超过它就别只调 kernel
+□ TTFT 按 ISL 分桶观测，ITL 按"含 prefill 的步"单独看
 □ 长 prompt 有分层路由/准入/排队策略
-□ prefill 吞吐纳入压测（不只是 TTFT）
 □ RAG 场景的文档 KV 预计算流水线
 ```
 
 ## 小结
 
-Prefill 优化的优先级很清楚：**先命中（缓存），再排程（chunk），后并行（split/CP），最后才是 kernel**。跳过后两者直接调 kernel，是用最贵的手段解决最便宜的问题。
+Prefill 优化的优先级是：**先命中（缓存，改分子），再算下界（知道能到多快），然后排程（chunk，摊时间），接着并行（改 F_eff），最后才是 kernel**。跳过后两者直接调 kernel，是用最贵的手段解决最便宜的问题。
+
+三条要记住的数字关系：`t(n) = max(算力项, 带宽地板)` 与脊线 `n*`（H100 上 185 token，精度不变量）；chunk 的 TTFT 代价是 `1 + B/C`、ITL 代价是 `(B+C)/n*`；以及 TTFT 下界 `2·P·S/(F_eff·TP)` 与 chunk 无关。
 
 ## 参考资料
 
-- [SARATHI](https://arxiv.org/abs/2308.16369)｜[Infllm/Mooncake prefill 实践](https://kvcache-ai.github.io/Mooncake/)
-- [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)
+- [SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills](https://arxiv.org/abs/2308.16369)
+- [Roofline: An Insightful Visual Performance Model](https://doi.org/10.1145/1498765.1498785)
+- [Mooncake / prefill 实践](https://kvcache-ai.github.io/Mooncake/)
+- [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)｜[深挖 · 稀疏注意力](/part1/sparse-attention-deep-dive)｜[推理数学工具箱](/part1/inference-math-toolkit)

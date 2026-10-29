@@ -29,7 +29,7 @@ sidebar_position: 1.5
 
 ### 5.2 成本模型：把账算到具体数字
 
-以 Llama-3.1-8B（32 层、8 KV 头、头维度 128、FP16）为例，每 token KV = 128 KB：
+以 Llama-3.1-8B（32 层、8 KV 头、头维度 128、FP16）为例，每 token KV = 128 KiB（下表按 1024 进制折算）：
 
 | 上下文长度 | 单序列 KV | 备注 |
 |---|---|---|
@@ -38,15 +38,26 @@ sidebar_position: 1.5
 | 512k | 64.0 GiB | 单卡放不下 2 条 |
 | 1M | 128.0 GiB | 需要 ≥2 张 80GB 卡专放 KV |
 
-换成 DeepSeek-V3（MLA，70 KB/token）：1M 上下文单序列 KV = 约 70 GiB，**仍比 GQA 省 45%**。MLA 的收益在长上下文下被放大，因为省的是"每 token × 每层"这个乘积。
+换成 DeepSeek-V3（MLA，68.6 KiB/token，61 层）：1M 上下文单序列 KV ≈ **68.6 GiB**。
 
-**prefill 侧**：全注意力下 prefill FLOPs 与 L² 成正比。128k 一次性 prefill 与 32k 一次性 prefill 相比，FLOPs 是 16 倍。**这就是 chunked prefill 存在的理由**——不是为了省算力，是为了不让一次 prefill 把队列卡死。
+注意这里只比 8B 的 GQA 省 46%，是因为 **V3 有 61 层而 8B 只有 32 层**。把层数拉平后，MLA 的每层 KV 只有 GQA 的 **1/3.6**（1152 B vs 4096 B），单看架构能省约 72%。**MLA 的收益在长上下文下被放大，因为省的是"每 token × 每层"这个乘积。**
+
+**prefill 侧**：全注意力下**注意力项**与 L² 成正比，而线性层那一项只与 L 成正比。对 Llama-3.1-8B（两者在约 30k 处打平），32k → 128k 时注意力项正好 16 倍，但总 prefill FLOPs 只涨约 10 倍——因为注意力占比只从 52% 升到 81%。**这才是 chunked prefill 存在的理由**：它一个 FLOP 都不省，只是不让一次 prefill 把队列卡死。逐项拆解与交叉点公式见 [Prefill 优化专题](/part2/prefill-optimization)第 2 节。
 
 ### 5.3 FlashAttention 家族
 
 - I/O 感知的分块计算：把 Q/K/V 分块放入 SRAM，避免物化完整的注意力矩阵；
-- 版本演进：v1/v2/v3，对分页 KV（paged KV）友好，是所有现代引擎的默认后端；
+- 对分页 KV（paged KV）友好，是所有现代引擎的默认后端；
 - 推理视角：FlashAttention 降低的是显存与访存，**不改变 O(L²) 的计算量级**。
+
+| 代次 | 硬件 | 解决了上一代的什么瓶颈 |
+|---|---|---|
+| v1 | A100 | HBM 流量（不再物化 L×L 矩阵） |
+| v2 | A100 | 块内工作划分与并行度 |
+| v3 | H100 | GEMM 与 softmax 的串行（warp specialization + 异步） |
+| v4 | B200 | SFU 与共享内存带宽不随 Tensor Core 一起涨 |
+
+两点必须说清。**其一，访存省的是常数因子不是数量级**：朴素实现的流量是分块实现的 `2·Br/d` 倍（`Br` 是 tile 行数），d=128 时约 2–4×，与 L 无关。**其二，版本升级的收益高度依赖 head_dim**：H100 上 d=64 时 exp 就占 GEMM 时间的 104%，而 d=256 时只占 26%——所以"升 FA 版本能快多少"没有统一答案，逐项账见 [Kernel 深挖 2.3–2.6](/part2/kernel-deep-dive)。
 
 常见误解：有人以为用了 FlashAttention 就能"免费支持 1M 上下文"。它只省显存与访存带宽，prefill 的 O(L²) 计算与 KV 的 O(L) 存储都还在。
 
@@ -57,9 +68,11 @@ sidebar_position: 1.5
 | SWA | 只关注邻近窗口 | 生产成熟（Gemma 等） |
 | NSA | 压缩 + 选择 + 滑窗，原生可训练 | ACL 2025 Best Paper；DeepSeek 路线 |
 | MoBA | 块级亲和路由 | Moonshot 路线 |
-| DSA | NSA 的生产化演进 | DeepSeek-V3.2-Exp 起 |
+| DSA | 轻量索引器打分 + top-k（k=2048）选 token，再算注意力 | DeepSeek-V3.2-Exp 起 |
 
 关键认知：**可训练稀疏**（训练时就稀疏）优于**事后稀疏**（推理时裁剪已训练好的全注意力模型），后者有训练-推理失配。
+
+DSA 的机制、加速比上限（`d_kv / d_i`，约 4.5×）以及"索引器本身是 O(L) 的新地板"见[深挖 · 稀疏注意力：NSA 与 DSA](/part1/sparse-attention-deep-dive)。
 
 **再强调一次**：稀疏化减的是"参与计算的 token 数"，**不减 KV 存储**。稀疏注意力模型照样要为每个 token 存 KV。要真正降低长上下文的显存账本，得靠 5.6 的压缩或[深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention)的固定大小状态。
 
@@ -100,9 +113,36 @@ sidebar_position: 1.5
 
 组合使用是常态：MLA + FP8 KV 大约能到 9–10× 的 KV 账本压缩。
 
-**FP8 KV Cache** 是性价比最高的一档：引擎一行参数启用，显存直接减半，长上下文场景收益巨大，精度损失通常在可接受范围。**但必须实测**：不同模型、不同 attention 实现对 FP8 KV 的敏感度差别很大。
+**FP8 KV Cache** 是性价比最高的一档：引擎一行参数启用，显存直接减半，长上下文场景收益巨大，精度损失通常在可接受范围。**但两件事必须自己确认**：
 
-### 5.7 长上下文的质量陷阱
+- **scale 是不是校准过的**。`--kv-cache-dtype fp8` 默认 scale 全为 1.0，那是"能跑"而不是"校准过"；稳妥做法是加 `--calculate-kv-scales` 或走数据集校准。不同模型、不同 attention 实现对 FP8 KV 的敏感度差别很大，**不能沿用短上下文的结论**。
+- **别指望它提速**。当前实现不融合反量化，省下的是容量，单步时延基本不变——容量换并发，不换 ITL。粒度与校准的完整账见 [第 6 章 6.5](/part1/quantization)。
+
+### 5.7 长度外推的机制账：PI → NTK → YaRN
+
+外推要解决的问题是同一个：训练长度之外，**旋转位置的相位超出模型见过的工作区**。三代方法代表三种把损失摊到哪里去的策略（以下数字按 d=128、base=10000、训练 32k → 目标 128k 即 factor=4 复算）：
+
+| 方法 | 机制 | 损失摊给谁 |
+|---|---|---|
+| **Position Interpolation** | 位置 ÷4 | **全频段均匀承担**：相邻 token 的相对距离只剩 1/4，局部分辨率（精确检索相邻 token）受损 |
+| **NTK-aware** | 改 base：`b' = b·factor^(d/(d-2))` ≈ **40890** | 高频维少缩、低频维多缩——按维分摊，但仍是连续单曲线 |
+| **YaRN（NTK-by-parts）** | 按波长**分组**：波长与训练长度的关系决定策略 | 只让"看得见多圈"的维插值 |
+
+YaRN 的分组判据是每维的**波长**（转一圈需要的 token 数）：`λ_j = 2π·b^(2j/d)`，从最快的 6.3 token 到最慢的 54k token 跨四个数量级——这正是"一刀切"插值必然伤人的原因：
+
+- **高频组**（λ < L_train/32 = 1024 token，在训练长度里转了 32 圈以上）：占频率维 **55%**，全插值——这些维本来就要周期对齐，缩放无感；
+- **低频组**（λ > L_train/2 = 16k token，整个训练长度里转不到 2 圈）：**不动**——它们的相位本身就是"绝对位置"的载体，插值等于砸掉长程锚点；
+- 中间 ramp 平滑过渡。
+
+最后一块拼图是 **attention 温度**：`t = 0.1·ln(factor) + 1` = **1.139**，乘到全部 attention logits 上。这是纯经验修正——外推后注意力熵随长度增长，不改这条，YaRN 在长文档上仍会衰减。
+
+**三个工程要点**：
+
+1. **YaRN 只改质量不改成本**。RoPE 在线施加，KV 存储、注意力 FLOPs 分毫不变——128k 的账还是按 5.2 的模型算，容量规划不要因为加了外推就重算。
+2. **压缩比越大，质量风险越集中**。factor=4 时温度修正 14%；到 factor=8（16k→128k）是 21%，且高频组占比与低频锚点的矛盾急剧尖锐——过 4 倍之后每一步都要用召回曲线验（5.8 的方法）。
+3. **引擎配置就是三件套**：`factor` + `original_max_position_embeddings` + `mscale`（即温度 t）。缺 `original_max_position_embeddings` 时引擎不知道分组边界算在哪，这是最常见的配置错误。
+
+### 5.8 长上下文的质量陷阱
 
 标称 128k 不等于有效 128k。工程上至少要区分：
 
@@ -122,8 +162,10 @@ sidebar_position: 1.5
 |---|---|
 | `--max-model-len` | 最大上下文（超出拒绝请求） |
 | `--kv-cache-dtype fp8` | FP8 KV Cache（vLLM） |
+| `--calculate-kv-scales` | 预热期在线估 KV 的 scale（默认不打这个开关时 scale 全为 1.0） |
 | `--rope-scaling` | YaRN 等长度外推配置 |
-| `--context-parallel-size` | CP 度数（vLLM） |
+| `--prefill-context-parallel-size` | CP：切 prefill 序列计算（vLLM） |
+| `--decode-context-parallel-size` | CP：切 decode 的 KV（vLLM，上限 TP/h_kv） |
 
 ## 使用示例：长上下文启动与外推
 

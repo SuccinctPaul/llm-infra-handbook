@@ -1,7 +1,7 @@
 ---
 title: 部署工程篇 · 交付现场的完整技术参考
-description: Part 5 讲架构决策，本篇讲施工与运维的工程细节：版本矩阵、镜像制品、端口清单、TLS/PKI、K8s 生产配置、模型加工、RAG 三件套、备份恢复、现场诊断、文档体系——附问题反查表。
-sidebar_position: 7.1
+description: Part 5 讲架构决策，本篇讲施工与运维的工程细节：版本矩阵、镜像制品、端口清单、TLS/PKI、K8s 生产配置、模型加工、RAG 三件套、备份恢复、现场诊断、文档体系、国产加速卡与信创适配——附问题反查表。
+sidebar_position: 7.0
 ---
 
 # 部署工程篇 · 交付现场的完整技术参考
@@ -31,9 +31,10 @@ Part 5 回答“架构怎么设计”，服务商篇回答“商务怎么运转�
 | 客户要接知识库/RAG | [rag-private-infra](/deploy-eng/rag-private-infra) —— 向量库 + 文档解析 + embedding |
 | “集群挂了怎么恢复/备份做了没有” | [backup-and-dr-runbook](/deploy-eng/backup-and-dr-runbook) —— 备份分级与恢复剧本 |
 | 到客户现场 4 小时要给出诊断结论 | [on-site-tuning](/deploy-eng/on-site-tuning) —— 现场版诊断 SOP |
-| 客户要运维手册/应急预案/API 文档 | [ops-documentation](/deploy-eng/ops-documentation) —— 交付文档七件套模板 |
+| 客户要运维手册/应急预案/API 文档 | [ops-documentation](/deploy-eng/ops-documentation) —— 交付文档八件套模板 |
 | GPU 报 XID/ECC、掉卡、性能越来越慢 | [gpu-hardware-ops](/deploy-eng/gpu-hardware-ops) —— 判定表、自动隔离与 RMA |
 | RAG 答非所问、客户投诉检索质量 | [rag-retrieval-quality](/deploy-eng/rag-retrieval-quality) —— 分块/混合检索/重排/评测 |
+| 客户要求信创、要换昇腾/DCU/国产卡 | [domestic-accelerators](/deploy-eng/domestic-accelerators) —— 版本配套、算子缺口与降级方案 |
 
 ## 与其他篇的分工
 
@@ -63,4 +64,5 @@ Part 5 回答“架构怎么设计”，服务商篇回答“商务怎么运转�
 | 模型 | 模型制品（量化报告 + 验收记录） |
 | RAG | RAG 组件部署与索引运维手册（如适用） |
 | 容灾 | 备份恢复剧本 + 演练记录 |
-| 文档 | 交付文档七件套 |
+| 信创 | 能力矩阵 + 降级方案 + 精度对齐报告（如适用） |
+| 文档 | 交付文档八件套 |

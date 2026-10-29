@@ -1,0 +1,228 @@
+---
+title: 实验 13 · GEMM Kernel 阶梯
+description: 用 Triton 搭一条可测量的 GEMM 阶梯：torch.mm 基线、16×16 朴素块、64×64 分块、autotune 流水线四版，产出 cuBLAS 占比与瓶颈判断。
+sidebar_position: 8.13
+---
+
+# 实验 13 · GEMM Kernel 阶梯
+
+> 目标：把“写 kernel”拆成四级可测量的阶梯，每一级都知道下一级为什么更快。
+>
+> 前置：完成 [深挖 · Kernel 编程入门](/part2/kernel-programming-deep-dive) 的 1–3 节。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | 1× NVIDIA Ampere 或更新架构；CUDA 12.x；PyTorch 2.x；Triton 3.x |
+| 正确性 | 四版输出与 `torch.mm` 的 `assert_close` 通过（BF16：`atol=1e-2`、`rtol=1e-2`） |
+| 性能 | 64×64 分块版 ≥ cuBLAS 的 50%；autotune 版 ≥ 70%（4096³、BF16） |
+| 产物 | 一张四版对照表 + 一段瓶颈判断（不超过 200 字） |
+| 记录 | 卡型、CUDA/驱动/Triton 版本、形状、dtype、测量方法、中位数 |
+
+## 环境与版本
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip install triton
+python -c "import torch, triton; print(torch.__version__, triton.__version__, torch.cuda.get_device_name(0))"
+```
+
+应看到：PyTorch 2.x、Triton 3.x、卡型名称。版本不同不影响方法，但数字不可跨版本直接比较。
+
+## 代码
+
+保存为 `gemm_ladder.py`。
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def gemm_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
+                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K - k * BK)
+        b_mask = (offs_k[:, None] < K - k * BK) & (offs_n[None, :] < N)
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)
+        b = tl.load(b_ptrs, mask=b_mask, other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BK
+        b_ptrs += BK * N
+
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(tl.float16),
+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BM": 128, "BN": 128, "BK": 32}, num_stages=3, num_warps=8),
+        triton.Config({"BM": 128, "BN": 64,  "BK": 64}, num_stages=4, num_warps=8),
+        triton.Config({"BM": 64,  "BN": 128, "BK": 64}, num_stages=4, num_warps=4),
+    ],
+    key=["M", "N", "K"],
+)
+@triton.jit
+def gemm_autotune(a_ptr, b_ptr, c_ptr, M, N, K,
+                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K - k * BK)
+        b_mask = (offs_k[:, None] < K - k * BK) & (offs_n[None, :] < N)
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)
+        b = tl.load(b_ptrs, mask=b_mask, other=0.0)
+        acc += tl.dot(a, b)
+        a_ptrs += BK
+        b_ptrs += BK * N
+    c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(tl.float16),
+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+def run_plain(a, b, c, BM, BN, BK):
+    M, K = a.shape
+    N = b.shape[1]
+    grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
+    gemm_kernel[grid](a, b, c, M, N, K, BM=BM, BN=BN, BK=BK)
+
+
+def run_autotune(a, b, c):
+    M, K = a.shape
+    N = b.shape[1]
+    grid = lambda META: (triton.cdiv(M, META["BM"]), triton.cdiv(N, META["BN"]))
+    gemm_autotune[grid](a, b, c, M, N, K)
+
+
+def bench(fn, iters=100, warmup=20):
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / iters
+
+
+def main():
+    M = N = K = 4096
+    torch.manual_seed(0)
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
+    ref = a @ b
+
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"torch {torch.__version__}, triton {triton.__version__}")
+
+    ms_base = bench(lambda: a @ b)
+    tflops_base = 2 * M * N * K / (ms_base * 1e-3) / 1e12
+    print(f"cuBLAS      {ms_base:8.3f} ms  {tflops_base:7.1f} TFLOPS  100.0%")
+
+    cases = [
+        ("naive 16x16x16", lambda c: run_plain(a, b, c, 16, 16, 16)),
+        ("tiled 64x64x32", lambda c: run_plain(a, b, c, 64, 64, 32)),
+        ("autotune", lambda c: run_autotune(a, b, c)),
+    ]
+
+    for name, run in cases:
+        c = torch.empty_like(ref)
+        run(c)
+        torch.testing.assert_close(c, ref, atol=1e-2, rtol=1e-2)
+        ms = bench(lambda: run(c))
+        tflops = 2 * M * N * K / (ms * 1e-3) / 1e12
+        print(f"{name:16s} {ms:8.3f} ms  {tflops:7.1f} TFLOPS  {tflops / tflops_base * 100:6.1f}%")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## 运行
+
+```bash
+python gemm_ladder.py
+```
+
+应看到：四行结果，最后一行是 autotune。首次运行会包含编译与 autotune 开销，真正的计时在预热之后。
+
+## 预期输出
+
+示例（A100 80GB、BF16、4096³；数值随卡型与版本变化）：
+
+```text
+cuBLAS             0.42 ms    327.1 TFLOPS  100.0%
+naive 16x16x16     8.90 ms     15.4 TFLOPS    4.7%
+tiled 64x64x32     0.95 ms    144.7 TFLOPS   44.2%
+autotune           0.55 ms    249.9 TFLOPS   76.4%
+```
+
+判据：
+
+- `tiled 64x64x32` 达到 44–60% 属正常；低于 40% 先查尾块与寄存器。
+- `autotune` 达到 70–90% 属正常；低于 60% 先查是否被其他进程占卡、是否开了 TF32。
+- 四版都必须通过 `assert_close`；数值不对时先修 kernel，不要看性能。
+
+## 失败模式
+
+| 现象 | 最可能原因 | 排查 |
+|---|---|---|
+| autotune 首次运行极慢 | 编译 + 配置搜索 | 预热 20 次后再计时 |
+| 结果全零/全 NaN | 掩码或累加 dtype 错 | 打印 `acc.dtype`，确认 FP32 |
+| 小 shape 反而更慢 | tile 过大、尾块浪费 | 用 1024³/2048³ 分别测 |
+| 占比在 30% 附近上不去 | SMEM/occupancy 受限 | 降 BK 或 BM，观察 `ncu` 的 occupancy |
+| 数字波动 20% 以上 | 时钟/占卡/功耗 | 锁 clock、独占 GPU、跑 3 次取中位数 |
+
+## 记录模板
+
+```text
+卡型：
+CUDA / 驱动 / PyTorch / Triton：
+形状：M=N=K=
+dtype：
+测量：CUDA Event，warmup=20，iters=100，中位数
+cuBLAS：____ ms / ____ TFLOPS
+naive：____ ms / ____ % 
+tiled：____ ms / ____ %
+autotune：____ ms / ____ %
+瓶颈判断（200 字内）：
+下一步：
+```
+
+## 小结
+
+- 四版阶梯的价值不是“最后一版多快”，而是每一版都能解释“为什么下一版更快”。
+- 16×16 只解决重复访存；64×64 才谈得上寄存器复用；autotune 才引入多 stage 流水线。
+- 先对数值，再测性能；先锁环境，再比较版本。
+- 达不到 50%/70% 时，先查尾块、occupancy、占卡与时钟，不要先改算法。
+
+## 参考资料
+
+- [Triton Matrix Multiplication Tutorial](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html)｜Triton 官方，block 编程与 autotune
+- [CUDA C++ Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)｜NVIDIA，occupancy 与访存合并
+- [Nsight Compute Documentation](https://docs.nvidia.com/nsight-compute/)｜NVIDIA，指标口径
+- [深挖 · Kernel 编程入门](/part2/kernel-programming-deep-dive)｜本手册，CUDA 版阶梯与时间线

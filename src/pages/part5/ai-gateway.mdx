@@ -1,7 +1,7 @@
 ---
 title: 5.7 AI 网关：选型、核心能力与生产陷阱
 description: 自建机房 MaaS 的统一入口：AI 网关职责边界、Envoy AI Gateway/Higress/LiteLLM/Kong 选型矩阵、六大核心能力配置、SSE 与超时级联等生产陷阱。
-sidebar_position: 5.8
+sidebar_position: 5.7
 ---
 
 # 5.7 AI 网关：选型、核心能力与生产陷阱
@@ -33,6 +33,8 @@ AI 网关是 MaaS 的门面：所有流量（包括最挑剔的长连接和 SSE 
 | **LiteLLM Proxy** | LLM 统一 API 层 | 100+ 提供商适配、虚拟 key/预算管理、Python 易扩展 | Python 数据面，高并发下延迟与资源是短板 | 多供应商混合、内部工具 |
 | **Kong AI Gateway** | 企业 API 网关的 AI 插件 | 企业生态、鉴权体系成熟 | 商业版功能多，AI 深度一般 | 已有 Kong 体系的组织 |
 | 自研（Nginx/Go） | 完全可控 | 无冗余、可深度定制 | 自担全部边缘 case（SSE、超时、重试） | 有强网关团队的超大规模 |
+
+> 分工：本表是**自建机房的交付视角**（装机选型）。要前缀亲和、PD 感知、KV 局部性这类推理专用路由，还要看 [AI 网关选型与生产实践](/part4/ai-gateway-selection) 的完整矩阵（含 APISIX AI、AIBrix、llm-d Router/EPP、Dynamo Router）与限流、错误透传、压测口径——两页的选型结论一致：标准型起步 Higress，规模上来迁 Envoy AI Gateway。
 
 **自建机房推荐路径**：标准型起步选 **Higress**（AI 能力开箱即用，少踩边缘 case）；规模上来后评估迁移 **Envoy AI Gateway**（数据面性能余量更大）。LiteLLM 适合放在"多供应商混合"的管理位，不适合放流量主路径。
 

@@ -1,7 +1,7 @@
 ---
 title: 5.8 LMCache 与推理成本工程
 description: 用 LMCache 分层缓存把推理成本打下来：每 token 成本分解、L0/L1/L2 三层架构、2 GB/s 临界模型与实测方法论（含 Redis 0.3→10 GB/s 优化案例）、运维陷阱。
-sidebar_position: 5.9
+sidebar_position: 5.8
 ---
 
 # 5.8 LMCache 与推理成本工程
@@ -36,6 +36,36 @@ decode ：与输出长度线性，但每步都要读全部权重——带宽密�
 ```
 
 LMCache 的关键设计：**以 chunk（token 块）为粒度管理**，按前缀 hash 索引，与 vLLM/SGLang/TensorRT-LLM 的 KV connector 接口对接（见 [connector-api](/reference/connector-api)），因此对引擎透明——不需要改引擎代码就能获得三级缓存。
+
+## 最小开启配置（vLLM + LMCache + Redis）
+
+下面是把 L2 打开的最小可用形态（PD 分离的 producer/consumer 两侧各起一份；字段名与取值随引擎版本变化较快，**以官方文档为准**）：
+
+```bash
+# Prefill 节点：算出的 KV 卸载到 Redis（producer）
+vllm serve Qwen/Qwen3-32B \
+  --port 8000 \
+  --kv-transfer-config '{
+    "kv_connector": "LMCacheConnectorV1",
+    "kv_role": "kv_producer",
+    "kv_buffer_size": "16GB"
+  }'
+export LMCACHE_REMOTE_URL="redis://redis.internal:6379"   # L2 后端
+export LMCACHE_CHUNK_SIZE=256                              # chunk 粒度（token）
+```
+
+启动后验证（看不到这些输出就是没开成功）：
+
+```bash
+# 1. 启动日志应出现 LMCache 初始化行（connector 注册成功）
+# 2. 指标端点应能拉到缓存计数
+curl -s localhost:8000/metrics | grep -i lmcache | head -5
+# 3. 连发两次相同前缀的请求，第二次的 TTFT 应明显下降（命中 L0/L1）
+```
+
+> **connector 名字写错是最常见的第一步失败**：V1 引擎注册名是 `LMCacheConnectorV1`，不少旧文档/博客写 `LMCacheConnector`——后者在 V1 下会直接报「connector 未注册」。排查顺序：先看启动日志里注册成功的 connector 名，再对 LMCache 版本，最后才怀疑 Redis 连通性。
+
+**Decode 节点**同理，但 `kv_role` 改为 `kv_consumer`——它不生产 KV，只从 L2 取。完整的 K8s 版（含 Redis 部署、网络与资源限制）见 [deploy-production-maas](/labs/deploy-production-maas) 实验 12。
 
 ## 收益的三个杠杆与定量方法
 

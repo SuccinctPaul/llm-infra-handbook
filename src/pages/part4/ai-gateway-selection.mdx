@@ -35,13 +35,14 @@ sidebar_position: 4.26
 |---|---|---|---|---|
 | LiteLLM Proxy | OpenAI 兼容 + 多家方言透传；自报开销中位数 8ms、P99 45ms（特定压测 rig 下，见案例库） | 请求 + token | fallbacks、多部署 failover、least-cost | MIT |
 | Envoy AI Gateway | 经 ext-proc 的 OpenAI 兼容；SSE 链路必须全程禁缓冲 | token 公式 + Redis 计数 | 模型改写、前缀/负载感知 EPP、InferencePool | Apache-2.0 |
+| Higress | 阿里云原生网关的 AI 插件；开箱即用的多模型路由/缓存/限流 | 请求 + token（按路由/服务/消费者） | 权重、健康、prompt 防护与缓存；WASM 插件扩展 | Apache-2.0 |
 | APISIX AI | 多家模型归一 + 重试/健康检查 | token（按路由/服务/消费者，固定或滑动窗口） | 权重、健康、prompt 防护与缓存 | Apache-2.0 |
 | Kong AI Gateway | 多 LLM 代理 + L7 token 分析 | token/请求（高级能力企业版） | 负载、failover、prompt 改写 | 混合（开源 + 企业） |
 | AIBrix Gateway | 面向 vLLM/SGLang/TRT-LLM；引擎状态实时路由 | 推理指标驱动的自动扩缩 | 前缀/PD/会话亲和、LoRA 感知 | Apache-2.0 |
 | llm-d Router（EPP） | Gateway API InferencePool；filter→score→pick | 目标驱动（InferenceObjective） | KV 局部性、负载、延迟预测 | Apache-2.0 |
 | Dynamo Router | 解耦 prefill/decode + NIXL 传输 | SLA 驱动（Planner） | 会话亲和、KV 命中、异构引擎 | Apache-2.0 |
 
-选型判据：已有 Envoy 体系 → Envoy AI Gateway；要最快落地多模型代理 → LiteLLM；K8s 原生 + KV 感知路由 → llm-d；自研路由 → 先读 EPP 的 filter/score/pick 设计再动手，不要从零发明。
+选型判据：已有 Envoy 体系 → Envoy AI Gateway；要最快落地多模型代理 → LiteLLM 或 Higress；K8s 原生 + KV 感知路由 → llm-d；自研路由 → 先读 EPP 的 filter/score/pick 设计再动手，不要从零发明。**自建机房的交付型推荐路径与六大能力配置见 [5.7 AI 网关](/part5/ai-gateway)**（那里有"标准型起步 Higress、规模上来迁 Envoy AI Gateway"的路径与陷阱清单）。
 
 ### 3. SSE 生产坑：流式是另一套协议
 

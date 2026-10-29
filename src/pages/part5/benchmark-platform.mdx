@@ -1,7 +1,7 @@
 ---
 title: 5.5 性能测试平台：负载、口径与回归门禁
 description: 自建机房压测平台五件套：开环/闭环/trace 回放负载生成、goodput 统一口径、执行编排与结果存储、CI 回归门禁、压测数据到容量模型的闭环。
-sidebar_position: 5.6
+sidebar_position: 5.5
 ---
 
 # 5.5 性能测试平台：负载、口径与回归门禁
@@ -29,7 +29,7 @@ sidebar_position: 5.6
 | **Trace 回放** | 按真实流量的到达时间与长度分布重放 | 最接近生产；能复现突发与相关结构 | 需要真实 trace 采集（见下） | 上线前验证、容量模型标定 |
 
 ```python
-# 开环负载生成器核心（Poisson 到达，不等待完成）
+# 开环负载生成器核心（固定间隔到达，不等待完成）
 import asyncio, random, time
 
 async def open_loop_worker(session, qps, duration_s, prompt_pool):
@@ -44,6 +44,11 @@ async def open_loop_worker(session, qps, duration_s, prompt_pool):
     return analyze(results)
 
 # 时钟要求：NTP 对齐；记录 send_ts/recv_ts 用单调时钟，TTFT 用墙钟
+# 到达过程口径：本生成器是固定间隔（等周期）到达，不是 Poisson。
+#   两者差别在突发性：Poisson 的到达间隔服从指数分布，会出现自然聚团；
+#   等周期过于"文明"，会低估排队。需要泊松到达时把 sleep 换成
+#   await asyncio.sleep(random.expovariate(qps))；需要复现生产突发时
+#   用下面的 trace 回放，不要指望单一分布能代表真实流量。
 ```
 
 **为什么默认开环**：闭环压测在系统过载时会"自动减压"，测出来的永远是"系统还能扛"——这正是容量决策最危险的盲区。开环才会把系统推入排队区，暴露真实的过载拐点（详见 [inference-math-toolkit](/part1/inference-math-toolkit) 的排队论部分）。

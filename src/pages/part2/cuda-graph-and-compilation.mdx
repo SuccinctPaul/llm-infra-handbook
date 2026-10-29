@@ -46,21 +46,78 @@ prefill：形状随请求变化 → 不可直接捕获
 - **权重热更新后必须重建 graph**（权重地址变化）——这是 RL rollout 的常见坑（见 [Agentic 与 RL](/part4/agentic-rl-inference)）；
 - 大规模 EP 下动态 shape（专家数变化）会破坏 graph，需要自研 kernel 从显存读通信大小（NVIDIA 在 NVL72 的做法）。
 
-## 4. torch.compile 在推理的角色
+## 4. 先分清：图捕获 ≠ 图优化
+
+| | CUDA Graph 捕获 | 计算图优化 |
+|---|---|---|
+| 对象 | 已编译好的 kernel 调用序列 | 框架层算子 DAG |
+| 改什么 | 只消除 launch 开销，**不改 kernel** | 融合、折叠、换布局，**改 kernel** |
+| 收益量级 | µs 级（小 kernel 多时明显） | ms 级（结构性问题） |
+| 失效条件 | 形状/地址变化 → 重捕获 | 动态控制流 → 回退 eager |
+
+**本页只讲左列；右列（四类 pass、TensorRT-LLM build、torch.compile/Inductor、XLA/TVM）见[深挖 · 计算图优化与编译栈](/part2/graph-compiler-stack-deep-dive)。**
+
+### 4.1 Piecewise Graph：V1 架构的拆分式捕获
+
+整图捕获的前提是**整段工作形状固定**，而 attention 恰恰不满足（变长 KV、复杂掩码）。vLLM V1 的解法是把前向图**在 attention 算子处切开**：
 
 ```text
-收益：算子融合（减少 launch 与 HBM 往返）、自动调优、常数折叠
-模式：
-  - 默认模式：通用
-  - reduce-overhead：启用 CUDA Graph（对 decode 有效）
-坑：
-  1) 编译时间长（首次启动分钟级）→ 冷启动恶化（第 2.11 篇）
-  2) 动态 shape 触发重编译（guard 失效）→ 运行时抖动
-  3) 与自定义 kernel / 手写 extension 的交互需验证
-  4) 编译缓存必须落盘并复用（否则每次扩容都付编译成本）
+piecewise 捕获：
+  [ 前-attention 段（GEMM/归一化/残差，token-wise，形状规整） ] → CUDA Graph
+  [ attention ]                                              → eager（保留变长灵活性）
+  [ 后-attention 段 ]                                        → CUDA Graph
+关键工程细节：attention 的输出张量作为其输入传入——捕获段结尾把结果写进固定缓冲，
+attention 从固定缓冲读，中间缓冲全部由编译后端管理
 ```
 
-## 5. Triton autotune
+运行时模式（`cudagraph_mode`，**以官方文档为准**）是一根旋钮，五档：
+
+| 模式 | uniform decode（纯 decode 批） | prefill / 混合批 | 适用 |
+|---|---|---|---|
+| `NONE` | eager | eager | 调试 |
+| `PIECEWISE` | 分段图 | 分段图 | 注意力后端兼容性最好 |
+| `FULL` | 整图（复用同尺寸批的图） | 整图 | 小模型 / 短 prompt |
+| `FULL_DECODE_ONLY` | 整图 | eager | **P/D 分离的 decode 实例**（省 prefill 侧图显存） |
+| `FULL_AND_PIECEWISE` | 整图 | 分段图 | **V1 默认**；最低时延，也最吃显存 |
+
+两个兼容性边界要记：**整图要求注意力后端本身支持 graph**（FlashAttention 3 支持；FlashInfer / FlashMLA / Mamba 只支持纯 decode 批整图）；**cascade attention 不兼容 graph**，命中即降级到 PIECEWISE。所以"看日志确认实际跑在哪一档"是排障第一步——降级不报错，只有时延变化。
+
+## 5. Graph 池的显存账
+
+每张捕获的图都带一块**持久化激活缓冲**（回放时写死的中间张量），池大小 = 各桶之和：
+
+```text
+graph 池 ≈ Σ_b(桶) [ B_b × h × 2 B × n_buf ]
+  B_b：该桶的 batch 上限；h：隐藏维（TP 后 h_local）；n_buf：持久缓冲数（量级 3–6）
+```
+
+量级感受（口径：按公式推算，实际以引擎日志为准）：70B 单卡（h=8192）的 B=256 桶 ≈ 12–24 MiB；TP=8 时每卡 h_local=1024，同桶只要 1.5–3 MiB。默认捕获几十个桶（vLLM 的默认候选是 `[1, 2, 4]` + 8 的倍数到 256 + 16 的倍数到 512，共 30–50 个，随 `max_num_seqs` 收敛）→ 70B 单卡合计约 **0.5–1 GiB**；`FULL_AND_PIECEWISE` 因 decode 整图 + prefill 分段图两套并存，居上限。
+
+关键顺序：**启动时先捕获图、再从余量里开 KV 池**——启动日志里 "GPU KV cache size" 是扣完图池之后的数。所以：
+
+- 显存被吃了一块的直觉从哪来？先查图池：桶数 × 桶尺寸是可配置的（`cudagraph_capture_sizes`），砍掉用不到的大桶（如 P/D 的 decode 实例不会有 256 并发）能把空间还给 KV；
+- `FULL_DECODE_ONLY` 存在的意义就是这条账：decode 实例不需要 prefill 段的图，省下的就是它的池。
+
+验证步骤：改 `cudagraph_capture_sizes` 前后各记录一次启动日志的 KV cache size，差值就是被砍桶的图池——30 秒就能确认这条账。
+
+## 6. 编译栈三层
+
+| 层 | 做什么 | 代表 | 详见 |
+|---|---|---|---|
+| 捕获层 | 把已生成的 kernel 序列录成图 | CUDA Graph | 本页 §2–§5 |
+| 图优化层 | 改算子：融合、折叠、布局、死代码消除 | TensorRT-LLM build、Inductor pass | [深挖 · 计算图优化与编译栈](/part2/graph-compiler-stack-deep-dive) |
+| kernel 生成层 | 生成或挑选具体 kernel | Triton、CUTLASS、cuBLAS | [深挖 · CUTLASS / CuTe / Triton 底层](/part2/cutlass-cute-triton-deep-dive) |
+
+`torch.compile` 横跨后两层：Dynamo 抓图 → Inductor 生成 Triton kernel；`reduce-overhead` 再顺手启用捕获层。推理场景的四个坑：
+
+```text
+1) 编译时间长（首次启动分钟级）→ 冷启动恶化（第 2.11 篇）
+2) 动态 shape 触发重编译（guard 失效）→ 运行时抖动
+3) 与自定义 kernel / 手写 extension 的交互需验证
+4) 编译缓存必须落盘并复用（否则每次扩容都付编译成本）
+```
+
+## 7. Triton autotune
 
 ```text
 机制：首次运行时对同一 kernel 的多种配置实测，选最快者并缓存
@@ -71,7 +128,7 @@ prefill：形状随请求变化 → 不可直接捕获
   3) 确定性：autotune 选择可能随环境变化（影响可复现性）
 ```
 
-## 6. 三层优化栈的分工
+## 8. 三层优化栈的分工
 
 | 层 | 手段 | 解决什么 | 风险 |
 |---|---|---|---|
@@ -81,7 +138,7 @@ prefill：形状随请求变化 → 不可直接捕获
 
 顺序建议：**先 Graph 与 compile（低成本、自动），再定制 kernel（高成本、手工）**。
 
-## 7. 诊断：你是不是有 launch 开销问题
+## 9. 诊断：你是不是有 launch 开销问题
 
 ```bash
 # 1) Nsight Systems 看 kernel 之间的 gap（CPU 在准备下一个 launch）
@@ -95,7 +152,7 @@ py-spy top --pid <pid>
 vllm serve <m> --enforce-eager    # 若差距大 → 你正受益于图/编译优化
 ```
 
-## 8. 检查清单
+## 10. 检查清单
 
 ```text
 □ decode 路径启用 CUDA Graph（或 reduce-overhead）

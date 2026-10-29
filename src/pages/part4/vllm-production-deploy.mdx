@@ -14,6 +14,7 @@ sidebar_position: 4.22
 - **前置知识**：[专题 · 自建机房高性能计算架构](/part4/datacenter-architecture)的机房能力卡、[实战 · 复现实验手册](/part4/reproduction-lab)的复现规范。
 - **口径说明**：本页所有 flag 与行为描述以官方文档为准；社区故障编号均可在对应仓库检索复核。
 - 分工：总体蓝图见 [5.3 vLLM 部署与调试](/part5/vllm-deploy-debug)，版本矩阵见 [7.1 全栈版本兼容矩阵](/deploy-eng/stack-version-matrix)；本页是部署调试的工程深挖与故障证据。
+- **上下游**：上游 [专题 · GPU 集群资源管理与调度](/part4/gpu-resource-management)；下游 [专题 · 推理可观测平台建设](/part4/observability-platform) 与 [实战 · 性能压测平台与方法](/part4/load-testing-platform)（没有部署验收的 metrics，后面两步都没有基线）。
 
 ## 核心内容
 
@@ -81,7 +82,10 @@ TP/PP/混合拓扑的完整推导见[第 9 章](/part2/multi-gpu-parallelism)与
 ```text
 单卡 KV 池 ≈ 0.9 × 显存 − 权重分片 − 激活与 workspace
 并发上限 ≈ 单卡 KV 池 × 卡数 ÷ ((ISL + OSL) × 每 token KV 字节)
+           ↑ 这句默认 KV 能均分到每张卡（GQA 成立）
 ```
+
+> 那条"× 卡数"对 **MLA 不成立**：潜向量只有一份，TP 切不动，每卡存的都是全量（副本份数 `max(1, TP/h_kv)`）。MLA 模型的卡数只在开了 DP-Attention 或 DCP 之后才进这条公式，否则并发上限与卡数无关——细节见 [MLA 深挖](/part1/mla-deep-dive) 第 5 节。
 
 三条部署纪律：
 

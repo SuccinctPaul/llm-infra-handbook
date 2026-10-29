@@ -1,0 +1,318 @@
+---
+title: 深挖 · Kernel 编程入门：从 GEMM 到流水线
+description: 从 GPU 执行模型到可测量的 GEMM 阶梯：naive、tiled、cp.async 流水线与 warp specialization 四版实现，occupancy 与 bank conflict 的算法，Nsight 指标口径与 cuBLAS 对比验收线。
+sidebar_position: 2.26
+---
+
+# 深挖：Kernel 编程入门——从 GEMM 到流水线
+
+> 目标读者：已经会调引擎参数、但还没有亲手写过 kernel 的工程师。读完能独立写出一个可测量的 GEMM，并知道下一版该改什么。
+>
+> 版本快照：CUDA 12.x、PyTorch 2.x、Triton 3.x。编译 flag 与 PTX 指令随版本变化，以官方文档为准。
+
+## 0. 先回答三个问题
+
+| 问题 | 简短答案 |
+|---|---|
+| 什么时候该自己写 kernel | 现有库没有这个形状/布局；profile 证明瓶颈在某个可替换的算子；融合能省掉一次 HBM 往返 |
+| 什么时候不该写 | 形状标准且 cuBLAS/CUTLASS 已覆盖；瓶颈在调度、KV 布局或网络；没有可复现的基线 |
+| 写完之后怎么证明有用 | 同一输入、同一卡、同一测量方法下，端到端指标（ITL/TTFT/goodput）有可重复的改善 |
+
+本篇只做一件事：把“写 kernel”拆成一条可以逐级验收的阶梯。每一级都有代码、有指标、有一个明确的“下一级为什么更快”。
+
+## 1. GPU 执行模型与性能上界
+
+### 1.1 从线程到 SM
+
+```text
+Grid → Block → Warp（32 线程）→ Thread
+一个 SM 同时驻留多个 Block；warp 是调度与执行的最小单位。
+```
+
+三个约束决定了一个 kernel 的上限：
+
+| 约束 | 资源 | 超了会怎样 |
+|---|---|---|
+| 寄存器 | 每线程 255 个上限；每 SM 65536 个 | 寄存器压力大 → occupancy 下降 → 掩盖不了访存延迟 |
+| 共享内存 | 每 SM 约 164–228 KB（依架构） | tile 太大 → 只能驻留 1 个 Block → 流水线断 |
+| warp 槽位 | 每 SM 64 个 warp（依架构） | Block 太小 → 调度开销占比高 |
+
+### 1.2 occupancy 怎么算
+
+```text
+blocks_by_regs  = 65536 / (threads_per_block × regs_per_thread)
+blocks_by_smem  = smem_per_sm / smem_per_block
+blocks_by_warps = max_warps_per_sm / warps_per_block
+blocks          = min(三者)
+occupancy       = blocks × warps_per_block / max_warps_per_sm
+```
+
+例子：256 线程/Block（8 warp）、64 寄存器/线程、32 KB SMEM/Block、SM 有 64 warp 槽位与 164 KB SMEM。
+
+```text
+blocks_by_regs  = 65536 / (256 × 64) = 4
+blocks_by_smem  = 164 / 32         ≈ 5
+blocks_by_warps = 64 / 8           = 8
+blocks          = 4
+occupancy       = 4 × 8 / 64       = 50%
+```
+
+把寄存器降到 48，`blocks_by_regs` 变成 5，occupancy 升到 62.5%。这不是“越高越好”：occupancy 只是让延迟有东西可掩盖，真正的上限仍由 roofline 决定。
+
+### 1.3 先判断带宽受限还是算力受限
+
+```text
+算术强度 = FLOPs / Bytes
+GEMM 的算术强度 ≈ 2MNK / (2(MK + KN + MN))  ← 方阵时约等于 N/3
+```
+
+- decode 的 batch=1、序列很长时，每步只做一次瘦 GEMM，算术强度低，瓶颈在 HBM 带宽。
+- prefill 的大矩阵乘，算术强度高，瓶颈在 Tensor Core 与指令发射。
+
+这条判断决定你该优化“少读字节”还是“多算 FLOPs”。写 kernel 之前先算一遍，避免把带宽问题当成算力问题。
+
+## 2. 从 naive 到 tiled
+
+### 2.1 naive：每个线程算一个输出
+
+```cpp
+// C[M,N] = A[M,K] × B[K,N]，行主序，float 版本
+__global__ void gemm_naive(const float* A, const float* B, float* C,
+                           int M, int N, int K) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k) {
+        acc += A[row * K + k] * B[k * N + col];
+    }
+    C[row * N + col] = acc;
+}
+```
+
+问题不在“循环太多”，而在**每个线程都从 HBM 读一遍 A 的行和 B 的列**：同一个 `A[row,k]` 被同一行的 32 个线程重复读取，L1 只能救一部分。K=4096 时，访存量是理论值的几十倍。
+
+### 2.2 tiled：先把块搬进共享内存
+
+```cpp
+#define TILE 16
+
+__global__ void gemm_tiled(const float* A, const float* B, float* C,
+                           int M, int N, int K) {
+    __shared__ float As[TILE][TILE + 1];   // +1 消 bank conflict
+    __shared__ float Bs[TILE][TILE + 1];
+
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row = blockIdx.y * TILE + ty;
+    int col = blockIdx.x * TILE + tx;
+
+    float acc = 0.f;
+    for (int t = 0; t < (K + TILE - 1) / TILE; ++t) {
+        int k0 = t * TILE;
+        As[ty][tx] = (row < M && k0 + tx < K) ? A[row * K + k0 + tx] : 0.f;
+        Bs[ty][tx] = (k0 + ty < K && col < N) ? B[(k0 + ty) * N + col] : 0.f;
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            acc += As[ty][k] * Bs[k][tx];
+        }
+        __syncthreads();
+    }
+    if (row < M && col < N) C[row * N + col] = acc;
+}
+```
+
+这一版把全局访存从 `O(MNK)` 降到 `O((M+N)K × 重复次数)`，重复次数由 tile 大小决定。TILE=16 时，每个元素被复用 16 次。
+
+### 2.3 bank conflict：一个 padding 就够
+
+共享内存按 32 个 bank、每个 4 字节组织。访问 `As[ty][k]` 时，同一 warp 的 32 个线程如果落在同一个 bank，就会串行化。
+
+```text
+float As[32][32]：列访问 stride = 32 × 4B = 128B → 32 个线程落在同一 bank → 32-way conflict
+float As[32][33]：stride = 33 × 4B = 132B → 33 与 32 互质 → 无冲突
+```
+
+更通用的做法是 swizzle（按 `k ^ (row & mask)` 重排列索引），CUTLASS 与 Triton 都默认这么做。手写教学版先用 padding，理解成本最低。
+
+### 2.4 这一版的天花板
+
+tiled 版仍然有两个问题：
+
+1. **加载与计算串行**：`__syncthreads()` 把“搬块”和“算块”切成两段，HBM 延迟没有被掩盖。
+2. **每线程只算 1 个输出**：寄存器复用不足，Tensor Core 的 16×8×16 指令没法直接喂。
+
+下一级要解决的就是这两件事。
+
+## 3. 异步拷贝与流水线
+
+### 3.1 cp.async：把加载变成后台任务
+
+Ampere 起，`cp.async` 允许线程发起全局到共享内存的拷贝后立即继续，不用先落到寄存器。
+
+```cpp
+#include <cuda_pipeline.h>
+
+// 每个线程搬 16 字节；双缓冲用两个 smem stage
+__pipeline_memcpy_async(&As[stage][ty][tx], &A[row * K + k0 + tx], sizeof(float));
+__pipeline_commit();          // 提交这一组拷贝
+__pipeline_wait_prior(1);     // 等待“上一组”完成，当前组继续飞
+__syncthreads();
+```
+
+关键不是 API，而是**时间线**：
+
+```text
+无流水线： [load tile0] [compute tile0] [load tile1] [compute tile1]
+双缓冲：   [load tile0] [load tile1 | compute tile0] [load tile2 | compute tile1]
+```
+
+当 `load` 的时间被 `compute` 覆盖，GEMM 才从“访存受限”转向“算力受限”。
+
+### 3.2 多 stage 与 SMEM 预算
+
+```text
+SMEM 占用 = stages × (TILE_M × TILE_K + TILE_K × TILE_N) × dtype_bytes
+```
+
+A100 上 BF16、TILE_M=TILE_N=128、TILE_K=32、3 stage：
+
+```text
+(128×32 + 32×128) × 2B × 3 = 49 KB
+```
+
+164 KB 的 SMEM 可以放 3 个 Block，occupancy 与流水线深度要一起调。stage 越多，单 Block 的 SMEM 越大，驻留 Block 越少；没有“统一最优”，只有“对当前形状最优”。
+
+### 3.3 Hopper 的 TMA
+
+Hopper 把“整块拷贝”做成硬件单元：一条 `cp.async.bulk.tensor` 指令搬一个 tile，地址计算与边界处理由 TMA descriptor 完成。
+
+```cpp
+// 伪码：TMA 加载 + mbarrier 等待
+cuda::memcpy_async(block, smem_tile, gmem_tile,
+                   cuda::aligned_size_t<16>(bytes), bar);
+bar.arrive_and_wait();
+```
+
+TMA 的收益有三点：释放寄存器、减少地址计算指令、天然支持多维 tile。代价是 descriptor 的创建与布局约束，动态 shape 场景要额外处理。
+
+## 4. warp specialization：让加载和计算各干各的
+
+到 Hopper/Blackwell，单纯的双缓冲不够：Tensor Core 很快，softmax、地址计算、epilogue 会抢发射槽。做法是把 warp 分成角色：
+
+```text
+producer warp：只发 TMA / cp.async，发完 arrive
+consumer warp：只等 barrier、发 MMA、写 epilogue
+```
+
+```cpp
+if (warp_id == 0) {
+    issue_tma(tile, stage);
+    mbarrier.arrive(bar[stage]);
+} else {
+    mbarrier.wait(bar[stage]);
+    mma(smem_a[stage], smem_b[stage], acc);
+}
+```
+
+这不是“更复杂的双缓冲”，而是**把不同资源的使用者隔离开**：producer 用 LSU/TMA，consumer 用 Tensor Core，互不抢发射。FlashAttention-3 的 1.5–2.0× 同卡提升，主要来自这里，而不是换了算法。
+
+## 5. 可运行示例与测量方法
+
+### 5.1 编译与运行
+
+```bash
+# 单文件：包含 naive / tiled / 流水线三个 kernel 与一个 cuBLAS 基线
+nvcc -O3 -arch=sm_80 -Xptxas -v gemm_ladder.cu -o gemm_ladder -lcublas
+./gemm_ladder --m 512 --n 512 --k 512 --dtype bf16 --iters 100
+```
+
+`-Xptxas -v` 会打印每个 kernel 的寄存器与 SMEM 占用，是判断 occupancy 的第一手数据。
+
+### 5.2 计时必须用 CUDA Event
+
+```cpp
+cudaEvent_t start, stop;
+cudaEventCreate(&start);
+cudaEventCreate(&stop);
+cudaEventRecord(start);
+for (int i = 0; i < iters; ++i) launch();
+cudaEventRecord(stop);
+cudaEventSynchronize(stop);
+float ms = 0.f;
+cudaEventElapsedTime(&ms, start, stop);
+ms /= iters;
+```
+
+不要用 `std::chrono` 包住 launch：它测到的是入队时间，不是执行时间。也不要只跑一次：前几次包含 cache 冷启动与时钟爬升。
+
+### 5.3 一张可对照的表
+
+下表是 A100 80GB、BF16、CUDA 12.x 的示例量级，**只用于展示层级关系**；验收以本机 cuBLAS 为分母。
+
+| 版本 | 512³ 耗时 | TFLOPS | 占 cuBLAS | 主要瓶颈 |
+|---|---|---|---|---|
+| naive | 1–3 ms | 0.1–0.3 | 1–3% | 全局访存重复 |
+| tiled（16×16） | 0.1–0.3 ms | 1–3 | 30–50% | 同步串行、寄存器复用不足 |
+| cp.async 双缓冲 | 0.05–0.15 ms | 2–5 | 55–75% | tile 仍偏小、epilogue 未融合 |
+| 128×128 + 3 stage | 0.03–0.08 ms | 4–8 | 70–90% | 尾块、L2 命中、时钟 |
+
+在 2048³ 上，差距会更稳定；512³ 的绝对时间太短，容易受 launch 开销与时钟波动影响。**报告里必须写形状、dtype、卡型、CUDA 版本与测量方法**，否则数字不可比。
+
+### 5.4 Nsight Compute 看哪几个指标
+
+```bash
+ncu --set full --kernel-name gemm_tiled ./gemm_ladder --m 2048 --n 2048 --k 2048
+```
+
+| 指标 | 看什么 | 判据 |
+|---|---|---|
+| `sm__throughput.avg.pct_of_peak_sustained_elapsed` | 计算单元利用率 | 低于 60% 说明还有空间 |
+| `gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed` | HBM 带宽利用率 | 接近 90% 说明带宽受限 |
+| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` | 共享内存冲突 | 非零且占比高 → 查 padding/swizzle |
+| `sm__warps_active.avg.pct_of_peak_sustained_active` | 实际 occupancy | 与理论值差距大 → 查寄存器/SMEM |
+| `launch__registers_per_thread` | 寄存器占用 | 超过 128 要警惕 occupancy |
+
+读法：先看两个 throughput 谁先到顶，再看冲突与 occupancy 解释“为什么没到顶”。不要一上来就改 tile。
+
+## 6. 陷阱与边界
+
+| 陷阱 | 表现 | 根因与修法 |
+|---|---|---|
+| 只测一次 | 数字忽高忽低 | 时钟未爬升、cache 冷；至少 100 次取中位数 |
+| 用 `chrono` 计时 | 得到“微秒级”假象 | 测到的是入队；改用 CUDA Event |
+| 忽略尾块 | 大 shape 正常、小 shape 崩 | `M/N/K` 不是 tile 整数倍；加边界判断或 padding |
+| 对齐不满足 | 向量化加载退化成标量 | 指针 16B 对齐、leading dimension 对齐 |
+| BF16 累加用 BF16 | 精度崩、结果对不上 | 累加用 FP32，输出再转 BF16 |
+| 只看 kernel 时间 | 端到端没变 | 优化被调度/传输/框架开销吃掉；必须看 ITL/TTFT/goodput |
+| 把 L2 当无限 | 大模型下性能掉档 | L2 容量有限；用 `ncu` 的 L2 命中率确认 |
+
+## 7. 一条可执行的练习路径
+
+```text
+第 1 天：跑通 naive 与 tiled，复现 30–50% cuBLAS
+第 2 天：加 cp.async 双缓冲，观察时间线变化
+第 3 天：把 tile 从 16 提到 64/128，记录 SMEM 与 occupancy 的取舍
+第 4 天：用 ncu 找一次 bank conflict 或 occupancy 限制，修掉并复测
+第 5 天：把结论写成一页报告：形状、版本、四版数字、瓶颈判断、下一步
+```
+
+配套实验见 [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)。下一层抽象见 [深挖 · CUTLASS / CuTe / Triton 底层](/part2/cutlass-cute-triton-deep-dive)。
+
+## 小结
+
+- 写 kernel 之前先算算术强度：带宽受限就减少字节，算力受限才谈 Tensor Core 利用率。
+- occupancy 由寄存器、SMEM、warp 槽位三者取最小；它解释“为什么延迟没被掩盖”，不解释“为什么慢”。
+- tiled 解决重复访存，cp.async 解决串行，warp specialization 解决资源抢发射；三级各自对应一个可测量的瓶颈。
+- 计时用 CUDA Event，报告写形状/版本/方法；没有这三样，数字不可比。
+- 512³ 上 tiled 达到 cuBLAS 的 30–50%、流水线版达到 55–75% 是可复现的起点；达不到先查环境与尾块，不要先怀疑算法。
+
+## 参考资料
+
+- [CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/)｜NVIDIA，执行模型、共享内存、`cp.async` 的权威定义
+- [CUDA C++ Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)｜NVIDIA，occupancy 与访存合并的官方口径
+- [Nsight Compute Documentation](https://docs.nvidia.com/nsight-compute/)｜NVIDIA，指标名与采集方式
+- [CUTLASS Documentation](https://docs.nvidia.com/cutlass/)｜NVIDIA，tiled GEMM 的工业级实现与术语
+- [How to Optimize a CUDA Matmul Kernel](https://siboehm.com/articles/22/CUDA-MMM)｜Simon Boehm，四版 GEMM 的逐步实测，适合对照本篇阶梯

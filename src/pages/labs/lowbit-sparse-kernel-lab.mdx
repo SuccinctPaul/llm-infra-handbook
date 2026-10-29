@@ -1,0 +1,142 @@
+---
+title: 实验 19 · 低比特与稀疏 Kernel 验收
+description: 把「低比特/稀疏省带宽」落成可测的三项：per-group INT4 dequant+GEMM 数值对齐 fp16、FP8 GEMM 吞吐、2:4 稀疏 MMA 吞吐。三项至少完成两项，每项都要数值口径与对照基线。
+sidebar_position: 8.19
+---
+
+# 实验 19 · 低比特与稀疏 Kernel 验收
+
+> 目标：验证「低比特/稀疏」在 kernel 层的收益不是纸面的，而是可测、可对齐、且能用统一口径复现的。
+>
+> 前置：读过[低比特 Kernel 与反量化融合](/part2/low-bit-kernel-deep-dive)、[模型稀疏化与结构化剪枝](/part1/sparsity-pruning-deep-dive)、[实验 13](/labs/gemm-kernel-lab)。
+>
+> **口径**：所有吞吐都是「同一卡、同一形状、同一 dtype 基线」的相对值；数值对齐用 `atol/rtol` 写死在脚本里。数字受卡型与 CUDA/Triton 版本影响，跨机不可比。
+
+## 实验目标与验收
+
+| 项 | 要求 |
+|---|---|
+| 环境 | 支持 Ampere+ 的 GPU（2:4 稀疏与 FP8 需 hopper/blackwell 更稳）；Triton 可装 |
+| 数值 | per-group INT4 dequant+GEMM 与 fp16 参考 `atol=1e-2` 对齐 |
+| 吞吐(FP8) | FP8 GEMM ≥ 1.6× fp16 基线 |
+| 吞吐(稀疏) | 2:4 稀疏 MMA ≥ 1.5× dense 基线 |
+| 完成度 | 三项至少完成两项，缺 GPU 走[降级路径](#降级路径无-gpu) |
+
+## 环境与版本
+
+```bash
+pip install triton torch
+python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability())"
+```
+
+应看到设备 compute capability（≥ 8.0 为 Ampere）。若无法访问 GPU，直接走降级路径。
+
+## 项 1：per-group INT4 数值对齐（必做，可 CPU 跑逻辑）
+
+实现一个 per-group INT4 打包 + 反量化 + matmul，与 fp16 参考对照：
+
+```python
+import torch
+
+def pack_int4_symmetric(w_fp16, group=128):
+    # w_fp16: (K, N)；每 group 一个 scale
+    K, N = w_fp16.shape
+    scale = w_fp16.reshape(K // group, group, N).abs().max(dim=1, keepdim=True)[0].clamp_min(1e-5) / 7.0
+    q = torch.round(w_fp16.reshape(K // group, group, N) / scale).clamp(-8, 7).to(torch.int8)
+    packed = (q[..., 1::2] << 4) | (q[..., 0::2] & 0x0F)  # 高低 4bit 交错（示意）
+    return packed, scale
+
+def dequant_matmul(x, packed, scale, group=128):
+    # 解包 → 反量化 → matmul（实际应融合，这里只看数值）
+    K, N = packed.shape[0] * 2, packed.shape[-1]
+    w = torch.zeros(K, N, dtype=torch.float32)
+    for g in range(packed.shape[0]):
+        lo = (packed[g] & 0x0F).float()
+        hi = (packed[g] >> 4).float()
+        w[2*g:2*g+2] = torch.stack([lo, hi]) * scale[g]
+    return x.float() @ w
+```
+
+数值判据：`assert (dequant_matmul(x, ...) - (x @ w_fp16)).abs().max() < 1e-2`。凑不齐先查 scale 的 clamp 与 zero-point 处理。
+
+## 项 2：FP8 GEMM 吞吐
+
+```python
+import torch, triton, triton.language as tl
+
+# 用 torch 的 FP8 参考 + Triton 对照（以官方文档为准）
+# 基线：fp16 matmul 计时；目标：fp8 版 ≥ 1.6×
+```
+
+```bash
+python fp8_gemm_bench.py --m 4096 --n 4096 --k 4096 --iters 100
+```
+
+## 项 3：2:4 稀疏 MMA 吞吐（CUDA）
+
+```cpp
+// 2:4 稀疏：每 4 个元素保留 2 个非零，用稀疏 Tensor Core 指令
+// 对照 dense GEMM 与 sparse GEMM，目标 sparse ≥ 1.5× dense
+```
+
+```bash
+nvcc -O3 -arch=sm_90 sparse_gemm.cu -o sparse_gemm -lcusparse -lcublas
+./sparse_gemm --m 4096 --n 4096 --k 4096
+```
+
+## 对照表
+
+```text
+| 项 | 基线 | 低比特/稀疏 | Δ | 判据 |
+|---|---|---|---|---|
+| INT4 数值 | fp16 matmul | dequant 版 | atol | < 1e-2 |
+| FP8 吞吐 | fp16 GEMM | fp8 GEMM | × | ≥ 1.6 |
+| 2:4 稀疏吞吐 | dense GEMM | sparse MMA | × | ≥ 1.5 |
+```
+
+## 降级路径（无 GPU）
+
+只做「推导 + 脚本设计」，不跑内核：
+
+```text
+1) 用手算/脚本证明：per-group(128) INT4 的 scale 带宽占比 ≈ 3%，per-tensor ≈ 0
+2) 写出量化误差上界 ∝ scale/2 的推导，并说明 per-group 为何更准
+3) 设计数值对齐脚本与吞吐 bench 的 CLI 接口（不实际跑）
+```
+
+记录里显式标注「未跑内核，仅完成推导与脚本设计」。
+
+## 常见失败
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 数值对不齐 | 未对称量化 / scale clamp 错 | 统一对称量化、核对零点和 clamp 范围 |
+| FP8 没到 1.6× | 卡不支持 FP8 Tensor Core / 形状未对齐 | 查 compute capability 与 128 对齐 |
+| 稀疏没到 1.5× | 稀疏矩阵生成不对 / 用了 dense 指令 | 确认 2:4 掩码与 sparse MMA 指令 |
+| dequant 未融合反而慢 | 中间 materialize 完整 FP16 | 把反量化融进 GEMM epilogue |
+
+## 记录模板
+
+```markdown
+## 低比特/稀疏 Kernel 验收 @ <日期> / <卡型>
+完成项：<INT4 数值 / FP8 吞吐 / 2:4 稀疏，勾选完成项>
+| 项 | 基线 | 本实验 | Δ | 判据 | 通过 |
+|---|---|---|---|---|---|
+| __ | __ | __ | __ | __ | 是/否 |
+结论：<三项完成几项，未完成项的原因>
+```
+
+## 小结
+
+- 数值对齐是低比特的门票：atol=1e-2 写死在脚本里，不接受「看着差不多」。
+- 吞吐对照必须同一卡、同一形状、同一基线，否则数字不可比。
+- dequant 不融合就白省带宽——这是三项里最容易踩也最该验证的一条。
+- 无 GPU 时也要把「导出推导 + 脚本设计」做完，不能跳过。
+
+## 参考资料
+
+- [低比特 Kernel 与反量化融合](/part2/low-bit-kernel-deep-dive)
+- [模型稀疏化与结构化剪枝](/part1/sparsity-pruning-deep-dive)
+- [实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)
+- [Triton Tutorials](https://triton-lang.org/main/getting-started/tutorials/)｜Triton，matmul 与反量化示例
+- [CUTLASS Documentation](https://docs.nvidia.com/cutlass/)｜NVIDIA，FP8/稀疏 MMA

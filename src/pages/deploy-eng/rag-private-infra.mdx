@@ -1,6 +1,6 @@
 ---
 title: 7.7 私有化 RAG 基础设施
-description: 私有化 RAG 三件套的交付形态：向量库选型部署、文档解析流水线、embedding 模型服务与权限过滤。
+description: 私有化 RAG 四件套的交付形态：向量库选型部署、文档解析流水线、embedding 模型服务与权限过滤，附验收口径。
 sidebar_position: 7.7
 ---
 
@@ -8,13 +8,14 @@ sidebar_position: 7.7
 
 > 客户要接知识库，交付的是"向量库 + 解析 + embedding + 权限"四件套，不是"装一个向量数据库"。本页给出每件的选型、部署与验收。
 
-## 三件套与一体机位
+## 四件套与各自的位置
 
 | 件 | 私有化选型 | 部署要点 | 验收 |
 |---|---|---|---|
-| 向量库 | Milvus（大规模）/ pgvector（已有 PG 时）/ Elasticsearch（混合检索） | 有状态集 + 本地盘，备份纳入 7.8 剧本 | 写入后可查，重启不丢数 |
+| 向量库 | Milvus（大规模）/ pgvector（已有 PG 时）/ Elasticsearch（混合检索） | 有状态集 + 本地盘，备份纳入 [7.8 剧本](/deploy-eng/backup-and-dr-runbook) | 写入后可查，重启不丢数 |
 | 文档解析 | 自研流水线（版式复杂）/ 开源解析（通用文档） | 解析是 CPU 活，与 embedding 分开扩缩 | 表格、双栏、多语言抽查可用 |
-| embedding 模型 | BGE/M3 系私有化部署 | 进 embedding 独立池（见 5.11），不与生成混部 | queries/s 与召回率双达标 |
+| embedding 模型 | BGE/M3 系私有化部署 | 进 embedding 独立池（见 [5.11 多模型异构部署](/part5/multi-model)），不与生成混部 | queries/s 与召回率双达标 |
+| 权限过滤 | 向量库标量过滤 或 网关查询改写 | 检索时执行，二选一不要各做一半 | 越权测试零越权（一票否决） |
 
 ## 权限过滤：最容易漏的一件
 
@@ -30,6 +31,8 @@ sidebar_position: 7.7
 全量重建是最后手段：百万级向量重建的窗口期，检索质量不可用，必须有"新旧索引双跑 + 切流"方案。
 
 ## 检索质量报告（交付物之一）
+
+三项指标的口径、合格线冻结方法与评测方法，详见 [7.12 RAG 检索质量](/deploy-eng/rag-retrieval-quality)；本页只列签约前必须冻结的底线：
 
 | 指标 | 口径 | 合格线（示例，签约前冻结） |
 |---|---|---|
@@ -52,16 +55,17 @@ sidebar_position: 7.7
 - 解析流水线代码与抽查报告
 - embedding 部署参数与 queries/s 报告
 - 权限过滤设计与越权测试报告（零越权）
-- 检索质量报告（召回率/引用率）
+- 检索质量报告（召回率/引用率，方法见 7.12）
 
 ## 本章小结
 
 - 私有化 RAG 交付四件套：向量库、解析、embedding、权限过滤；少一件，验收不过。
 - 权限在检索时执行；embedding 独立成池；换模型即重建索引。
-- 质量报告三指标：召回率、引用率、越权率（一票否决）。
+- 质量报告三指标：召回率、引用率、越权率（一票否决）；方法学在 7.12，本页只冻结底线。
 
 ## 参考资料
 
+- [7.12 RAG 检索质量](/deploy-eng/rag-retrieval-quality)：分块实验、混合检索、RRF、重排与评测
 - [5.11 多模型异构部署](/part5/multi-model)：embedding 独立池
 - [embedding-rerank-serving](/part3/embedding-rerank-serving)：embedding 服务形态与容量
 - Milvus / pgvector 官方文档（部署与备份，以官方文档为准）

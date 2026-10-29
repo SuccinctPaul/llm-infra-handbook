@@ -33,14 +33,14 @@ E2E Latency = 排队等待 + Prefill 时间 + Σ(Decode 步耗时)
 
 算术强度（arithmetic intensity，FLOPs / Byte）决定 kernel 落在 Roofline 的哪一侧。
 
-**一个能算的例子**：8B 模型 FP16 权重 = 16 GB，单张 H100（HBM 约 3.35 TB/s，BF16 稠密算力约 990 TFLOPS）。
+**一个能算的例子**：8B 模型 FP16 权重 = 16 GB，单张 H100（HBM 约 3.35 TB/s，BF16 稠密算力 989 TFLOPS）。
 
 ```text
 Decode 一步（batch = 1）：
   读权重        16 GB
   做计算        2 × 8e9 = 16 GFLOP
   算术强度      16e9 / 16e9 = 1 FLOP/Byte
-  Roofline 拐点 990e12 / 3.35e12 ≈ 295 FLOP/Byte
+  Roofline 拐点 989e12 / 3.35e12 ≈ 295 FLOP/Byte
   → 算术强度比拐点低两个数量级 → 严重带宽受限
   → 峰值算力利用率上限约 1 / 295 ≈ 0.34%
   → 理论上限 3.35 TB/s ÷ 16 GB ≈ 209 token/s
@@ -55,10 +55,12 @@ Prefill 512 token：
   做计算        2 × 8e9 × 512 ≈ 8.2 TFLOP
   读权重 + KV   ≈ 16 GB + 0.06 GB
   算术强度      ≈ 510 FLOP/Byte  >  295 → 越过拐点 → 计算受限
-  理论耗时      8.2 TFLOP ÷ 990 TFLOPS ≈ 8.3 ms（按 50% 效率约 17 ms）
+  理论耗时      8.2 TFLOP ÷ 989 TFLOPS ≈ 8.3 ms（按 50% 效率约 17 ms）
 ```
 
 **结论**：decode 慢不是 GPU 不够快，而是带宽不够宽。这解释了为什么 HBM 带宽（而非 TFLOPS）是推理选型的第一指标，也解释了为什么 MoE、量化、投机解码这些"减少读取量"的技术收益巨大，而单纯换更快的算力卡收益有限。
+
+把同一个 `max(算力, 带宽)` 模型推进到"一步里同时有 B 个 decode token 和一个 prefill 块 C"的情形，就得到调度侧的两条核心公式：TTFT 代价 `1 + B/C`、ITL 代价 `(B+C)/n*`，其中 `n*` 是两条曲线的交点（[Prefill 优化专题](/part2/prefill-optimization) 第 1、4 节）。**Roofline 不是一张图，是一个能算出"切几刀"的模型。**
 
 ### 2.3 KV Cache：显存账本
 
@@ -72,12 +74,12 @@ KV Cache 大小 = 2(K/V) × 层数 × KV头数 × 头维度 × 序列长度 × b
 
 **按模型配置推算的每 token KV 占用**（FP16，公式同上）：
 
-| 模型 | 层数 | KV 结构 | 每 token KV |
-|---|---|---|---|
-| Llama-3.1-8B | 32 | 8 KV 头 × 128 | 128 KB |
-| Llama-3.1-70B | 80 | 8 KV 头 × 128 | 320 KB |
-| Qwen2.5-72B | 80 | 8 KV 头 × 128 | 320 KB |
-| DeepSeek-V3（MLA） | 61 | 潜维 512 + RoPE 64 | 70 KB（与官方技术报告一致） |
+| 模型 | 层数 | KV 结构 | 每 layer KV | 每 token KV |
+|---|---|---|---|---|
+| Llama-3.1-8B | 32 | 8 KV 头 × 128 | 4 KiB | 128 KiB |
+| Llama-3.1-70B | 80 | 8 KV 头 × 128 | 4 KiB | 320 KiB |
+| Qwen2.5-72B | 80 | 8 KV 头 × 128 | 4 KiB | 320 KiB |
+| DeepSeek-V3（MLA） | 61 | 潜维 512 + RoPE 64 | 1.125 KiB | 68.6 KiB（= 70.3 KB，与官方技术报告一致） |
 
 **把账算到集群上**（上下文 128k、并发 32）：
 

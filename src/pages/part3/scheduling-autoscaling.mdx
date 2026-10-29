@@ -17,8 +17,21 @@ sidebar_position: 3.4
 ### 15.1 K8s 上的推理调度
 
 - **Volcano**：批处理与 AI 负载调度器，gang scheduling（多 Pod 同起同停）、拓扑感知（NUMA/NVLink 亲和）；
+- **Grove**（NVIDIA，Dynamo 组件）：用三层层级 CRD（PodClique / PodCliqueScalingGroup / PodCliqueSet）把"一个推理系统"描述成一个对象，负责层级 gang 调度、拓扑感知放置、多级弹性与显式启动顺序，配合 KAI Scheduler 落地 PodGang；
 - 设备插件：GPU/NPU 资源抽象（与 HAMi 等虚拟化方案配合，见第 11 章）；
-- 推理调度 vs 训练调度：推理是长时服务 + 弹性副本，训练是短时 gang + 高带宽。
+- 推理调度 vs 训练调度：推理是长时服务 + 弹性副本，训练是短时 gang + 高带宽训练。
+
+**为什么 PD 分离让传统 gang scheduling 失效**：gang scheduling 的默认语义是"要么全起、要么全不起"。PD 分离需要的却是"**最小可用组合必须成立（至少 1 个 prefill + 1 个 decode），但两侧可以按不同比例独立扩**"。全有全无会把 P/D 绑死在同一比例上，而流量形态变化时 P:D 配比本来就要变。
+
+Grove 的解法值得记住（它把这一层抽象成 API）：
+
+| CRD | 语义 | 对应推理系统里的什么 |
+|---|---|---|
+| **PodClique** | 同角色的一组 Pod，独立配置与伸缩 | prefill-leader / prefill-worker / decode-leader / decode-worker / 网关 |
+| **PodCliqueScalingGroup** | 必须一起伸缩的一组 Clique | 一个模型实例（prefill leader + 它的 workers） |
+| **PodCliqueSet** | 整个多组件工作负载：启动顺序、伸缩策略、gang 约束 | 一整套 PD 分离服务；扩容时复制完整副本并按 spread 约束分散 |
+
+它同时解决三件容易各自为政的事：**启动顺序**（worker 不能在 leader 就绪前启动）、**拓扑感知**（同一 NVLink 域内放 P 与 D，降低 KV 传输延迟；副本之间则分散以保可用性）、**多级弹性**（单组件 / 组件组 / 整副本三层扩缩，且相互依赖）。
 
 **推理调度的三条特殊约束**：
 
@@ -70,6 +83,50 @@ sidebar_position: 3.4
 2. **排水时间**：正在生成的请求不能硬杀，需要"停止接新请求 → 跑完在途 → 回收"的排水期（见 15.6）。
 
 **实践**：缩容用长冷却窗口（比扩容慢 3–5 倍），并优先缩"缓存价值最低"的实例。
+
+#### HPA 管不到的那一半：节点层弹性
+
+HPA 只改 `replicas`。副本加了但节点没加，Pod 就永久 Pending——这是自建平台最典型的"扩容无效"故障：指标显示已扩到 20 副本，实际能服务的还是 8 个。
+
+| 环境 | 节点层方案 | 关键约束 | 坑 |
+|---|---|---|---|
+| 公有云 | cluster-autoscaler / Karpenter | 实例类型白名单、节点上限 | GPU 配额与库存；扩容 3–8 分钟 |
+| 自建机房（有预留池） | 预留池 + 带外自动上电（Redfish/IPMI）+ 预热 | 保留 10–15% 热备容量 | 上电到可调度 15–40 分钟 |
+| 自建机房（无预留） | 不支持秒级弹性，只能分区错峰 | — | **别向客户承诺弹性伸缩** |
+
+```text
+扩容总时间 = Pod 调度 + 镜像拉取 + 权重加载 + 引擎 warmup
+自建机房还要加：机器上电 + 系统引导 + GPU 驱动 + 容器运行时就绪
+→ 云上 3–8 分钟，自建机房 15–40 分钟（差 5 倍以上）
+```
+
+**所以自建机房的做法是"预留热备 + 低谷预热"，不是"缺了就扩"**：预留池按集群容量 10–15% 常驻并保持预热到可服务状态，扩缩容只调 Pod 层，节点层靠低谷期批量预热补齐（见 [5.2 机器资源管理](/part5/resource-management)、[7.5 K8s GPU 生产配置](/deploy-eng/k8s-gpu-production)）。
+
+验收判据（扩容演练必须看这三行）：
+
+```bash
+kubectl get pods -o wide | grep -i pending   # 必须为空——有 Pending 就是节点层没跟上
+kubectl get nodes | grep -v NotReady         # 节点确实进来了，不是只加了 replicas
+kubectl get pod <新副本> -o jsonpath='{.status.startTime}'   # 记录真实就绪时刻，算进 SLO 假设
+```
+
+### 15.2.1 GPU 与 NPU 自动扩缩容的差异
+
+扩缩容的**信号**与 GPU/NPU 无关（都看排队深度、ISL/OSL、KV 水位），真正不同的是"节点池怎么加"和"指标从哪取"：
+
+| 维度 | GPU（NVIDIA） | NPU（昇腾等国产） |
+|---|---|---|
+| 设备插件 | NVIDIA device plugin / GPU-Operator / HAMi | Ascend device plugin（CCE / Volcano）/ 昇腾 vNPU |
+| 节点层扩容 | cluster-autoscaler / Karpenter | 云厂商节点池（如 CCE）/ Karpenter 兼容性有限 |
+| 切分共享 | MIG / MPS | vNPU 切分（与调度器绑定） |
+| 驱动/通信 | CUDA + NCCL | CANN + HCCL（版本对齐更严） |
+| 监控指标源 | DCGM（利用率/显存/带宽） | npu-smi / CANN metrics（指标名不同） |
+| 调度器 | Volcano / Kueue | Volcano（昇腾亲和） |
+| 典型坑 | 显存碎片、MPS 隔离弱 | 算子缺口致 kernel 回退、HCCL 通信 |
+
+补两点：**KEDA** 适合"按队列深度扩缩"（批处理 / 异步任务），但在线推理仍以 custom-metrics HPA + variant autoscaler 为主；NPU 扩缩容的**验收**要额外确认"新节点算子覆盖与已部署模型匹配"，否则扩出来的节点可能跑不动目标模型（回到[模型适配七道关](/part2/engine-plugin-development)）。
+
+一条通用纪律：**扩缩容信号必须来自"资源需求"，不是 QPS**——GPU/NPU 一律如此。
 
 ### 15.3 冷启动优化
 

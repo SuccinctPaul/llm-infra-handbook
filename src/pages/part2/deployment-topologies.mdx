@@ -35,9 +35,13 @@ GPU3 ─┘
 ### 2.2 MoE：DP-Attention + EP（DeepSeek 类）
 
 ```text
-注意力/MLA + 共享专家：DP（每卡独立 batch，无冗余计算）
+注意力/MLA + 共享专家：DP（每卡独立 batch；KV 不复制、不切分）
 路由专家：EP（256 专家分布 N 卡，all-to-all dispatch/combine）
-公开实践：prefill EP32（4 节点）+ decode EP144（18 节点）
+层内流水：attention（各 rank 自己的请求）→ all-gather 全局 token → MoE → slice 回来
+公开实践：prefill EP32（4 节点）+ decode EP144（18 节点）；V3 报告另有 decode EP320（40 节点）口径
+冗余专家数受 (E+R) % G = 0 约束：EP32→32、EP144→32、EP320→64（第 2.8 篇 3.2）
+为什么不用 TP 管 attention：MLA 只有一份潜向量，TP 切不动 KV（第 1.14 篇第 5 节）
+单请求超长时：在 DP 之上再叠 DCP（按 token 切），否则一条请求就能吃爆一张卡
 ```
 
 ### 2.3 PD 分离
@@ -74,7 +78,7 @@ L0 VRAM（引擎） ↔ L1 Host DRAM ↔ L2 SSD ↔ L3 Redis/对象存储
           是 → ③ 规模（专家数 × 总参）→ EP 度；注意力 DP-Attention
                  → ④ 大规模 + 混合流量 → PD 分离
           否 → ⑤ 放得下 8 卡 NVLink 域？→ TP=8
-                 → 否 → TP（域内）+ PP（跨机）
+                 → 否 → TP（域内）+ PP（跨机）；PP 的判据是互联，不是模型大小（9.6）
 ⑥ 长上下文（P99 ISL > 32k）→ 叠加 CP + FP8 KV + 分层缓存
 ⑦ 多模态 → 叠加 EPD + encoder 缓存
 ```
@@ -84,7 +88,7 @@ L0 VRAM（引擎） ↔ L1 Host DRAM ↔ L2 SSD ↔ L3 Redis/对象存储
 | 拓扑 | 新增资源项 | 新增故障域 |
 |---|---|---|
 | TP | NVLink 带宽 | 单卡故障 = 整副本 |
-| PP | 跨机网络 + 气泡 | 同 TP |
+| PP | 跨机网络 + 在途量（延迟 ×P） | 同 TP |
 | EP | all-to-all 带宽 + 负载不均 | 专家所在卡 |
 | PD 分离 | RDMA 网卡 + KV 传输带宽 + 路由器 | 传输链路、版本匹配 |
 | EPD | encoder 池 + 缓存一致性 | encoder 缓存失效 |

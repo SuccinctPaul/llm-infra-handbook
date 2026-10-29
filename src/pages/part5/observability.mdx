@@ -1,7 +1,7 @@
 ---
 title: 5.4 可观测平台：指标、日志与追踪
 description: 自建机房可观测体系三层搭建：Prometheus+DCGM 指标、Loki 结构化日志（trace_id 贯穿、prompt 脱敏）、OTel 全链路追踪、告警分层与基数成本控制。
-sidebar_position: 5.5
+sidebar_position: 5.4
 ---
 
 # 5.4 可观测平台：指标、日志与追踪
@@ -80,7 +80,7 @@ DCGM_FI_PROF_NVLINK_TX_BYTES      # NVLink 流量：验证 TP 是否真的在同
 | 存储 | NVMe 利用率与延迟、Redis QPS 与内存 | KV 卸载瓶颈 |
 | 成本 | 每千 token 成本、缓存命中率、GPU-hours 按租户 | 计费与优化依据 |
 
-vLLM 自带指标已覆盖引擎域（`vllm:num_requests_running/waiting`、`vllm:gpu_cache_usage_perc`、`vllm:prefix_cache_queries/hits`、TTFT/ITL 直方图）；**生产第一件事是确认它们在采**（`curl /metrics | grep -c "^vllm:"` 应为几十条）。
+vLLM 自带指标已覆盖引擎域（`vllm:num_requests_running/waiting`、`vllm:kv_cache_usage_perc`、`vllm:prefix_cache_queries_total/hits_total`、TTFT/ITL 直方图）；**生产第一件事是确认它们在采**（`curl /metrics | grep -c "^vllm:"` 应为几十条）。
 
 ### 告警规则分层
 
@@ -152,7 +152,7 @@ request (网关入口)
 |---|---|---|
 | 基数 | 指标标签只留 `model/tenant/zone`，禁止把 `request_id` 放进标签 | 序列数从百万降到万级 |
 | 采样 | trace 尾部采样 1% + 全量错误；日志按副本采样 | 存储降 90% |
-| 保留 | 指标 15 天 / 日志 30 天 / trace 7 天；长期指标用 Recording Rules 预聚合 | 兼顾排障与容量复盘 |
+| 保留 | 热：指标 15 天 / 日志 30 天 / trace 7 天；冷归档：调用与审计日志 ≥ 6 个月（合规硬要求，对象存储归档，见 [compliance-and-licensing](/delivery/compliance-and-licensing)）；长期指标用 Recording Rules 预聚合 | 排障与容量复盘走热数据，合规检索走冷归档 |
 
 **基数是成本第一杀手**：一个把 `user_id` 写进 Prometheus 标签的团队，一个月后 Prometheus 内存会吃掉整台机器——见 [observability-data-pipeline](/part3/observability-data-pipeline)。
 
