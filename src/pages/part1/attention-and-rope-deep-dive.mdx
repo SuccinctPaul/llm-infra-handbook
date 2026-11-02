@@ -86,6 +86,37 @@ sidebar_position: 1.7
 - kernel 视角：同一 KV 头被组内所有 Q 头复用——**算术强度提升**，这是 GQA 对 decode 带宽瓶颈的直接缓解；
 - 与 TP 的交互：TP 切 Q 头时 KV 头需按组对齐切分，否则跨卡共享断裂。
 
+把它写成可复算的两段代码：一段核 KV 字节（验证"与 Q 头数无关"），一段核旋转矩阵的乘法封闭性（验证相对位置推导的前提）。
+
+```python
+import math
+
+def kv_bytes(layers, h_kv, d_h, bpe=2):
+    """每 token 的 KV 字节 = 2（K、V 各一份）× 层数 × KV 头数 × 头维度 × 每元素字节。
+    Q 头数不进入公式——这正是 GQA 与 MHA 的全部差别。"""
+    return 2 * layers * h_kv * d_h * bpe
+
+# Llama-3 风格：32 层、8 个 KV 头、头维 128、FP16；8 KV 头 × group 4 = 32 个 Q 头
+gqa = kv_bytes(32, 8, 128)
+mha = kv_bytes(32, 32, 128)          # 若 32 个 Q 头各自存一份 KV
+print(f"GQA {gqa//1024} KiB/token | MHA {mha//1024} KiB/token | 比值 {mha//gqa}×")
+
+# RoPE 的关键性质：R(a)R(b) = R(a+b)，故 (R(mθ)q)·(R(nθ)k) 只依赖 (m−n)θ
+def rot(t):
+    c, s = math.cos(t), math.sin(t)
+    return ((c, -s), (s, c))
+
+def mm(A, B):
+    return tuple(tuple(sum(A[i][k] * B[k][j] for k in range(2)) for j in range(2)) for i in range(2))
+
+theta = 0.37
+print("R(θ)R(θ) == R(2θ):",
+      all(abs(mm(rot(theta), rot(theta))[i][j] - rot(2 * theta)[i][j]) < 1e-12
+          for i in range(2) for j in range(2)))
+```
+
+应看到 MHA 为 GQA 的 4 倍（512 vs 128 KiB/token），以及乘法封闭性输出 True。若倍数不符，先查是否把 `h_kv` 填成了 `h_q`；若封闭性失败，先查角度单位是否用了度而不是弧度。
+
 ## 4. paged attention 的 kernel 访存模式
 
 ### 4.1 逻辑与物理
@@ -115,6 +146,15 @@ kernel 任务：按 block table  gather K/V，与 Q 做注意力
 | NHD | (tokens, heads, dim) | 按 token 连续，prefix cache 与跨层流水友好 |
 
 不同引擎/后端选择不同布局——这是**跨引擎 KV 复用**（开放问题，见[第 23 章](/part4/open-problems)）的技术根源之一：布局不一致时，迁移必须重排。
+
+## 6. 边界与失效条件
+
+1. **RoPE 的相对性依赖"逐对独立旋转"这一实现约定**：head_dim 必须为偶数，且相邻两维配对；若后端采用前后半维配对（GPT-NeoX 风格），数学不变但缓存内的元素排列不同，前缀缓存跨实现复用会错位而不是 miss。
+2. **外推只在训练长度的数倍内有效**：YaRN 类缩放能维持到约 2–4 倍训练长度，再往上注意力分数分布已明显偏离训练分布，`--rope-scaling` 一开就"无限长"不成立（参数形态以官方文档为准）；超出后必须用长上下文评测集验收，困惑度看不出这个问题。
+3. **attention sink 的位置依赖训练数据形态**：前几个 token 吸引注意力是在自然文本上训练出来的现象；在纯代码、纯结构化字段拼接的输入里，汇聚点可能不在 token 0，机械"保留前 4 个"不一定保住质量。
+4. **SWAP 与 recompute 的取舍随互联带宽翻转**：本篇结论建立在 PCIe 带宽远低于 HBM 的前提；NVLink 直连、CXL 内存池把搬运成本压下来后，swap 的账要重新算，不能直接沿用 V1 的默认。
+5. **HND/NHD 的"kernel 友好"是相对具体 kernel 而言**：收益取决于合并访存与转置代价；换后端（Triton vs CUDA）后原布局可能反而更慢，跨引擎复用必须把重排成本实测进去。
+6. **softmax 的 FP32 累加假设 kernel 内部真的提升了精度**：部分融合算子为速度保持 FP16 累加，长序列下误差会累积；要用 FP32 参考实现对账，而不是只看输出是否"像样"。
 
 ## 小结
 

@@ -149,7 +149,7 @@ D. 业务：任务完成率、用户重试率、客诉量
   - 质量指标相对对照组劣化超过阈值，且样本量已足够（否则继续观察，不要草率回滚）
   - 错误率 / 5xx 比例相对基线翻倍
   - P99 TTFT 或 ITL 劣化超过 SLO 预算
-  - goodput 相对基线下降超过阈值
+  - goodput 相对基线下降超过 [5.5 回归门禁](/part5/benchmark-platform)的容差阈值
   - 缓存命中率断崖下跌（多半是版本键设计错误或 flush 策略过激）
 ```
 
@@ -231,7 +231,7 @@ D. 业务：任务完成率、用户重试率、客诉量
   strategy: canary | shadow | dual-run
   traffic_split: 按会话哈希
   sticky: true（会话内版本一致）
-  min_samples: 判定所需样本量（来自评测篇的样本量公式）
+  min_samples: 判定所需样本量（默认示例值；小流量按评测篇的样本量公式重算）
   rollback_rules: [质量劣化, 错误率, P99 延迟, goodput, 缓存命中率]
 
 权重更新后的缓存处理：
@@ -266,7 +266,7 @@ def route_version(session_id, canary_percent=5):
 
 def evaluate_canary(control, treatment, min_samples=6000,
                     max_quality_drop=0.01, max_itl_regression=0.10):
-    """灰度判定：样本量门槛 + 四组指标"""
+    """灰度判定：样本量门槛 + 四组指标（min_samples 是示例默认值，小流量按评测公式重算）"""
     n = min(len(control), len(treatment))
     if n < min_samples:
         return {"decision": "CONTINUE", "reason": f"样本不足 {n} < {min_samples}"}
@@ -300,6 +300,14 @@ print(route_version("sess-42"), route_version("sess-42"))   # → 同一结果
 # 灰度判定：样本不足时继续观察，不草率回滚
 print(evaluate_canary([1] * 100, [1] * 100))               # → CONTINUE
 ```
+
+## 边界与不适用
+
+| 情形 | 为什么本章灰度流程不成立 | 改去哪 |
+|---|---|---|
+| 紧急安全修复 | 灰度假设可渐进，安全补丁等不起 | 直接全量 + 快速回滚通道 |
+| 无版本隔离（缓存键未绑版本） | 灰度假设版本可区分，未绑键时灰度流量会互相污染 | 先绑缓存键版本，再开灰度 |
+| 单副本环境 | 策略假设多副本可切流，单副本无切分对象 | 停机发布 + golden set 验收 |
 
 ## 小结
 

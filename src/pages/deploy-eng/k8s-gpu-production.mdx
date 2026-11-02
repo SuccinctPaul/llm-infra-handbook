@@ -181,6 +181,15 @@ spec:
 | 平台组件与推理同级 | 资源紧张时网关被抢 | priorityClass 分级 |
 | 不用 topology key | TP 组被拆跨机 | 先验证标签存在再依赖 |
 
+## 边界与不适用
+
+| 情形 | 为什么本章配置不成立 | 改去哪 |
+|---|---|---|
+| 非 GPU 负载（纯网关、CPU encoder）混用同一 chart | GPU 语义与探针分层按推理引擎假设写，复用会误配 `nvidia.com/gpu` 与 shm | 拆 chart：CPU 服务用独立 values，不复用 GPU 模板 |
+| 单卡开发环境 | topologySpread 与 8 卡亲和是生产多副本假设，单卡加这些只增复杂度 | 用精简 overlay，去掉拓扑与 priorityClass 分级 |
+| 边缘小节点（显存 < 24 GB） | 权重 PVC 本地盘与大 shm 假设不成立，冷启动主要受内存而非并行影响 | 走[端侧与边缘推理](/part2/edge-inference)，不用本章骨架 |
+| 客户已有强管控的 PaaS（不允许 hostIPC / 特权） | hostIPC 与 shm 二选一是 NCCL 假设，平台禁掉后多卡必崩 | 改单卡多副本或申请例外，例外写进 ADR 并经安全评审 |
+
 ## 交付物
 
 - [ ] Helm chart + 客户 overlay（含注释）

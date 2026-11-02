@@ -112,8 +112,11 @@ GPT-3.5/GPT-4 时代大量「用 API 蒸馏小模型」的案例属于 black-box
 
 ```text
 speculative decoding：  draft 模型先预测 k 个 token，target 模型并行验证。
-收益 = 1 - (target 单 token 成本 / draft 单 token 成本) 的接受率修正。
-draft 越「像」target，接受率越高，收益越大。
+收益用加速比 S(k) 衡量（唯一定义源见投机解码数学页 §2）：
+    S(k) = E[N] / (1 + k·c)，E[N] = 1 + α + α² + ... + α^k
+    c = draft 生成一个 token 的相对成本（以 target 单步耗时为 1）
+收益来自两个量：接受率 α（draft 越「像」target 越高）与 c（draft 越便宜越高）。
+注意：α 决定 E[N]（上界 k+1），c 决定分母；只看"draft 比 target 小多少"不足以判断收益。
 ```
 
 蒸馏 student 天然适合当 draft：它的分布被刻意拉向 teacher，接受率通常高于「同参数量但独立训练」的小模型。这是「蒸馏 + 投机解码」的叠加逻辑——一个负责把分布对齐，一个负责把验证并行化。

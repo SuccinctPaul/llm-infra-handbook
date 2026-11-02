@@ -12,6 +12,25 @@ sidebar_position: 1.2
 - **前置知识**：第 1 章；矩阵乘法与访存的基本概念。
 - **产出**：能读懂 profiling 数据，判断系统瓶颈在计算还是带宽，建立 TTFT/ITL/goodput 的指标体系，并能独立算出任意模型在某张卡上的并发上限。
 
+## 结论先行（TL;DR）
+
+读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
+
+1. **算术强度 1 FLOP/Byte 远低于 295 的拐点，decode 必然带宽受限** —— 判据是算术强度与拐点的关系。
+2. **8B FP16 单卡 batch=1 理论上限 209 token/s** —— 超过它的实测值必然发生了 batching。
+3. **decode 慢是带宽不够，不是算力不够** —— HBM 带宽比 TFLOPS 更该作为选型第一指标。
+4. **Llama-3.1-8B 每 token KV 128 KiB，70B 320 KiB，MLA 68.6 KiB** —— 并发上限就是显存除以这个数。
+5. **利用率到 0.9 时排队时间放大 9 倍** —— 所以 goodput 必须绑同一 SLO 口径。
+6. **长上下文加高并发的 KV 会吞掉整个集群：128k 单序列 16 GiB** —— 破局靠分页、FP8 KV、卸载或 PD 分离。
+
+| 决策 | 默认选择 | 什么时候反过来 |
+|---|---|---|
+| 扩 batch 提吞吐 | 按 KV 池与 ITL SLO 定上限 | 请求稀疏、ITL 不受约束时才能继续加 |
+| 提升单卡性能 | 先降读取量（量化 / 投机解码 / MoE） | 只有 prefill 受限（越过 295）才优先堆算力 |
+| 长上下文加高并发 | 先上分页 / FP8 KV / 卸载 / PD 分离 | 单卡放得下且并发低时，别先引入这些复杂度 |
+
+**本章深挖**：定量与系统对比 · [深挖 · 推理定量工具箱](/part1/inference-math-toolkit)、[深挖 · 训练系统 vs 推理系统](/part1/training-vs-inference)；输入与数值 · [深挖 · Tokenizer 与输入处理](/part1/tokenizer-deep-dive)、[深挖 · 数值确定性与 Batch Invariance](/part1/determinism-and-batch-invariance)。
+
 ## 核心内容
 
 ### 2.1 前向传播拆解
@@ -40,7 +59,7 @@ Decode 一步（batch = 1）：
   读权重        16 GB
   做计算        2 × 8e9 = 16 GFLOP
   算术强度      16e9 / 16e9 = 1 FLOP/Byte
-  Roofline 拐点 989e12 / 3.35e12 ≈ 295 FLOP/Byte
+  Roofline 拐点 989e12 / 3.35e12 ≈ 295 FLOP/Byte（峰值口径；按 MFU 50%、带宽效率 80% 标定的有效脊线为 185，代入 chunk 公式时用后者，见 [Prefill 优化专题](/part2/prefill-optimization) 第 1、8 节定标法）
   → 算术强度比拐点低两个数量级 → 严重带宽受限
   → 峰值算力利用率上限约 1 / 295 ≈ 0.34%
   → 理论上限 3.35 TB/s ÷ 16 GB ≈ 209 token/s
@@ -60,7 +79,7 @@ Prefill 512 token：
 
 **结论**：decode 慢不是 GPU 不够快，而是带宽不够宽。这解释了为什么 HBM 带宽（而非 TFLOPS）是推理选型的第一指标，也解释了为什么 MoE、量化、投机解码这些"减少读取量"的技术收益巨大，而单纯换更快的算力卡收益有限。
 
-把同一个 `max(算力, 带宽)` 模型推进到"一步里同时有 B 个 decode token 和一个 prefill 块 C"的情形，就得到调度侧的两条核心公式：TTFT 代价 `1 + B/C`、ITL 代价 `(B+C)/n*`，其中 `n*` 是两条曲线的交点（[Prefill 优化专题](/part2/prefill-optimization) 第 1、4 节）。**Roofline 不是一张图，是一个能算出"切几刀"的模型。**
+把同一个 `max(算力, 带宽)` 模型推进到"一步里同时有 B 个 decode token 和一个 prefill 块 C"的情形，就得到调度侧的两条核心公式：TTFT 放大 `max(n*,B+C)/C`、ITL 放大 `max(n*,B+C)/max(n*,B)`，其中 `n*` 是两条曲线的交点（[Prefill 优化专题](/part2/prefill-optimization) 第 1、4 节；`B+C<n*` 时分别为 `n*/C` 与 1.0×，只有 `B<n*<B+C` 才退化为常说的 `1+B/C` 与 `(B+C)/n*`）。**Roofline 不是一张图，是一个能算出"切几刀"的模型。**
 
 ### 2.3 KV Cache：显存账本
 

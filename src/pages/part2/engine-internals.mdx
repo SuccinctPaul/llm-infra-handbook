@@ -12,6 +12,25 @@ sidebar_position: 2.2
 - **前置知识**：第 3、7 章。
 - **产出**：能读懂引擎源码的主干，能指出一次请求的每个环节跑在 CPU 还是 GPU 上，按业务特征选择引擎并调参。
 
+## 结论先行（TL;DR）
+
+读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
+
+1. **一次 step 的前四步是纯 CPU 开销：收集、调度决策、KV 分配、构造批元数据** —— 它直接叠加在 GPU 计算时间上，batch 越大、前缀树越深越贵。
+2. **N 卡部署最低需要 2 + N 个物理核，开超线程不改变这个需求** —— EngineCore 是忙循环，会与 sibling 线程争抢，用 `py-spy` 验证。
+3. **排障第一步看 `fb%` 而不是 `sm%`，GPU 侧饱和则问题不在 CPU** —— 未饱和再按分词、调度耗时、NUMA 访存的顺序往下查。
+4. **三大引擎的差别是调度哲学：统一 token 预算、前缀优先、编译期优化** —— 没有引擎能同时占住吞吐与延迟、复用与均衡、广度与深度。
+5. **后端注册表决定的是哪些性能选项可用，不是性能本身** —— 特性间互斥（多 LoRA 与投机解码不兼容），手动指定校验失败即报错、不静默回退。
+6. **先 profile 再写 kernel：手写 kernel 常败于库实现的调度与访存优化** —— 算子层先复用 FlashAttention、CUTLASS 与 Triton。
+
+| 决策 | 默认选择 | 什么时候反过来 |
+|---|---|---|
+| 吞吐还是延迟 | 用 token 预算调大批，优先吞吐 | 交互式场景要低延迟时改小批 |
+| 复用还是均衡 | 前缀亲和，省算力 | 负载倾斜明显时改均衡，SGLang 需 overflow 兜底 |
+| 广度还是深度 | 广度优先，默认稳妥（vLLM） | NVIDIA 全栈且要极致性能时换编译期优化的 TRT-LLM |
+
+**本章深挖**：读码与扩展 · [深挖 · 引擎源码地图](/part2/engine-source-map)、[深挖 · 引擎插件开发](/part2/engine-plugin-development)；调度与执行 · [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)、[深挖 · CUDA Graph 与编译栈](/part2/cuda-graph-and-compilation)；算子实现 · [深挖 · 算子内核设计](/part2/kernel-deep-dive)、[深挖 · FlashAttention 实现](/part2/flash-attention-implementation-deep-dive)。其余 16 篇见侧栏「第二部分 · 引擎实现脊柱」分组。
+
 ## 核心内容
 
 ### 8.1 引擎总览

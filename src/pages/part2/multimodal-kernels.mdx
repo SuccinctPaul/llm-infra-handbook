@@ -98,6 +98,19 @@ python -c "from transformers import AutoProcessor; p=AutoProcessor.from_pretrain
      encoder 缓存命中率、多模态请求的 TTFT/ITL 分桶
 ```
 
+## 边界与失效条件
+
+视觉 token 账本与缓存收益，都假设输入规格与预处理参数稳定。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 动态分辨率、任意长宽比 | 账本公式假设 patch 网格整除，实际会 padding 或产生不规则网格 | patch 网格与实际 token 数 |
+| 预处理参数版本变化 | encoder 缓存键失效，命中率骤降，缓存不能跨版本复用 | 参数版本是否进了缓存键 |
+| 高分辨率多图 | ViT 激活峰值反超 LLM，"encoder 可大批"不成立，batch 要按激活预算回调 | 显存峰值发生在 ViT 还是 LLM |
+| 无 GPU 解码能力 | NvJPEG/DVPP 依赖特定 GPU 与驱动，纯 CPU 解码是隐藏瓶颈 | 解码路径与 CPU 占用 |
+| 合并比例拉高 | 2–4× 削减对 OCR/细粒度任务掉点，收益与任务强相关 | golden set 的细粒度项 |
+| 流量以纯文本为主 | 多模态独立池与 encoder 池利用率不足，隔离反而降低整体 goodput | encoder 池利用率与队列等待 |
+
 ## 8. 检查清单
 
 ```text

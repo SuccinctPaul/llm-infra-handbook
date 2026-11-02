@@ -57,18 +57,42 @@ def make_prompt(i: int, cfg: Config) -> list[dict]:
 
 async def one(client, cfg, i, results):
     msgs = make_prompt(i, cfg)
-    t0 = time.time()
+    t0 = time.perf_counter()
+    first = last = None
+    usage = None
     try:
-        r = await client.post(f"{cfg.url}/v1/chat/completions", json={
+        async with client.stream("POST", f"{cfg.url}/v1/chat/completions", json={
             "model": cfg.model, "messages": msgs,
             "max_tokens": cfg.osl, "temperature": 0,
-            "stream_options": {"include_usage": True}}, timeout=120)
-        j = r.json()
-        usage = j.get("usage", {})
-        ttft = time.time() - t0                              # 简化：非流式则用总时长近似
-        n = max(usage.get("completion_tokens", 1), 1)
-        itl = (time.time() - t0 - ttft) / max(n - 1, 1)
-        results.append(dict(i=i, ttft=ttft, itl=itl, ok=True,
+            "stream": True,
+            "stream_options": {"include_usage": True}}, timeout=120) as r:
+            r.raise_for_status()
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                now = time.perf_counter()
+                if first is None:
+                    first = now
+                last = now
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+        if first is None or last is None:
+            raise RuntimeError("no SSE data chunks")
+        if not usage or not usage.get("completion_tokens"):
+            raise RuntimeError("missing usage.completion_tokens")
+        n = max(int(usage.get("completion_tokens")), 1)
+        ttft = first - t0
+        duration = last - t0
+        itl = (duration - ttft) / max(n - 1, 1)
+        results.append(dict(i=i, start=t0, end=last, ttft=ttft, itl=itl,
+                            duration=duration, output=n, ok=True,
                             cached=usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
                             prompt=usage.get("prompt_tokens", 0)))
     except Exception as e:
@@ -95,7 +119,13 @@ def pctl(xs, q): return sorted(xs)[min(int(len(xs) * q), len(xs) - 1)] if xs els
 def report(results, cfg, path="report.md"):
     ok = [r for r in results if r.get("ok")]
     ttfts = [r["ttft"] for r in ok]; itls = [r["itl"] for r in ok]
-    goodput = sum(1 for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo)
+    eligible = [r for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo]
+    starts = [r["start"] for r in ok if "start" in r]
+    ends = [r["end"] for r in ok if "end" in r]
+    total_duration = max(ends) - min(starts) if starts and ends else 0.0
+    output_tokens = sum(r.get("output", 0) for r in eligible)
+    goodput_tps = output_tokens / total_duration if total_duration > 0 else 0.0
+    attainment = len(eligible) / len(results) if results else 0.0
     cache_ratio = (sum(r.get("cached", 0) for r in ok) /
                    max(sum(r.get("prompt", 0) for r in ok), 1))
     lines = [
@@ -109,16 +139,17 @@ def report(results, cfg, path="report.md"):
         f"| TTFT P99 | {pctl(ttfts,0.99)*1000:.0f} ms |",
         f"| ITL P50 | {pctl(itls,0.5)*1000:.1f} ms |",
         f"| ITL P90 | {pctl(itls,0.9)*1000:.1f} ms |",
-        f"| goodput | {goodput/len(results):.1%}（{goodput}/{len(results)} 达标） |",
+        f"| goodput | {goodput_tps:.1f} token/s（达标 {len(eligible)}/{len(results)}，达标率 {attainment:.1%}） |",
         f"| 缓存命中率 | {cache_ratio:.0%} |",
-        "\n口径声明：以上数字仅在本配置与硬件下有效；对比必须同口径（第 4.11 篇）。",
+        "\n口径声明：goodput 分子为达标请求的输出 token，总时长为全部成功请求的墙钟跨度；以上数字仅在本配置与硬件下有效；对比必须同口径（第 4.11 篇）。",
     ]
     open(path, "w").write("\n".join(lines))
     with open("raw.csv", "w") as f:
-        f.write("i,ok,ttft,itl,cached,prompt\n")
+        f.write("i,ok,start,end,ttft,itl,duration,output,cached,prompt\n")
         for r in results:
-            f.write(f"{r['i']},{r.get('ok')},{r.get('ttft','')},{r.get('itl','')},"
-                    f"{r.get('cached','')},{r.get('prompt','')}\n")
+            f.write(f"{r['i']},{r.get('ok')},{r.get('start','')},{r.get('end','')},"
+                    f"{r.get('ttft','')},{r.get('itl','')},{r.get('duration','')},"
+                    f"{r.get('output','')},{r.get('cached','')},{r.get('prompt','')}\n")
     print("\n".join(lines))
 
 if __name__ == "__main__":
@@ -189,10 +220,15 @@ async def sweep(cfg_base):
         cfg = Config(**{**vars(cfg_base), "concurrency": c})
         results = await main_async(cfg)
         ok = [r for r in results if r.get("ok")]
-        gp = sum(1 for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo) / len(results)
-        rows.append((c, gp))
-        print(f"并发 {c:>3}: goodput {gp:.3f}")
-    best = max(rows, key=lambda r: r[1])
+        eligible = [r for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo]
+        starts = [r["start"] for r in ok if "start" in r]
+        ends = [r["end"] for r in ok if "end" in r]
+        duration = max(ends) - min(starts) if starts and ends else 0.0
+        token_s = sum(r.get("output", 0) for r in eligible) / duration if duration > 0 else 0.0
+        attainment = len(eligible) / len(results) if results else 0.0
+        rows.append((c, token_s, attainment))
+        print(f"并发 {c:>3}: goodput {token_s:.1f} token/s，达标率 {attainment:.1%}")
+    best = max(rows, key=lambda r: (r[1], r[2]))
     print(f"最优并发（goodput 口径）: {best[0]}")
     return rows
 
@@ -225,7 +261,7 @@ async def sweep(cfg_base):
 ```text
 □ 闭环/开环两种负载模式可用
 □ 输出含分位数（无均值-only 报告）
-□ goodput 按显式 SLO 计算并在报告声明
+□ goodput 按显式 SLO 计算并在报告声明，同时报 token/s 与达标率
 □ goodput-并发曲线画出并找到最优点
 □ trace 回放路径可用（真实负载）
 □ 三件套归档（报告/CSV/配置快照）

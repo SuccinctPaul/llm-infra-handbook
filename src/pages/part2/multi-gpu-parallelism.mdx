@@ -12,6 +12,25 @@ sidebar_position: 2.3
 - **前置知识**：第 8 章。
 - **产出**：能为给定模型与集群推导并行策略，能估算通信开销并判断某个并行度方案是否划算。
 
+## 结论先行（TL;DR）
+
+读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
+
+1. **选型顺序固定：先 TP 装下，装不下再 PP 跨机，MoE 走 EP，MLA 的 attention 必须走 DP-Attention** —— 因为 TP 切不动 MLA 的 KV。
+2. **「TP 通信可忽略」只在 B=1 成立：大 batch 下 all-reduce 占 19%** —— 通信与计算之比与 batch 无关，跨机换 50 GB/s 后通信成主导项。
+3. **跨机 TP 通常不划算：同一份 18.8 GB 通信量走 IB 要 376 ms，已超过 240 ms 的 prefill 计算** —— 这就是 TP 留机内、PP 跨机的定量理由。
+4. **PP 的判据是互联而非模型大小：通信量只有 TP 的 1/140，但 ITL 地板 ×P（41.8 ms 对 5.22 ms）** —— 单机 NVLink 域内 PP 没有理由。
+5. **EP 度越高越省只在带宽不降级时成立：EP 从 8 到 64，通信与计算之比从 13% 升到 107%** —— 每卡通信与计算同降 8×，带宽却掉一个数量级。
+6. **MLA 下加卡不增 KV 容量：128K 请求 TP=8 每卡仍存 8.6 GiB，DP-Attention 后降到 1.07 GiB** —— 先看 KV 能不能切开，再看通信划不划算。
+
+| 决策 | 默认选择 | 什么时候反过来 |
+|---|---|---|
+| TP 还是 PP | 机内 NVLink 上用 TP | 跨机、层数不能被卡数整除、节点内无 NVLink 时改 PP |
+| attention 走 TP 还是 DP-Attention | GQA 且 `TP ≤ h_kv` 时用 TP | MLA（`h_kv = 1`）必须走 DP-Attention，否则每卡存全量 KV |
+| EP 度定多高 | 单 NVLink 域内 EP=8，通信与计算之比约 13% | 只在带宽不降级时上 wide-EP；跨机 IB 的 64 度会恶化到 107% |
+
+**本章深挖**：通信 · [深挖 · 集合通信算法与拓扑](/part2/collective-communication)、[深挖 · RDMA 集合通信编程](/part2/rdma-collective-programming-deep-dive)；长序列与重叠 · [深挖 · 上下文并行（CP）](/part2/context-parallelism)、[深挖 · 计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)。
+
 ## 核心内容
 
 ### 9.1 并行策略全景
@@ -98,7 +117,7 @@ prefill 计算 = 2 × 70e9 × 4096 ≈ 573 TFLOP
 | ping-pong pipeline | 微批在模块间往返 | 需要细粒度调度（MegaScale-Infer，SIGCOMM 2025） |
 | 算子内融合通信 | 把 all-reduce 写进 kernel | 需要定制 kernel，工程量大 |
 
-**重叠的天花板**：通信量必须小于计算量才有意义。decode 阶段算力用得少，通信多，重叠收益有限；**prefill 阶段反之**。所以重叠技术主要服务于 prefill 与 EP。
+**重叠的天花板**：通信必须小于计算才有意义。通用 TP all-reduce 重叠在 prefill 侧收益有限；decode 与 MoE 的通信占比高，需要低延迟与专家并行等专用重叠手段，具体 regime 见[深挖 · 计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)。所以重叠技术主要服务于 decode、MoE 与 PD 传输，而不是泛化的 prefill。
 
 实现级展开见 [深挖 · 计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)，配套微基准见 [实验 18](/labs/overlap-benchmark-lab)。
 

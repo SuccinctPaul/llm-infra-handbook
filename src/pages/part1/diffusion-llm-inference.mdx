@@ -65,6 +65,26 @@ LLaDA2.0 的公开实验统一采用 `τ = 0.95` 的阈值解码器作为对照�
 
 与 AR 对比：AR 的前向次数等于 N，每步都要读全部权重和 KV。dLLM 的前向次数只有 T，但每步的序列更长（双向注意力覆盖全序列），计算量更大。**dLLM 省的是"步数"，不是"计算"**——单步更贵，所以净收益取决于 T 与单步代价的比值。
 
+把这句话写成可算的判据：以 AR 单步耗时为单位，dLLM 的盈亏平衡步数是 `N / ratio`，其中 `ratio` 是 dLLM 单步相对 AR 单步的耗时倍数。
+
+```python
+def speedup_vs_ar(n_tokens, steps, step_ratio):
+    """n_tokens：输出长度 N；steps：去噪步数 T；
+    step_ratio：dLLM 单步耗时 / AR 单步耗时（双向注意力 + 全序列，通常大于 1）。
+    AR 总成本 ≈ N，dLLM 总成本 ≈ steps × step_ratio。"""
+    return n_tokens / (steps * step_ratio)
+
+N = 512                                   # 输出 512 token
+for ratio in (1.0, 2.0, 3.0, 5.0):
+    T = 32                                # 固定 32 步去噪
+    print(f"单步代价 {ratio:>3}× → 相对 AR {speedup_vs_ar(N, T, ratio):5.1f}×；"
+          f"盈亏平衡步数 {N/ratio:6.1f}")
+```
+
+应看到单步代价 3× 时仍有约 5.3 倍收益、盈亏平衡步数约 171：只要 T 明显小于它，省下的步数就盖过单步的额外开销。若实测加速远低于这个数，先查 T 是否被阈值解码推高，再查每步是否真的重复算了未定稿区间——这两项才是公式之外的损耗。
+
+这段是纯算术，不含 kernel 效率与阈值解码的质量约束；乘进去之后才等价于线上收益。
+
 ## 系统影响：六个断裂点
 
 这是本篇最实际的部分。dLLM 上，以下六个 AR 时代成立的机制需要重新设计。
@@ -141,7 +161,9 @@ AR 的约束解码是在每一步用一个有限状态机 mask 掉非法 token�
 | **SGLang block diffusion** | 在主流引擎中支持块级扩散推理，复用 AR 侧的系统优化（连续批处理、缓存等） | sgl-project/sglang 已开放相关 issue（#12766） |
 | **vLLM** | 主流引擎以"能跑起来 + 兼容性"为主，深度优化多在 dLLM 专用引擎侧 | 以官方文档为准 |
 
-**工程判断**：短期内不要为了"兼容 dLLM"改造现有 AR 推理栈——它们的调度语义差别太大（见上文六个断裂点）。合理路径是：把 dLLM 作为**独立模型品类**接入 MaaS（如同 embedding / rerank，见[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)），单独一套容量口径、单独的指标定义、单独的批池。
+**工程判断**：短期内不要为了"兼容 dLLM"改造现有 AR 推理栈——它们的调度语义差别太大（见上文六个断裂点）。合理路径是：把 dLLM 当作**一种新的模型品类**来对待，而不是"给现有栈加个开关"。
+
+> **平台侧怎么接**：本页讲的是 dLLM 的推理原理与落地形态（模型层）。它在 MaaS 平台上的接入方式——独立批池、独立指标定义、独立容量口径，以及与 embedding / rerank 这类非自回归模型并列的"品类化"管理思路——见[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)与[延伸 · 批处理与异步离线推理](/part3/batch-offline-serving)。
 
 ## 陷阱与边界
 

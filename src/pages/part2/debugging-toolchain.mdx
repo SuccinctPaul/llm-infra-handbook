@@ -114,6 +114,19 @@ ib_write_bw -d mlx5_0 -F --report_gbits
 | "换工具试试" | 先复现和分层，工具泛滥浪费时间 |
 | "profile 开销忽略不计" | 高负载下 profiling 本身改变时序（尤其 Nsight） |
 
+## 边界与失效条件
+
+工具给出的数字都是"观测条件下的数字"，下列情形里它们不能直接拿来做结论。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 高负载下 profiling | nsys/ncu 自身改变时序，测出的 gap 与占比不能直接用于容量规划 | 低负载复现 + 生产指标交叉验证 |
+| 用 ncu 找通信重叠问题 | 逐 kernel replay 会串行化，overlap 根本看不到 | 换 nsys 时间线看重叠面积 |
+| 热点在 C++/Rust 扩展 | py-spy 对原生栈与短生命周期子进程采不到符号，热点落在 unknown | `--native` 或直接上 nsys |
+| 容器/生产环境无 profiling 权限 | ncu 需要额外 capability，很多托管环境默认不给 | 先确认权限，别假设随时可采 |
+| 把 utilization 当 SM 占用 | `nvidia-smi` 的利用率是采样近似，100% 也可能在等 HBM | DCGM 指标 + ncu 的 SpeedOfLight |
+| 跨工具版本对照 | section 名、默认采样率、输出字段随版本变化 | 固定工具版本，参数以官方文档为准 |
+
 ## 9. 检查清单
 
 ```text

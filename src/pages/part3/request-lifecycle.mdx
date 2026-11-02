@@ -61,6 +61,36 @@ Detokenizer / Sampler
   ⑧ 每 token 预算 = (SLO − 其余) / 期望 OSL
 ```
 
+把它写成可复算的式子，数值取实测分段耗时而不是标称值：
+
+```python
+# e2e_budget.py —— 从 E2E SLO 反推排队预算，可直接复算
+def queue_budget(slo_ms, fixed_ms, osl, itl_ms):
+    """fixed_ms: ①~④ 与 ⑨⑩ 的合计实测耗时（ms），不含排队⑤与 decode⑧
+    osl: 期望输出 token 数；itl_ms: 实测每 token 间隔（含调度与流式下发）"""
+    decode_ms = osl * itl_ms
+    return slo_ms - fixed_ms - decode_ms
+
+# 实测样例：连接 5 + 鉴权 1 + 路由 1 + tokenize 3 + prefill 40 + detok/下发 5 = 55 ms
+print(queue_budget(3000, 55, osl=200, itl_ms=12))   # 3000 − 55 − 2400 = 545 ms
+print(queue_budget(3000, 55, osl=250, itl_ms=12))   # −55 ms → 该 SLO 在此 OSL 下不可达
+```
+
+第一行输出 545 表示整条链路最多只留 545ms 给排队与调度抖动；第二行为负，说明不是调度器不够快，而是 SLO 与「250 token × 12ms」的组合本身超预算——先削 OSL 或降 ITL，再谈排队策略。预算必须按 p95 分段耗时代入，否则 E2E 的 P99 承诺没有对应的分位支撑。
+
+### 分段耗时从哪来
+
+```bash
+# 用同一条流式请求把 ① 建连与 ⑩ 首字节量出来（其余段从引擎与网关 trace 取）
+curl -sN -o /dev/null \
+  -w 'connect=%{time_connect}s ttfb=%{time_starttransfer}s total=%{time_total}s\n' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m","stream":true,"max_tokens":200}' \
+  http://gateway:8000/v1/chat/completions
+```
+
+应看到：复用连接时 `connect` 接近 0，且 `ttfb` 明显小于 `total`。若 `connect` 占了 `ttfb` 的多数，先查连接池而不是引擎；若 `ttfb` 与 `total` 几乎相等，是响应被整体缓冲，属于第 10 段的问题，不是「模型慢」。
+
 实践含义：
 
 - **排队预算必须显式分配**：若给排队 500ms，则引擎的准入控制要按排队深度而非 QPS 决策（第 15 章）；
@@ -124,6 +154,14 @@ UTF-8 多字节字符可能被 tokenizer 切断）。
 □ 治理：写缓冲上限、idle timeout、心跳
 □ 归因：任何 TTFT/ITL 劣化先看分段耗时，再决定动哪一层
 ```
+
+## 边界与不适用
+
+| 情形 | 为什么本章生命周期分析不成立 | 改去哪 |
+|---|---|---|
+| 黑盒托管（无分段耗时） | 全链路拆解假设每段可观测，黑盒下只能看到端到端 | 以网关侧指标为准，不做分段归因 |
+| 单轮短请求 | 超时反推假设长链路，短请求照拆无意义 | 只看 TTFT 与 E2E，不做分段预算 |
+| 无 trace 采样 | 归因假设有采样链路，全量关闭后无法定位 | 先开尾部采样，再用本章方法 |
 
 ## 小结
 

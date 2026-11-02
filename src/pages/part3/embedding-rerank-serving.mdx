@@ -189,6 +189,8 @@ embedding 服务的典型流水线：
   query → embedding（单条或小批）→ ANN 检索 → （可选）cross-encoder 重排 → 生成
 ```
 
+检索侧的索引机制（ANN 的结构类型、索引参数与召回质量的关系、索引参数与融合深度必须一起调）不在本页展开，统一见 [7.12 RAG 检索质量](/deploy-eng/rag-retrieval-quality)。本页只强调一条平台侧含义：**embedding 服务只负责产出向量，向量库负责找到邻居，两者的失败模式不同**——embedding 归一化或维度错配会静默污染排序，向量库的索引参数错配会稳定地少召回，两者在监控上要分开看。
+
 ```text
 容量规划的两个独立维度（常常被合并而算错）：
   1) 在线 embedding 服务的 QPS 容量（GPU/CPU 侧）
@@ -286,6 +288,14 @@ def plan_embedding(gpu_qps, target_qps, vector_store_free_gb,
                 max_docs_in_store=int(max_docs),
                 bottleneck="gpu" if gpus > 1 else "vector_store_or_idle")
 ```
+
+## 边界与不适用
+
+| 情形 | 为什么本章非生成负载规划不成立 | 改去哪 |
+|---|---|---|
+| 纯生成池 | 容量独立规划假设两类负载并存，纯生成无此需求 | 只按生成画像规划 |
+| 小量检索（QPS < 10） | 独立池假设有规模，小量下独立即浪费 | 混部 + 优先级，不独立成池 |
+| 重排 K 值随意可调 | K 是成本旋钮假设需管控，放开后成本不可预期 | K 进配额，不许业务方随手调 |
 
 ## 小结
 

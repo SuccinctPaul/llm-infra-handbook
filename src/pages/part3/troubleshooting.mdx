@@ -42,7 +42,7 @@ sidebar_position: 3.9
 ```text
 num_requests_waiting                     # 排队是否堆积
 histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[5m])) by (le))
-sum(rate(vllm:prefix_cache_hits_total[5m])) / (sum(rate(vllm:prefix_cache_hits_total[5m])) + sum(rate(vllm:prefix_cache_queries_total[5m])))
+sum(rate(vllm:prefix_cache_hits_total[5m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total[5m])), 1e-9)
 ```
 
 **处置**：排队堆积 → 扩 prefill 池/副本；命中率降 → 查案例 4；长 prompt → 限流 + 截断 + 单独池。
@@ -390,9 +390,17 @@ py-spy top --pid <engine_pid>          # 看是否 CPU 饥饿
 2) 分层定位：网关 → 排队 → 引擎 → 硬件 → 依赖（缓存/存储/网络）
 3) 找"无用功"：抢占、缓存未命中、重算、接受率低
 4) 找"等待"：排队、通信、检索、CPU 调度
-5) 小步验证：一次只改一个变量，按 goodput 口径回归（第 16 章）
+5) 小步验证：一次只改一个变量，按 goodput 口径回归（第 16 章）；回归场景模板见 [5.5 性能测试平台](/part5/benchmark-platform)
 6) 固化：把结论写进告警与 runbook，防止复发
 ```
+
+## 边界与不适用
+
+| 情形 | 为什么本章排查方法不成立 | 改去哪 |
+|---|---|---|
+| 无 trace_id 贯穿的老系统 | 分层归因假设三层可关联，无贯穿时定位只能靠猜 | 先补 trace_id 透传，再用本章案例库 |
+| 托管引擎（无 metrics 导出） | 指标定位假设引擎侧可见，黑盒下无数据可用 | 以厂商工单与网关侧日志为准，不硬套引擎表 |
+| 一次性偶发抖动 | 案例库假设可复现，单次抖动无基线可比 | 只记录现场快照，不做根因定案 |
 
 ## 小结
 

@@ -8,6 +8,8 @@ sidebar_position: 5.6
 
 推理服务的高可用有一个反直觉特点：**算力副本可以随时重建，但"用户正在进行的长对话"不能**——一次机房级故障损失的不仅是吞吐，还有所有会话的 KV 上下文。本章按"故障分级 → HA 设计 → 多活 → 容灾 → 演练"组织，全部围绕自建机房的现实约束。
 
+> 蓝图定位：Part 5 是**施工手册**——本章给 RTO/RPO 落地方式、降级策略与演练脚本。多活架构的设计推导（流量分层、单元化、数据一致性取舍）见[第四部分 · 高可用、容灾与多活设计](/part4/ha-dr-multiactive)；演练的组织方法见[延伸 · 事故管理与复盘](/part3/incident-management)。
+
 > 口径说明：本页数字为生产实测经验值与配置示例，故障分级频率为经验分级，75 % 副本、1 ms 至 3 ms 同城延迟、5 % 错误率与 1.5 倍 TTFT 降级阈值为预案起点；真实 RTO 以演练实测为准，落地前按第 5.5 章压测方法自测校准。
 
 ## 故障模型五级
@@ -30,24 +32,28 @@ sidebar_position: 5.6
 # 副本散布 + 优雅停机 + 预算保护
 spec:
   replicas: 4
-  topologySpreadConstraints:            # 副本跨节点/机柜散布，防单点团灭
+  topologySpreadConstraints:            # 副本跨节点/机柜散布，防单点团灭；与缓存亲和冲突时按"同会话同实例、同 P-D 对同 NVLink 域、副本间跨故障域"三级取舍
     - maxSkew: 1
       topologyKey: topology.kubernetes.io/rack
-      whenUnsatisfiable: ScheduleAnyway
+      whenUnsatisfiable: DoNotSchedule    # 堆积即团灭，不许 ScheduleAnyway；亲和见调度章拓扑感知
   template:
     spec:
-      terminationGracePeriodSeconds: 120  # 给在途请求排空时间（LLM 生成长！）
+      terminationGracePeriodSeconds: 240  # = preStop 90（摘流）+ 排空 120（≥ P99 生成时长）+ 缓冲 30；K8s grace 含 preStop，写 120 只剩约 30 秒给应用
       containers:
         - name: vllm
           lifecycle:
             preStop:                      # 优雅停机：先摘流量再退出
               exec: {command: ["sleep", "90"]}
-          readinessProbe:                  # 就绪失败即摘流量（只摘流量，不重启）
-            httpGet: {path: /health, port: 8000}
+          startupProbe:                   # 启动中：权重 + KV 池就绪才算起完（initialDelay 按冷启动实测）
+            httpGet: {path: /startup, port: 8000}
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:                  # 就绪失败即摘流量（只摘流量，不重启；含 warmup 状态）
+            httpGet: {path: /ready, port: 8000}
             periodSeconds: 5
             failureThreshold: 3
-          livenessProbe:                   # 探活：连续失败才重启（宁可慢不可错杀）
-            httpGet: {path: /health, port: 8000}
+          livenessProbe:                   # 探活走主循环往返检查（宁可慢不可错杀）
+            httpGet: {path: /healthz, port: 8000}
             periodSeconds: 15
             failureThreshold: 6
 ---
@@ -60,11 +66,11 @@ spec:
 
 三个关键决策：
 
-1. **preStop sleep 90 秒**：LLM 请求可能生成 60 秒以上，K8s 默认 30 秒宽限会**切断正在生成的请求**——用户侧表现为"答案写一半没了"，比报错更糟；
-2. **readiness 比 liveness 灵敏，liveness 比默认迟钝**：错杀一个健康副本的代价（重载 + 重新预热缓存）远大于晚 90 秒发现故障；
-3. **PDB `minAvailable: 75%`**：保证发布/维护期间始终有服务能力，配合 [model-release-canary](/part4/model-release-canary) 的灰度发布使用。
+1. **宽限按公式算，不写死**：`grace = preStop 90（摘流）+ 排空 120（≥ P99 生成时长）+ 缓冲 30 ≈ 240 秒`——K8s 默认 30 秒会**切断正在生成的请求**，用户侧表现为"答案写一半没了"，比报错更糟；
+2. **三探针三端点**：startup 看权重与 KV 池（启动中 vs 失败要区分），readiness 含 warmup（只摘流不重启），liveness 走主循环往返（宁可慢不可错杀）；错杀一个健康副本的代价（重载 + 重新预热缓存）远大于晚发现故障；
+3. **PDB `minAvailable: 75%`**：保证发布/维护期间始终有服务能力，P/D 双池各自独立设 PDB 与打散（见调度章 Grove 部分），配合 [model-release-canary](/part4/model-release-canary) 的灰度发布使用。
 
-**重试语义必须幂等**：客户端重试要在网关上做（带 trace_id + 指数退避 + 抖动），不要在引擎层做——引擎重试会把压力回灌给已经过载的系统（[reliability-and-failover](/part3/reliability-and-failover) 有完整规范）。
+**重试语义必须幂等且限定范围**：网关重试仅限连接建立失败与 TTFT 前的幂等请求（带 `request_id`、指数退避与抖动），已收首字节的流中断不透明重试——要么按 offset 续传，要么明确失败；绝不重试 5xx。引擎层不做重试（压力回灌，见[reliability-and-failover](/part3/reliability-and-failover)）。
 
 ### 裸机 / systemd 部署的对应物
 
@@ -73,9 +79,9 @@ spec:
 ```text
 # /etc/systemd/system/vllm.service
 [Service]
-# 1) 对应 terminationGracePeriodSeconds：默认 90s 对 LLM 不够，
-#    SIGTERM 后等这么久才 SIGKILL。设成 ≥ 最长生成时间 + 余量（与 preStop sleep 对齐）
-TimeoutStopSec=150
+# 1) 对应 terminationGracePeriodSeconds：按同公式取值（摘流 90 + 排空 120 + 缓冲 30 ≈ 240s），
+#    不与 K8s 取不同值；默认 90s 对 LLM 不够，SIGTERM 后等这么久才 SIGKILL
+TimeoutStopSec=240
 # 2) 对应 readiness 摘流量：停机前先从 LB/网关摘掉自己
 ExecStop=/usr/local/bin/deregister-from-lb.sh
 # 3) 重启有界：反复崩溃不要无限重启（K8s 的 CrashLoopBackOff 在这里要自己造）
@@ -94,22 +100,22 @@ StartLimitBurst=5
 ```text
          ┌─────────────┐        ┌─────────────┐
          │   机房 A     │        │   机房 B     │
-         │  P/D 池 ×N  │◄─异步─►│  P/D 池 ×N  │   KV L3 Redis：主从跨机房复制
-         │  Redis 主   │        │  Redis 从   │   （KV 是缓存，允许最终一致）
-         └──────┬──────┘        └──────┬──────┘
+         │  P/D 池 ×N  │        │  P/D 池 ×N  │   两线分离：
+         │  RDMA 域内  │        │  RDMA 域内  │   ①实时 P→D（RDMA/NIXL，同 AZ/同 NVLink 域，不跨机房）
+         └──────┬──────┘        └──────┬──────┘   ②历史前缀暖存（Redis 异步主从，不在关键路径，命中不了就重算）
                 └────────┬──────────────┘
                     DNS/GSLB（健康检查 + 权重切流）
 ```
 
 设计要点：
 
-- **权重切流**：A:B = 50:50 常态；A 故障时 GSLB 100% 切 B。**切流是渐进式的**（10%→50%→100%），因为 B 的缓存是冷的，瞬间全量切过去会造成缓存击穿 + TTFT 雪崩（[multi-region](/part3/multi-region) 有完整切流流程）；
+- **权重切流分两种**：计划内渐进（1%→10%→50%→100%，看命中率回升，防冷缓存击穿）；紧急故障全量切（可用性优先，接受 TTFT 涨，目标区预留 `1/(1-h)` 倍 prefill 余量，`h=50%` 时翻倍，见 [multi-region](/part3/multi-region)）；
 - **Redis 跨机房复制只作 KV 暖存**：KV 是缓存不是数据库，允许丢失——A 机房的 KV 在 B 命中不了就重新 prefill，代价是 TTFT，不是正确性；
 - **会话粘性在双活下的代价**：粘性路由保证缓存命中，但故障切换后粘性目标消失，会话要重建（见 [multi-tenant-context](/part5/multi-tenant-context) 的权衡）。
 
 ## 第三层：异地容灾
 
-异地（延迟 10 ms+）只做**数据与权重**的容灾，不做计算实时双活（RDMA 不允许）：
+异地（延迟 10 ms+，同城机房之间的典型量级，实际以光纤路由与机房距离为准）只做**数据与权重**的容灾，不做计算实时双活（RDMA 不允许）：
 
 | 资产 | 策略 | RPO | 理由 |
 |---|---|---|---|
@@ -119,7 +125,7 @@ StartLimitBurst=5
 | KV Cache | **不保护** | — | 缓存语义，丢失即重新计算 |
 | 业务数据（对话历史） | 业务库自身容灾（不属推理平台） | 按业务 | 推理平台不存业务数据（安全红线） |
 
-**结论**：推理平台的容灾重点是**"30 分钟内在异地拉起服务"**的能力，而不是数据零丢失。演练时记录真实 RTO，它决定了机房级故障的业务损失。
+**结论**：推理平台的容灾重点是**"Region 级 RTO = 检测 + 切流 + T_warmup，以真摘演练 P90 为准（无预热常驻时 30 分钟起）"**，而不是数据零丢失。只做模拟切流的数值不得写入 SLA。演练时记录真实 RTO，它决定了机房级故障的业务损失。
 
 ## 高并发：限流、排队与降级
 
@@ -181,6 +187,14 @@ rate_limits:
 | 重试风暴放大故障 | 客户端无退避重试 | 网关统一重试 + 抖动退避 |
 | 脑裂（双活都认为自己是主） | GSLB 健康检查误判 | 心跳 + 仲裁；权重变更留审计 |
 | KV 错位导致答案串话 | 缓存键未绑模型/租户版本 | [kv-compression-and-eviction](/part1/kv-compression-and-eviction) 一致性三陷阱 |
+## 边界与不适用
+
+| 情形 | 为什么本章高可用设计不成立 | 改去哪 |
+|---|---|---|
+| 单 AZ 机房且客户不付双活成本 | 同城双活与多活是双 AZ 假设，单 AZ 无切流目标 | 做单 AZ 内高可用 + 备份恢复，不承诺跨 AZ RTO |
+| RPO = 0 的强一致要求 | 推理是无状态服务 + KV 可重算，零丢失假设不成立 | 明确 RPO 只覆盖配置与权重，不覆盖在途请求与 KV |
+| 从未演练的容灾 | 未验证的切换是纸面 RTO，故障日必失信 | 先演练再承诺，见代运营 SOP 演练纪律 |
+
 ## 本章小结
 
 - 故障分五级：实例、节点、机房、地域、发布；每一级有独立的检测、切换与恢复时间基线。

@@ -13,6 +13,7 @@ sidebar_position: 3.7
 - **定位**：视觉/语音/视频输入正在成为 MaaS 标配。多模态改变了 prefill 的成本结构，也改变了缓存的粒度。
 - **前置知识**：第 2、10、13 章。
 - **产出**：能设计多模态推理服务（含 EPD 三分离），估算视觉 token 成本。
+- **分工**：本页负责**平台编排层**——三池配比、encoder 并行策略、跨实例缓存的部署与容量口径。视觉 token 的换算方法、缓存分层（按复用粒度的 L1/L2/L3）与 VLM 专属的计费差异由[延伸 · VLM 推理服务](/part2/vlm-diffusion-serving)维护；生成侧的扩散模型成本见[深挖 · 图像与视频扩散模型推理](/part2/diffusion-serving-deep-dive)。
 
 ## 核心内容
 
@@ -176,6 +177,14 @@ def vision_cost(prompt_text_tokens, image_px=(1024, 1024), patch=14, merge=4, pr
 vis, total, cost = vision_cost(120)
 print(f"视觉 token: {vis}, 合计: {total}, prefill 成本: ¥{cost:.4f}")
 ```
+
+## 边界与不适用
+
+| 情形 | 为什么本章多模态部署不成立 | 改去哪 |
+|---|---|---|
+| 纯文本 | EPD 分离与视觉 token 账本是多模态假设，纯文本无此开销 | 走文本链路，不建 encoder 池 |
+| 图片量极小 | 独立 encoder 池假设有规模，小量下空转浪费 | 与生成池混部，限流隔离即可 |
+| CPU 预处理瓶颈未解 | 部署假设预处理跟得上，瓶颈在 CPU 时加卡无效 | 先优化图像解码与预处理，再扩 encoder |
 
 ## 小结
 

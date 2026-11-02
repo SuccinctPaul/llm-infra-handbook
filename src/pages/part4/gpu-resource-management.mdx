@@ -33,7 +33,9 @@ NVIDIA 设备插件（k8s-device-plugin）只做一件事：把节点上的 GPU 
 | MIG | 硬件分区，最多 7 个实例 | 强隔离：显存带宽 QoS 与报错隔离；但改布局需实例空闲，且分区之间无 NVLink P2P | 小模型/embedding 独立池；7B 以下单卡多租户 |
 | HAMi（CUDA 拦截 vGPU） | `nvidia.com/gpumem`、`gpucores` 小数 | 驱动/API 层强制执行；无 TopologyInfo 会导致 NUMA 错位 | 异构混部、开发测试池 |
 
-MIG 的关键事实（以 NVIDIA 官方 MIG 用户指南为准）：每个实例有独立的显存 slice、SM slice 与引擎，内存带宽 QoS 只在 MIG 档为 Yes；代价是分区之间不能做跨实例集合通信，大模型 TP 跨 MIG 实例此路不通。
+> 这张表是**调度视角的隔离强度排序**；各方案的机制细节（显存隔离边界、算力隔离方式、切分粒度、变更开销、与 TP 的兼容性、K8s 集成方式）由[深挖 · GPU 共享原语](/part2/gpu-sharing-primitives) §2 统一维护，本页不重复该对照表。
+
+MIG 的关键事实（以 NVIDIA 官方 MIG 用户指南为准）：每个实例有独立的显存 slice、SM slice 与引擎，内存带宽 QoS 只在 MIG 档为 Yes；代价是分区之间不能做跨实例集合通信，大模型 TP 跨 MIG 实例此路不通。可用 profile 清单与命名规则见[深挖 · GPU 共享原语](/part2/gpu-sharing-primitives) §3。
 
 ### 3. 调度层：Volcano 与 Kueue 解决"排队"问题
 

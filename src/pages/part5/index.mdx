@@ -120,6 +120,26 @@ sidebar_position: 5.0
 - Part 4（生态层）：开源方案对比与社区案例是本部分选型的依据；
 - Labs：本部分的每章都有对应的可复现实验，**先读章、再做实验、再上生产**。
 
+### 与第四部分的分工：这里给施工，那里给方法
+
+第四部分的「落地链」九篇与本部分 5.1–5.11 主题重叠，但回答的问题不同：**第四部分给方法与选型（通用、可移植、换一家云或换一批卡仍成立），本部分给施工与验收（绑死在这套机房里，能照着做）**。
+
+| 本部分 | 施工内容 | 回查第四部分 |
+|---|---|---|
+| [5.1 机房与异构机器架构](/part5/architecture) | 机柜落图、上电顺序、亲和域标注 | [自建机房高性能计算架构](/part4/datacenter-architecture) |
+| [5.2 资源管理](/part5/resource-management) | 三级配额、拓扑感知配置 | [GPU 集群资源管理与调度](/part4/gpu-resource-management) |
+| [5.3 vLLM 部署与调试](/part5/vllm-deploy-debug) | 可执行命令、故障模式表 | [vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy) |
+| [5.4 可观测平台](/part5/observability) | 采集组件与看板落地配置 | [推理可观测平台建设](/part4/observability-platform) |
+| [5.5 性能测试平台](/part5/benchmark-platform) | 回归门禁、容量模型闭环 | [性能压测平台与方法](/part4/load-testing-platform) |
+| [5.6 高可用与容灾](/part5/ha-dr) | RTO/RPO 落地、限流降级配置 | [高可用、容灾与多活设计](/part4/ha-dr-multiactive) |
+| [5.7 AI 网关](/part5/ai-gateway) | 网关配置与上线检查 | [AI 网关选型与生产实践](/part4/ai-gateway-selection) |
+| [5.8 LMCache 与成本工程](/part5/lmcache-cost) | 三级缓存部署、salt 验收 | [LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering) |
+| [5.9 多租户管理](/part5/multi-tenant) | 五维隔离、noisy neighbor 治理 | 无镜像 · [多租户调度公平性](/part3/multi-tenant-scheduling) |
+| [5.10 多租户上下文管理](/part5/multi-tenant-context) | 缓存键设计、会话粘性、上下文预算 | 无镜像 · [Prompt 缓存语义](/part3/prompt-cache-semantics) |
+| [5.11 多模型异构部署](/part5/multi-model) | 注册、灰度与退役流程 | [多模型异构部署](/part4/multi-model-heterogeneous-deploy) |
+
+只做技术选型或要在商业云上落地，读第四部分就够；要在自有机器上从零建到能接生产流量，按本部分 5.1 → 5.11 施工，遇到「为什么这么选」再回查第四部分。
+
 ## 参考资料
 
 - [production-maas-architecture](/part3/production-maas-architecture)：平台架构总览（九层视图）

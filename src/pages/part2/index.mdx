@@ -38,6 +38,7 @@ sidebar_position: 2.0
 | 深挖 · 权重加载与冷启动工程 | [/part2/checkpoint-and-weight-loading](/part2/checkpoint-and-weight-loading) |
 | 深挖 · 上下文并行（CP）系统工程 | [/part2/context-parallelism](/part2/context-parallelism) |
 | 深挖 · Prefill 优化专题 | [/part2/prefill-optimization](/part2/prefill-optimization) |
+| 深挖 · P:D 配比求解：从吞吐反解卡数 | [/part2/pd-ratio-solving-deep-dive](/part2/pd-ratio-solving-deep-dive) |
 | 深挖 · Decode 优化专题 | [/part2/decode-optimization](/part2/decode-optimization) |
 | 深挖 · CUDA Graph 与编译栈 | [/part2/cuda-graph-and-compilation](/part2/cuda-graph-and-compilation) |
 | 深挖 · 集合通信算法与拓扑 | [/part2/collective-communication](/part2/collective-communication) |
@@ -78,8 +79,26 @@ sidebar_position: 2.0
 | K 内核 | Kernel 编程 → CUTLASS/CuTe/Triton → FA 实现 → 低比特/GroupGEMM → 实验 13/14/15/19 |
 | C 通信 | RDMA 与集合通信编程 → 计算通信 Overlap → 实验 16/18 → 计算图优化与编译栈 |
 | E 引擎 | 引擎源码地图 → 计算图优化与编译栈 → 引擎特性落地 → 实验 17 |
-| P 平台 | VLM 推理服务 → 模型与引擎联合优化 → 新一代加速器 → 第 12–17 章 |
+| P 平台 | VLM 推理服务 → 模型与引擎联合优化 → 新一代加速器 → [第三部分 · 平台层](/part3)（第 12–17 章：网关、KV 基础设施、调度、可观测性、成本） |
 
 ## 一条主线
 
 第 7 章建立硬件语言（带宽、互联、算力）；第 8 章看引擎如何组织这些硬件；第 9 章把单机扩展到多机；第 10 章把"同时干两种活"拆成"分开干"；第 11 章承认现实世界的硬件本来就是异构的，并留下尚未解决的开放问题。
+
+## 三条阅读路径
+
+这一部分的篇幅是全书最重的（5 个主章对应 30 余篇深挖），不需要通读。按你的角色选一条路即可：
+
+| 你的处境 | 读哪条 | 起点 | 大约多久 |
+|---|---|---|---|
+| 只会用引擎，要把模型在别人的机器上跑快 | 只读引擎 | [推理引擎架构解剖](/part2/engine-internals) → [引擎后端与特性兼容矩阵](/part2/backend-compatibility) → [单卡极致调优清单](/part2/single-gpu-tuning) | 一周 |
+| 引擎不够快，要自己写算子 | 只读 kernel | [推理 Kernel 优化](/part2/kernel-deep-dive) → [Kernel 编程入门](/part2/kernel-programming-deep-dive) → [FlashAttention 实现与调优](/part2/flash-attention-implementation-deep-dive) | 两周 |
+| 要把服务部署到集群上，对交付负责 | 只读部署 | [PD 分离与 KVCache 中心化](/part2/pd-disaggregation) → [部署拓扑图集](/part2/deployment-topologies) → [多卡协同](/part2/multi-gpu-parallelism) → [异构算力](/part2/heterogeneous-compute) | 一周 |
+
+三条路的边界与交叉点：
+
+- **只读引擎**不碰算子，但必须懂 [KV Cache 管理](/part1/kv-cache-management) 的显存账——没有这个账，调参就是瞎调；
+- **只读 kernel** 不负责选卡，但需要 [加速器架构基础](/part2/accelerators) 的带宽/算力比作为判断依据；
+- **只读部署**不写算子，但 [P:D 配比求解](/part2/pd-ratio-solving-deep-dive) 与 [调度器设计](/part2/scheduler-deep-dive) 是集群规划的核心，两篇都属于引擎层的必读。
+
+**不确定该读哪条**：看 [能力模型四轨](/part4/engineer-competency)，它按"K 内核 / C 通信 / E 引擎 / P 平台"给了一条选读序列，与上表是同一套分类的两种表述。

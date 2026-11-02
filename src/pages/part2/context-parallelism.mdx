@@ -58,6 +58,26 @@ t_comm / t_comp = (N−1) · kv_bytes · F  ÷  (4 · S · d · B)
 
 > 128k 那一行的 `t_comp = 203 ms` 是每层 563 TFLOP 的二次项算出来的——**这就是「长上下文 prefill 贵」的定量表述**，也正是 CP 在长序列下几乎免费的原因。
 
+上面每一行都可以用这段脚本复算（改 `N`、`d`、`F` 就能换模型）：
+
+```python
+# CP 的通信/计算比：复算第 3 节的表
+N        = 8            # CP 度
+kv_bytes = 4096         # 每 token 每层 K+V 字节（GQA 约 4 KiB/层/token）
+d        = 8192         # 模型维度
+F        = 346e12       # 单卡有效算力 FLOP/s（30–40% MFU 后的值，不是峰值）
+Bw_nvlink = 400e9       # 机内 NVLink 可用带宽 B/s
+
+for S in (8_192, 32_768, 131_072):
+    t_comm = (N - 1) * (S / N) * kv_bytes / Bw_nvlink   # 环形传 KV 段
+    t_comp = 4 * (S / N) * S * d / F                    # 本地 Q × 全量 K/V
+    print(f"S={S // 1024:>3}k  t_comm={t_comm * 1e3:5.2f} ms  "
+          f"t_comp={t_comp * 1e3:6.1f} ms  通信占比={t_comm / t_comp * 100:5.1f}%")
+
+# 期望：128k 行 t_comm≈1.17 ms、t_comp≈203 ms，通信占比不到 1%
+# 与表里 NVLink 列的 1.2 ms / 203 ms / 0.6% 对得上；对不上先查 kv_bytes 与 F 的口径
+```
+
 由此得到临界序列长度（取通信占比 20%）：机内 NVLink ≈ **3.8k token**，跨机 IB ≈ **30k token**。下面这张经验表和它一致，但现在它是可代入的公式，不是口口相传的数字：
 
 | 场景 | CP 收益 |
@@ -93,6 +113,22 @@ t_comm / t_comp = (N−1) · kv_bytes · F  ÷  (4 · S · d · B)
 ```
 
 监控指标：各 rank 的 step 时间方差——方差大说明切分不均，CP 的扩展效率会被最慢的 rank 拖死。
+
+```bash
+# 1) 拓扑：确认 CP 组落在 NVLink 域内；跨机要按 IB 带宽重算第 3 节的通信占比
+nvidia-smi topo -m
+
+# 2) 选路与算法：环形传的是大消息，应看到 Ring（小消息才走 Tree）
+NCCL_DEBUG=INFO python -m vllm.entrypoints.openai.api_server \
+  --model <m> --prefill-context-parallel-size 8 2>&1 | grep -E "NCCL|Ring|Tree"
+
+# 3) 各 rank 的 step 时间方差：CP 扩展效率由最慢 rank 决定
+nsys profile -t cuda,nvtx -o cp_rank python -m vllm.entrypoints.openai.api_server \
+  --model <m> --prefill-context-parallel-size 8
+# 从导出的各 rank kernel 总时长算 max/mean
+```
+
+应看到：CP 组落在同一个 NVLink 域，`NCCL_DEBUG` 显示 Ring 且 channel 数随消息增大；各 rank 的 `max/mean` 在 1.1 以内。不符合先查：组内是否跨机、序列切分是否按 token 均分（因果三角导致各段计算量不同）、分块是否小于 CP 度。
 
 ## 6. 引擎支持与配置
 

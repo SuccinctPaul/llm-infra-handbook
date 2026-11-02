@@ -90,7 +90,25 @@ sidebar_position: 4.12
 
 **批判**：在 27B MoE 上验证，更大规模待验证；kernel 实现门槛高，非引擎团队难以复现。
 
-## 6. 精读方法论
+## 6. 论文与本手册的对应：影响哪一章、是否已落地
+
+精读的价值在于把论文接回自己的工程决策。这张表把五篇论文各自的影响面与落地状态标出来，避免"读了很多但用不上"。
+
+| 论文 | 影响哪一章 | 落地状态 | 在本手册的落点 |
+|---|---|---|---|
+| PagedAttention | 分页注意力源考、KV Cache 管理 | 已落地（事实标准） | 分块 + block table 是所有现代引擎的底座，见[分页注意力源考](/part1/paged-attention-source-tour) |
+| DistServe | PD 分离、部署拓扑、容量规划 | 已落地 | PD 分离已是主流部署形态，见[PD 分离](/part2/pd-disaggregation)与[PD 配比求解](/part2/pd-ratio-solving-deep-dive) |
+| Mooncake | KV 基础设施、KV 传输生态、缓存成本 | 已落地 | KV 中心化与分层复用已成生产方案，见[KV 传输生态](/part4/kv-transfer-ecosystem)与[案例 · KV 缓存与传输故障库](/part4/community-cases-cache) |
+| MegaScale-Infer | MoE 部署、多卡并行 | 部分落地 | attention/FFN 分离部署在 MoE 场景被采用，乒乓流水需自研，见[MoE 深挖](/part2/moe-serving-deep-dive) |
+| NSA | 稀疏注意力、注意力成本模型 | 部分落地 | 稀疏注意力机制已被生产模型采用，kernel 门槛仍在，见[稀疏注意力深挖](/part1/sparse-attention-deep-dive) |
+
+三条读法：
+
+1. **已落地不等于照抄**——PagedAttention 已成事实标准，但你的实现仍要自己面对 block table 与驱逐策略的细节；
+2. **部分落地的要看缺口在哪**——MegaScale-Infer 的机制在 MoE 场景有价值，但"乒乓流水"要落到通信库与调度器上，这是引擎团队的活；
+3. **未落地的不要写进方案**——本表里没有"未落地"行，因为五篇都已在生产中留下痕迹；真正未落地的是[2026 前沿追踪](/part4/trends-2026)里列的那几项开放问题。
+
+## 7. 精读方法论
 
 ```text
 1) 先读摘要与实验设定：问题是否真实、负载是否代表你的场景
@@ -100,7 +118,7 @@ sidebar_position: 4.12
 5) 落到工程：哪一条可以进你的架构？进 runbook 还是 ADR？
 ```
 
-## 7. 延伸阅读清单
+## 8. 延伸阅读清单
 
 ```text
 - SARATHI（chunked prefill 奠基）
@@ -114,6 +132,8 @@ sidebar_position: 4.12
 
 论文精读的价值不在记住数字，而在建立**"问题 → 约束 → 设计 → 代价"的思维链条**。五篇各代表一类突破：内存管理（PagedAttention）、阶段分解（DistServe）、资源中心化（Mooncake）、模块分解（MegaScale）、算法-硬件协同（NSA）——这正是推理系统演进的五条主线。
 
+每篇读完都要回答两个问题：**它影响我哪一章的判断？它今天能不能落地？**答不上第二个问题的，多半还停留在"读过了"的阶段。
+
 ## 参考资料
 
-- [附录 B · 论文与资料清单](/appendix/references)
+- [附录 B · 论文与资料清单](/appendix/references)｜[2026 前沿追踪](/part4/trends-2026)｜[附录 D · 基准测试方法](/appendix/benchmarks)

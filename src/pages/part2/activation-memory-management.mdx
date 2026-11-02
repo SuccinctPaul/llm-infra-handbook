@@ -87,6 +87,19 @@ torch.cuda.memory_summary()                              # PyTorch 分配明细
   3) 预分配 workspace（推理引擎的默认做法）
 ```
 
+## 边界与失效条件
+
+四层账本与 chunk 预算只在下列前提下成立；越界时先回到通用 roofline，而不是继续调 utilization。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 注意力已走 FlashAttention 分块 | "注意力中间量 ∝ S²"不再成立，峰值由 tile（Br × Bc）而非序列长度决定，按 S² 估算会把长 prompt 高估一个量级以上 | 确认实际后端是 FA/FlashInfer 还是朴素实现 |
+| decode 主导的负载 | chunked prefill 只压 prefill 的激活上界，decode 侧激活随 batch 线性增长、KV 随长度增长，调小 chunk 无收益 | 瓶颈在 TTFT 还是 ITL |
+| 训练向的 activation checkpointing | 推理没有反向图，"重算换存储"省不到主要项，只对少数自定义 kernel 的中转张量有效 | 是否有需要重算的中间张量 |
+| MoE 模型 | 专家 FFN 的激活按被激活专家数（top-k）计，不是全部专家；用稠密公式会系统性高估 | 按 top-k × 单专家中间维度重算 |
+| TP/PP/CP 大于 1 | 每卡激活按并行度切分，单卡公式只在单卡单副本时成立 | 按 1/TP 或按段重算激活预算 |
+| 跨引擎版本 | workspace 预留与 graph 显存随 kernel 实现变化，profiling 结论不能跨版本复用 | 升级后重做一次 profiling（以官方文档为准） |
+
 ## 7. 检查清单
 
 ```text

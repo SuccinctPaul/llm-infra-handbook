@@ -12,6 +12,25 @@ sidebar_position: 1.1
 - **前置知识**：Transformer 基础、自注意力机制。
 - **产出**：能够阅读任一开源模型的技术报告，并快速判断其推理成本结构与适配的部署形态。
 
+## 结论先行（TL;DR）
+
+读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
+
+1. **架构选型按三条轴排序：记忆形态 → 激活形态 → 生成形态** —— 记忆形态先定显存账本与并发上限。
+2. **MoE 省的是 FLOPs，不省带宽：总参数定显存，激活参数定计算** —— decode 是带宽瓶颈，高并发下优势缩水。
+3. **MLA 每 token 70 KB，同量级 GQA 是 320 KB** —— 省的是显存，付出的是 kernel 复杂度。
+4. **稀疏注意力减少参与计算的 token，但不减少 KV 存储** —— 降显存账本要靠线性注意力或压缩。
+5. **混合线性注意力用固定状态替代 KV：Qwen3-Next 3:1 混合，KV 仅为全注意力的 1/4** —— 代价是前缀缓存要存状态检查点。
+6. **DeepSeek-V4 在 1M 上下文把 KV 降至 10%、FLOPs 降至 27%** —— 实际收益由引擎 kernel 成熟度决定。
+
+| 决策 | 默认选择 | 什么时候反过来 |
+|---|---|---|
+| 记忆形态 | 增长式 KV（GQA / MLA），账本可按公式算 | 长上下文高并发压不住 KV 时，换混合线性注意力 |
+| 激活形态 | Dense，权重显存与负载都可控 | 算力不够、显存够，才上 MoE + EP |
+| 生成形态 | 自回归，调度与指标体系现成 | 吞吐优先且愿意重写批处理与结构化输出语义，才选扩散 |
+
+**本章深挖**：记忆形态 · [深挖 · MLA 与矩阵吸收](/part1/mla-deep-dive)、[深挖 · 稀疏注意力：NSA 与 DSA](/part1/sparse-attention-deep-dive)、[深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention)；激活与生成形态 · [深挖 · MoE 架构原理](/part1/moe-architecture-deep-dive)、[深挖 · 扩散语言模型（dLLM）推理](/part1/diffusion-llm-inference)。
+
 ## 核心内容
 
 ### 1.0 三条轴：理解任何新模型的第一框架
@@ -151,11 +170,12 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 | 品类 | 典型模型 | 推理形态 | KV Cache | 关键指标 |
 |---|---|---|---|---|
 | **生成式（chat）** | Llama / Qwen / DeepSeek / GPT-OSS | prefill + decode | ✅ 有 | TTFT / ITL / goodput |
+| **编码器-解码器（seq2seq）** | T5 / BART / Whisper(enc-dec) | 编码一次 + 解码 | ⚠️ 有两套（自注意力 + 交叉注意力） | TTFT / ITL，但 prefill 段被拆成两段 |
 | **扩散生成式** | LLaDA / Dream / Mercury | 并行去噪 | ⚠️ 语义改变 | 吞吐 / 端到端延迟 |
 | **嵌入（embedding）** | BGE / E5 / GTE | 单次前向（pooling） | ❌ 无 | queries/s、P99 端到端 |
 | **重排（rerank）** | BGE-reranker / Cohere rerank | 逐对前向（cross-encoder） | ❌ 无 | 候选数 K 决定成本 |
 | **分类 / 奖励** | 奖励模型、情感/安全分类器 | 单次前向 | ❌ 无 | 准确率 / 延迟 |
-| **多模态编码** | ViT / Whisper | 单次前向（encoder） | ❌ 无 | 视觉 token 数 |
+| **多模态编码** | ViT / Whisper(enc) | 单次前向（encoder） | ❌ 无 | 视觉 token 数 |
 
 ```text
 关键认知：
@@ -164,6 +184,18 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
   容量口径是 queries/s 而不是 output token/s。
   → 把它们当成"另一种模型"来规划，而不是"另一种请求格式"。
 ```
+
+**seq2seq 是唯一介于两者之间的品类**，值得单独说清它为什么容易配错：
+
+| 维度 | decoder-only（chat） | encoder-decoder（seq2seq） |
+|---|---|---|
+| prefill 段 | 一次填满输入 | 拆成两段：encoder 吃满输入 → decoder 以 encoder 输出为条件起步 |
+| KV Cache 结构 | 自注意力一份，随输出线性增长 | **两份**：encoder 自注意力（长度固定，不增长）+ decoder 自注意力与交叉注意力（随输出增长） |
+| 输出步的注意力 | 只有因果自注意力 | 因果自注意力 + 对 encoder 输出的交叉注意力 |
+| 投机解码 | 可用 | 判据更严：draft 必须同时匹配自回归部分与交叉注意力条件 |
+| 批处理形态 | prefill 与 decode 在同一批里混合 | encoder 步与 decoder 步**不能混在同一批**（KV 结构不同） |
+
+工程上最容易踩的两条：**一是把 seq2seq 的 prefill 当成一次算完**——它其实是两段，TTFT 里 encoder 时间不能算进 decode 预算；二是**让 encoder 步与 decoder 步进同一批**——两者的 KV 布局与注意力掩码都不同，必须分开调度。这一类模型如今多见于摘要、翻译与语音转写的老链路，规模上已让位给 decoder-only，但存量负载仍在，值得在平台侧保留独立的容量口径。
 
 详见[延伸 · Embedding 与 Rerank 推理服务](/part3/embedding-rerank-serving)。
 
@@ -179,6 +211,7 @@ RoPE、解耦 RoPE（MLA 必需）、YaRN 长度外推（训练长度之外的�
 | 压缩稀疏注意力（CSA/HCA） | 长上下文 FLOPs 与 KV 同时下降 | 引擎 kernel 支持决定实际收益 |
 | 混合线性注意力 | 状态 O(1)，KV 系数小 | 长上下文优先；需处理状态检查点 |
 | 扩散生成 | 前向次数少但单步更贵 | 独立模型品类、独立容量口径 |
+| Encoder-Decoder | 两段 prefill + 两套 KV | 独立批通道；encoder 与 decode 步分开调度 |
 
 **决策顺序建议**：先定"记忆形态"（决定显存账本）→ 再定"激活形态"（决定并行策略）→ 最后定"生成形态"（决定调度与指标）。反过来先选引擎、再想架构，很容易做出"为了跑得动而降级模型"的技术债决策。
 

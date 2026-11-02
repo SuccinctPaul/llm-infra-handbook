@@ -98,7 +98,7 @@ ITL  / ITL_base = max(n*, B + C) / max(n*, B)  ← 超出脊线的部分，全�
 
 推导只有一行：S 个 token 被切成 ⌈S/C⌉ 步，每步处理 `B + C` 个 token，于是 `TTFT = ⌈S/C⌉ · t(B+C)`；而理想值（C 恰好等于 n*、一步算完）是 `S · t(n*) / n*`。两式相除即得第一条，第二条同理。
 
-这两个式子把 chunk 的两个代价说清楚了：**TTFT 付的是"刀数 × decode 的账"（比例为 `1 + B/C`），ITL 付的是"超脊线的那部分 token"（比例为 `(B+C)/n*`）**。
+这两个式子把 chunk 的两个代价说清楚了：**TTFT 放大 = `max(n*,B+C)/C`（`B+C<n*` 时等于 `n*/C`，不是 `1+B/C`），ITL 放大 = `max(n*,B+C)/max(n*,B)`（`B+C<n*` 时等于 1.0×）**。只有当 `B < n* < B+C` 时，才退化为常说的 `1+B/C` 与 `(B+C)/n*`。
 
 ### 4.2 代价曲线（8B FP16，B=32，S=8192）
 
@@ -159,7 +159,18 @@ baseline 自己越过脊线之后（B=512 已需 16.6 ms），chunk 就不再是
 
 **三、chunk 不省 FLOPs，也不减 KV 写入量。** 它唯一改变的是"这些 FLOPs 摊在几步里"。所以它是 goodput 工具，不是吞吐工具——拿它去解释"吞吐提升了"通常是测量噪声或批组成变化。
 
-## 5. 杠杆三：prefill 并行（计算层）
+### 4.5 叠加边界：chunk 切块与缓存块不对齐
+
+vLLM 的前缀缓存只缓存整块，且块哈希链式包含此前缀与本块 token；因此共享前缀的收益只结算到"最后一个完整命中的缓存块"，而不是共享 token 总数（vLLM 前缀缓存设计文档，以官方文档为准）。chunked prefill 本身不改写哈希，它只决定长 prompt 被切成几步执行；真正的对齐问题来自"共享前缀长度与缓存块边界"以及"后缀是否分叉"，不是 chunk 大小本身。
+
+| 叠加形态 | 命中判定 | 处置 |
+|---|---|---|
+| 共享前缀长度是缓存块大小的整数倍 | 整块命中，节省接近共享 token 数 | 用 `cached_tokens` 占比验收，而不是用前缀重叠比例估算 |
+| 共享前缀尾部不足一块 | 尾部不足一块的部分重新计算，后续块的哈希链也带上这段未命中上下文 | 稳定前缀尽量按块对齐，变量后置；长系统提示不要在中间插可变字段 |
+| 后缀分叉（相同前缀、不同后续） | 分叉点之后的块包含不同 token，不再跨请求复用 | 靠缓存亲和路由把同类请求送到同一实例，不要只调 chunk 预算 |
+| 前缀不连续或路由打散 | 不满足"从第 0 个 token 起的连续前缀"，缓存前提直接失效 | 先修提示工程与路由，再谈 chunk 与预算 |
+
+注意：本节的"块"指前缀缓存的哈希块，不是 chunked prefill 的调度分块。两者名字相近但不是同一个切分；压测报告里要同时记录缓存块大小与 chunk 预算，否则结论无法复现。
 
 | 技术 | 思想 | 适用 |
 |---|---|---|
@@ -183,7 +194,7 @@ baseline 自己越过脊线之后（B=512 已需 16.6 ms），chunk 就不再是
 
 ## 7. 长 prompt 的 TTFT：先算下界，再谈优化
 
-`TTFT ≥ 2·P_active·S / (F_eff × TP)`，与 chunk 大小、调度策略、并发全部无关。8B FP16 在 H100 上：
+`TTFT ≥ [2·P_active·S + 2·L·(d_qk+d_v)·S²] / (F_eff × TP)`（线性层 + 注意力二次项之和），与 chunk 大小、调度策略、并发全部无关；`S≪S*`（8B 约 30k）时二次项可略，退化为 `2·P·S/(F_eff·TP)`。8B FP16 在 H100 上的线性项下界（未计二次项，长上下文需按第 2 节占比上浮，128k 约 5 倍）：
 
 | S | 单卡 | TP=8 | TP=8 + 前缀命中 90% |
 |---|---|---|---|
@@ -192,7 +203,7 @@ baseline 自己越过脊线之后（B=512 已需 16.6 ms），chunk 就不再是
 | 32k | 1.06 s | 132 ms | 13 ms |
 | 128k | **4.24 s** | 530 ms | 53 ms |
 
-> 128k prompt 在单张 H100 上的纯算力下界是 4.2 秒——无论怎么切块、怎么调预算都改变不了。**chunk 只能救"别人被卡住"，救不了"自己慢"。**
+> 128k prompt 在单张 H100 上的线性项下界是 4.2 秒（未计注意力二次项，按第 2 节 81% 占比折算真实下界约 22 秒）——无论怎么切块、怎么调预算都改变不了。**chunk 只能救"别人被卡住"，救不了"自己慢"。**
 
 这解释了为什么长 prompt 的 TTFT 工程全是"改分母"或"改分子"的手段：
 
@@ -246,10 +257,24 @@ vllm bench serve --model <m> --dataset-name random \
 | prefill 吞吐远低于峰值 | kernel 后端不匹配 | 换 FA 后端/升级引擎 |
 | 量化后 TTFT 变差 | 精度路径 kernel 退化 | 回退或换 kernel |
 
+## 边界与失效条件
+
+`t(n) = max(算力项, 带宽地板)` 是一阶解析模型，下列情形里它给不出可用结论。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| TP/PP/CP 大于 1 | 模型没有通信项，跨机时通信进关键路径，单卡公式会低估一步耗时 | 并行度与 NCCL 时间占比 |
+| 长上下文 | `W_bytes` 未计 KV 读取；KV 抬高带宽地板、右移 `n*`，短上下文结论不能外推 | KV 字节与 P90 长度 |
+| MoE 模型 | `P_total ≠ P_active`，用稠密公式会把 V3 的 `n*` 算小约 18 倍 | 总参数与激活参数分开 |
+| 前缀缓存 | 只对从第 0 个 token 起的连续前缀成立；命中率不等于节省比例 | `cached_tokens` 占比与命中块位置 |
+| 用 chunk 提吞吐 | chunk 不改 FLOPs、不改 TTFT 算力下界，它是 goodput 工具 | 吞吐变化是否来自批组成 |
+| 换硬件 | 模型参数按 H100 SXM 的吞吐与带宽标定，换卡要重测 `F_eff`/`Bw_eff` | 第 8 节的两点定标 |
+
 ## 10. 检查清单
 
 ```text
 □ 前缀缓存启用且路由亲和（第一杠杆）
+□ 压测报告同时记录缓存块大小与 chunk 预算，并用 `cached_tokens` 占比验收叠加效果
 □ 用实测标定过 F_eff / Bw_eff / n*（第 8 节），不是照抄标称值
 □ 预算与 ITL SLO 自洽：C_max = SLO·F_eff/(2·P_active) − B
 □ 知道自己的 S* 在哪（8B≈30k、V3≈15k），超过它就别只调 kernel
@@ -268,5 +293,7 @@ Prefill 优化的优先级是：**先命中（缓存，改分子），再算下�
 
 - [SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills](https://arxiv.org/abs/2308.16369)
 - [Roofline: An Insightful Visual Performance Model](https://doi.org/10.1145/1498765.1498785)
+- [vLLM 前缀缓存设计：整块哈希与哈希链（以官方文档为准）](https://docs.vllm.ai/en/stable/design/prefix_caching)
+- [vLLM chunked prefill 调度：decode 优先与 token 预算（以官方文档为准）](https://docs.vllm.ai/en/stable/configuration/optimization)
 - [Mooncake / prefill 实践](https://kvcache-ai.github.io/Mooncake/)
 - [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)｜[深挖 · 稀疏注意力](/part1/sparse-attention-deep-dive)｜[推理数学工具箱](/part1/inference-math-toolkit)

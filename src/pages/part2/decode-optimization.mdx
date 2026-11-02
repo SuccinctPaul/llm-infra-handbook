@@ -27,7 +27,7 @@ ITL = max(物理下限, 调度开销, 竞争干扰)
 ```text
 batch ↑ → 权重读取被更多请求摊薄 → 单 token 成本 ↓
         → 但每步计算量 ↑ → ITL ↑ → 排队延迟 ↑
-工程：在 SLO（ITL/TPOT）约束下取最大 batch（调度器预算 + goodput 曲线）
+工程：在 SLO（ITL/TPOT）约束下取最大 batch（调度器预算 + goodput 曲线；预算上限的反解见[调度器深挖](/part2/scheduler-deep-dive)）。
 ```
 
 ## 3. 杠杆二：decode 专用 kernel
@@ -45,9 +45,9 @@ batch ↑ → 权重读取被更多请求摊薄 → 单 token 成本 ↓
 ## 4. 杠杆三：量化
 
 ```text
-权重 FP8/INT4 → 每步读取字节下降 → ITL 近似线性下降
-KV FP8 → 同上，且释放显存提高并发上限
-代价：精度验收（第 6 章）；kernel 覆盖需确认（第 2.9 篇）
+权重 INT4/FP8 → 每步读取字节下降 → batch 低于转折 batch 时 ITL 下降，越过后收益递减
+KV FP8 → 主要省显存、提高并发上限；当前不融合反量化时，同一 batch 的单步 ITL 收益有限
+代价：精度验收（第 6 章）；kernel 覆盖需确认（第 2.9 篇）；FP8-KV 与 FP8-注意力是两回事，见 [Kernel 深挖 2.5](/part2/kernel-deep-dive)
 ```
 
 ## 5. 杠杆四：投机解码
@@ -73,7 +73,7 @@ decode 池专用带宽型硬件、不被 prefill 干扰、独立扩缩——大�
 6) 硬件降频/ECC → DCGM 指标
 ```
 
-第 2 条是 ITL P99 最常见的原因，而且可以事先算出来：预算是 T 时，P99 ITL 的上界就是 `t(T)`。**在加任何"decode 优化"之前，先确认 ITL 的毛刺不是 prefill 造成的**——否则优化对象从一开始就错了。
+第 2 条是 ITL P99 最常见的原因，而且可以事先算出来：预算是 T 时，P99 ITL 的上界就是 `t(T)`。**在加任何"decode 优化"之前，先确认 ITL 的毛刺不是 prefill 造成的**——否则优化对象从一开始就错了。若毛刺来自预算，先用[调度器深挖](/part2/scheduler-deep-dive)的第二式反查 T 是否超 SLO，再调 budget，而不是换 kernel。
 
 ## 8. 实测方法
 
@@ -87,7 +87,7 @@ vllm bench serve --model <m> --dataset-name random \
 
 ```text
 报告口径：ITL 分位数（不看均值）；同时报 goodput（SLO 约束吞吐）
-物理下限对照：权重字节/带宽 = 理论最快 ITL，实测差距即优化空间
+物理下限对照：（权重字节 + KV 字节）/ 有效带宽 = 理论最快 ITL，实测差距即优化空间
 ```
 
 ## 9. 常见失败模式
@@ -99,6 +99,19 @@ vllm bench serve --model <m> --dataset-name random \
 | 量化后 ITL 没降 | kernel 未走低精度路径 | 确认 backend 与覆盖 |
 | 投机解码开了更慢 | α 低 / batch 已饱和 | 测 α 后关闭（第 1.10 篇） |
 | ITL 周期性毛刺 | 抢占/回收/日志 | 查抢占率与后台任务 |
+
+## 边界与失效条件
+
+五条杠杆都建立在"decode 每步读权重 + KV、带宽是分子"这个模型上；模型不成立时，杠杆方向会反过来。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| TP 跨机 | 物理下限只按每卡 1/TP 权重 + KV 计，通信进关键路径后不再是最优下界 | TP 是否在 NVLink 域内 |
+| batch 越过脊线 | decode 转 compute-bound，量化与减字节的收益不再近似线性 | `n*` 与当前 batch |
+| 投机解码 α 低或 batch 已饱和 | 验证步数收益为负，还白占显存 | 实测 α 与 goodput |
+| PD 分离无 RDMA | KV 传输不可隐藏，decode 池被传输抖动污染 | `ib_write_bw` 与 KV 传输占比 |
+| split-KV 用在大 batch | 收益只在低于转折 batch 时成立，batch 抬起来后归零 | 转折 batch 与实测 batch |
+| 毛刺来自 prefill/回收 | 优化 decode kernel 动不到根因，ITL P99 仍被 `t(预算)` 钉住 | 抢占率与含 prefill 的步占比 |
 
 ## 10. 检查清单
 

@@ -37,7 +37,23 @@ sidebar_position: 1.16
 | 小（32k） | LM Head 小、采样快 | 同文本 token 数多，长上下文更早触顶 |
 | 大（128k–256k） | 压缩率高（中文/代码尤甚）、长文本更省 | 权重/显存/采样成本上升 |
 
-工程含义：**跨模型比较 TTFT 必须换算成同 token 数**——词表不同，"同一句话"的 prefill 成本没有可比性。
+工程含义：**跨模型比较 TTFT 必须换算成同 token 数**——词表不同，"同一句话"的 prefill 成本没有可比性。归一口径：`TTFT_per_token = TTFT / prompt_tokens`，跨词表比较用 token/s 而不是字符/s；网关 tokenize 吞吐按语言分桶记录，避免多语言分布掩盖瓶颈。
+
+把这项权衡写成账：词表翻倍，LM Head 的读取量线性上涨，而同一语料的 token 数只按压缩率下降，两者不是同一量级的变化。
+
+```python
+def vocab_cost(V, d_model=4096, bpe=2, chars=1_000_000, cpt=4.0):
+    """V：词表大小；d_model：隐层维度；bpe：每参数字节（FP16=2）；
+    chars：语料字符数；cpt：压缩率（字符/token，示例值，须按你的语料实测替换）。
+    返回：LM Head 权重字节数（未做权重共享时）与该语料切出的 token 数。"""
+    return V * d_model * bpe, chars / cpt
+
+for V, cpt in ((32000, 3.2), (128000, 4.0), (256000, 4.2)):
+    head_bytes, tokens = vocab_cost(V, cpt=cpt)
+    print(f"V={V:>6}: LM Head {head_bytes/2**20:6.0f} MiB | 1M 字符 → {tokens:>8,.0f} token")
+```
+
+应看到 LM Head 从 250 MiB 涨到 2000 MiB，而 token 数只从约 31.3 万降到约 23.8 万：词表放大 8 倍，换来的 prefill 缩减不到四分之一。若 token 数没有同步下降，先查压缩率是否用了同一语料的实测值，而不是词表厂商的标称值。
 
 ## 3. Chat Template 渲染
 
@@ -86,6 +102,20 @@ chat 模板的结束标记：决定了"模型认为自己说完了"的边界
 □ tokenize 吞吐纳入网关容量规划（字符/秒）
 □ 多语言流量的 ISL 分布监控
 ```
+
+## 8. 验证手段
+
+```bash
+# 自检：变量放在模板头部时，共同前缀在第几个字符分叉——前缀缓存失效的直接证据
+python3 - <<'PY'
+a = "You are a helpful assistant. Session 2026-10-29T10:00 user: 你好"
+b = "You are a helpful assistant. Session 2026-10-29T10:01 user: 你好"
+i = next(k for k in range(min(len(a), len(b))) if a[k] != b[k])
+print(f"共同前缀 {i}/{len(a)} 字符 = {i/len(a):.0%}，此后每个 token 都可能分叉")
+PY
+```
+
+应看到共同前缀约占 84%——时间戳在开头，把后面全部内容变成不可复用。把变量（时间、请求 ID、会话序号）移到模板尾部后，这个比例应升到 95% 以上；若仍是低值，先查网关是否在渲染后拼接了额外前缀。
 
 ## 小结
 

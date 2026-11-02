@@ -11,6 +11,26 @@ sidebar_position: 4.1
 - **定位**：三大主力引擎的设计哲学、边界与适用场景，扩散模型引擎这一新分支，以及二线引擎的生态位。
 - **前置知识**：第 8 章。
 - **产出**：能按工作负载特征选择引擎，并读懂其调度设计差异。
+- **开源清单**：各项目的定位与选型见[附录 C · 开源项目清单](/appendix/opensource-list)。
+
+## 结论先行（TL;DR）
+
+读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
+
+1. **默认 vLLM；换引擎要先在四个维度上打分** —— 各打 1–5 分、goodput × 2，覆盖风险与切换成本都入账。
+2. **前缀重叠重的负载（agent、多轮、few-shot、RL rollout）优先 SGLang** —— RadixAttention 加 lpm 调度是它的设计中心。
+3. **全 NVIDIA 栈追极致性能、MoE 大规模 EP 选 TensorRT-LLM** —— 代价是模型覆盖月级、学习曲线更陡。
+4. **扩散生成走 dInfer，不能与 AR 引擎直接比数字** —— 指标口径不同，公开对比各自换引擎就说明了这点。
+5. **混合线性注意力模型优先 vLLM** —— 混合 KV 管理器让两类占用共享物理显存；须验证 CPU launch 开销。
+6. **打分接近时选团队更熟的那个** —— 引擎能力差距约 10–30%，熟练度决定能不能半夜排查。
+
+| 决策 | 默认选择 | 什么时候反过来 |
+|---|---|---|
+| 默认引擎 | vLLM（模型与硬件覆盖最广、天级适配） | 前缀重叠极重的负载换 SGLang；全 NVIDIA 追极限、MoE 大规模 EP 换 TensorRT-LLM |
+| 上线前的验证项 | 启动日志的 KV cache size 与最大并发数同量级 | 某引擎缺 TTFT/ITL/命中率端点 → 先补口径再进对比 |
+| 换引擎的门槛 | 四维打分卡，goodput × 2 | 总分差在 10–30% 内 → 按团队熟练度裁决，不换 |
+
+**本章深挖**：选型之后的落地 · [案例 · vLLM 与 SGLang 生产故障库](/part4/community-cases-vllm)、[实战 · 端到端性能调优手册](/part4/performance-playbook)。
 
 ## 核心内容
 
@@ -46,12 +66,19 @@ sidebar_position: 4.1
 
 | 引擎 | 生态位 |
 |---|---|
-| TGI | Hugging Face 生态、Inference Endpoints 后端 |
+| TGI | Hugging Face 生态、Inference Endpoints 后端（已进入维护模式，见[2026 前沿追踪](/part4/trends-2026)） |
 | MLC-LLM | 编译式部署、多平台（含消费级 GPU） |
 | llama.cpp | CPU/端侧、GGUF 量化生态 |
 | DeepSpeed-Inference | 研究向、与 DeepSpeed 训练协同 |
 | LMDeploy | InternLM 生态、TurboMind + PyTorch 双引擎、W4A16/KV int8 |
 | LightLLM | Token Attention、多进程模块化（读码样本） |
+| **Xinference** | 异构硬件统一服务面（CPU / GPU / 国产卡 / 边缘设备）+ 模型仓库 + 进程隔离；适合"一套 API 覆盖多种卡"的私有化交付 |
+| **FastLLM / FastChat** | 以训练-推理一体与自研算子（尤其图像扩散加速）见长；适合研究对照与特定模型族的性能探索 |
+| **OpenLLM** | 社区版大模型服务平台，模型管理与 API 服务能力完整，但优化深度与迭代速度落后主流引擎 |
+| **KTransformers** | CPU + GPU 异构推理（把 FFN 放 CPU、注意力留 GPU），面向超大 MoE 的低显存部署；性能上限受 PCIe 与 CPU 算力约束 |
+| **DeepSpeed-MII** | 微软系高性能服务栈（张量并行 + 定制 kernel）；维护活跃度与社区规模已不及主流引擎 |
+
+> **本手册的覆盖边界**：上表是**生态位索引**，不是逐个引擎的深挖——深挖只覆盖 vLLM / SGLang / TensorRT-LLM / dInfer 四家（见 §18.1–§18.4）。选择表中未出现的引擎，不代表它不可用，而是说明它的定位不落在本手册要回答的问题（性能上限、PD 分离、结构化输出、并行策略）。对表中任意一款，决策依据与 vLLM/SGLang 同构：**用自己的流量压 goodput，别用公开榜单替代**。
 
 其中两个值得单独说明（在国内私有化与国际开源社区都有实际用户）：
 
@@ -163,6 +190,14 @@ python -m sglang.launch_server \
 ## 源码走读建议
 
 对比三者的 scheduler 主循环：vLLM V1 的"统一 token 预算"、SGLang 的"最长前缀优先"、TensorRT-LLM 的"in-flight batching + 编译期批大小推断"——同一个 continuous batching 思想的三种工程表达。再对比 dInfer 的步级调度：**它把"调度单位"从 token 换成了去噪步**，这是范式差异在代码结构上的直接体现。
+
+## 边界与不适用
+
+| 情形 | 为什么本章选型结论不成立 | 改去哪 |
+|---|---|---|
+| 锁定单一云厂商托管 | 自建引擎对比假设可自选，锁云后只能用云产品 | 以云文档为准，不套本章矩阵 |
+| 非 AR 模型（扩散/状态模型） | 对比假设自回归，dLLM 与混合架构走专用引擎 | 见扩散模型与混合注意力篇 |
+| 极小规模 PoC | 四维打分是生产假设，PoC 期直接用默认 vLLM | 跑通后再回来打分 |
 
 ## 小结
 

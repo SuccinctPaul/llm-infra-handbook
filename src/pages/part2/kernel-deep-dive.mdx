@@ -347,6 +347,31 @@ MoE 层的关键不是矩阵乘本身，而是**路由带来的不规则性**：
 | [实验 14 · FlashAttention 与 FlashDecoding](/labs/flash-attention-lab) | 1× Ampere+ | prefill 4k ≤ 1.2× SDPA；batch=1 split-KV ≥ 1.5× | §2 |
 | [实验 15 · Nsight 定位与优化](/labs/nsight-profiling-lab) | 1× NVIDIA GPU | 瓶颈分类 + 2 个指标佐证；ITL ≥ 20% 或吞吐 ≥ 15% | §7 |
 
+## 边界与失效条件
+
+第 2 节的代际对比与 `exp 时间 / GEMM 时间` 是趋势工具；下列条件下，比值与结论都不成立。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 换架构或降频 | 比值按 SFU=16 exp/cycle/SM 与 Tensor Core 标称值估算，SFU 吞吐和频率随架构变化 | 用目标卡实测 SFU 与 TC 吞吐重算 |
+| 短序列或小 head 数 | 论文吞吐与利用率是特定 shape 口径，FA4 收益要到 4k 以上才明显 | 用目标 ISL 与 head_dim 重测 |
+| head_dim ≥ 128 且带因果掩码 | 论文口径下 FP8 注意力落后 BF16，而推理的 prefill 永远带因果掩码 | 先跑 BF16 基线再试 FP8 |
+| decode 低于转折 batch | 带宽受限，FA 代数升级不改变每步要读的字节 | 先算 `AI = B ×(h_q/h_kv)` 与转折 batch |
+| 动态 shape + CUDA graph | graph 反复重捕获，固定形状与融合的收益消失 | 看重捕获次数与 `--enforce-eager` 对比 |
+| block_size 非 128 倍数 | Blackwell 上 head_dim=256 的 FA4 要求 KV block = 128，否则直接失格 | 查引擎实际选中的 attention 后端 |
+
+验证自己是不是落在失效区用下面两条（在实验 13/14 的脚本上跑，不要把整段服务塞给 profiler）：
+
+```bash
+# 1) 单 kernel 瓶颈类型：Tensor Core 忙还是 SFU 忙（<脚本> 取实验 13/14 的对应脚本）
+ncu --section SpeedOfLight --section MemoryWorkloadAnalysis -c 1 python <脚本>.py
+
+# 2) 时间线：确认 kernel 时间没有被 launch / 通信 gap 污染
+nsys profile -t cuda,nvtx -o kernel_trace python <脚本>.py
+```
+
+应看到：`SpeedOfLight` 里 Compute 与 Memory 的占比能对上第 7 节的 roofline 判断；SFU 利用率高而 Tensor Core 空闲，才轮到 FA4 的 exp 路径。不符合先查：kernel 是否真的走了 FA 后端、`block_size` 与 head_dim 是否满足 tile 约束（以官方文档为准）。
+
 ## 小结
 
 Kernel 优化的信条是：**先确认瓶颈类型，再动刀**。推理侧大多数收益来自"减少 HBM 访问"（融合、分页、复用）；但注意力 kernel 走到 FA3/FA4 这一层时，瓶颈已经从 HBM 移到了**非 GEMM 单元**（SFU 的 exp、共享内存带宽），此时降低的就不是访存而是"把 softmax 藏起来"。判断自己在哪一层：看 `exp 时间 / GEMM 时间` 这个比值——远小于 1 是访存问题，接近 1 就已经是 softmax 问题了。

@@ -94,6 +94,36 @@ L0 VRAM（引擎） ↔ L1 Host DRAM ↔ L2 SSD ↔ L3 Redis/对象存储
 | EPD | encoder 池 + 缓存一致性 | encoder 缓存失效 |
 | KV 分层 | 存储 + 检索带宽 | 存储不可用（可降级） |
 
+### 4.1 显存账复算
+
+拓扑表里的"35 GB/卡 + KV 池"不是拍脑袋的，给定模型规格就能重算：
+
+```python
+# 70B Dense、FP16 权重、GQA（8 个 KV 头、head_dim=128）、FP16 KV、80 GB 卡
+P, w_bytes = 70e9, 2            # 参数量、每参数字节
+L, h_kv, d = 80, 8, 128         # 层数、KV 头数、每头维度
+kv_per_token = 2 * L * h_kv * d * w_bytes / 1e9   # GB/token，2 = K 与 V
+
+def account(mem_gb, tp, pp=1, reserve_gb=5):
+    w_per_gpu = P * w_bytes / 1e9 / (tp * pp)     # 权重按 TP×PP 切分
+    kv_pool   = mem_gb - w_per_gpu - reserve_gb   # reserve = 激活 + 框架 + 碎片
+    return w_per_gpu, kv_pool, kv_pool / kv_per_token
+
+for tp in (4, 8):
+    w, pool, tokens = account(80, tp)
+    print(f"TP={tp}: 权重 {w:5.1f} GB/卡, KV 池 {pool:5.1f} GB/卡, 容量 {tokens / 1e3:6.1f}k token")
+
+# PP 的气泡：m 个微批时，填充与排空占 (PP-1)/(m+PP-1)
+pp, m = 4, 32
+print(f"PP={pp}, 微批={m}: 气泡占比 {(pp - 1) / (m + pp - 1) * 100:.1f}%")
+
+# 期望：TP=4 时 35 GB/权重、40 GB KV 池、约 122k token —— 与 2.1 节一致
+```
+
+**口径**：以上是按模型规格的算术复算（FP16 权重、FP16 KV、预留 5 GB），不是本书实测值；只用于拓扑选型的量级判断。与引擎启动日志的 KV 池容量对账时，相差 15% 以内视为一致——这个 15% 是经验容差带，不是精度承诺。
+
+`reserve_gb` 必须来自 profiling：长 prompt 与多模态输入会显著抬高激活峰值，照抄 5 GB 会低估。
+
 ## 5. 组合的兼容性约束
 
 ```text
@@ -116,6 +146,31 @@ L0 VRAM（引擎） ↔ L1 Host DRAM ↔ L2 SSD ↔ L3 Redis/对象存储
 ```
 
 原则：**每一步都由可观测的瓶颈触发，而非架构野心**（第 4.8 篇调优手册的顺序）。
+
+## 边界与失效条件
+
+图集的每一行都是一个"给定规格与流量"的解，规格或流量变了就不再是解。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 模型单卡放得下 | 多卡拓扑的通信与故障域是纯开销，TP/PP/EP 一行都不适用 | 权重 + KV 是否装得进单卡 |
+| 小流量、低并发 | DP-Attention 有 batch 下限，请求数少于 DP 度时 rank 空转，不如小 TP | 在途请求数与 DP 度 |
+| 没有 RDMA、KV 传输不可隐藏 | PD 分离退化成两倍运维成本，隔离收益补不回传输抖动 | `ib_write_bw` 与 KV 传输占比 |
+| EP 度压到每卡 1–2 个专家 | 重排失去腾挪空间、冗余成为结构件，拓扑题变成 MoE 负载题 | 每卡槽位数与 ρ_floor |
+| P99 ISL 远超 32k | TP=8 的 prefill 算力下界仍不可达，图集里的 TP 行不构成答案，必须叠 CP | TTFT 下界与 ISL 分桶 |
+| 多模态占比很低 | EPD 的 encoder 池利用率不足，隔离反而降低整体 goodput | encoder 池利用率与队列等待 |
+
+验证走一遍资源账再定拓扑：
+
+```bash
+# 1) 卡上真实可用显存（标称 80 GB 不等于可用 80 GB）
+nvidia-smi --query-gpu=memory.total,memory.used --format=csv
+
+# 2) 引擎启动日志里的 KV 池容量，与脚本算出的容量列对账
+#    vLLM 会打印 "GPU KV cache size: <tokens> tokens"（字段名以官方文档为准）
+```
+
+应看到脚本容量与引擎日志相差在 15% 以内。不符合先查：`reserve_gb` 是否按 profiling 取值、是否开了 KV 量化、是否被 CUDA graph 与通信缓冲吃掉一截。
 
 ## 7. 检查清单
 

@@ -8,6 +8,18 @@ sidebar_position: 9.4
 
 > 参数随版本演进，**以官方文档为准**；本篇按"决策意图"组织，而非按字母序——先想清楚要解决什么，再查参数。
 
+## 0. 怎么用这一页
+
+三个入口，按你手上的问题选：
+
+| 你的问题 | 去哪里 |
+|---|---|
+| "我要提高并发 / 降低 TTFT / 稳住 ITL" | 第 2、3 节，按指标找参数 |
+| "线上出现 OOM / 抢占 / 命中率掉" | 第 9 节「参数 → 症状」反查表 |
+| "这个参数在这个版本还叫什么" | 第 10 节版本敏感声明 |
+
+每一行只回答"调大/调小会怎样"，具体取值的推导在第 4 章与 [调优手册](/part4/performance-playbook)，本篇不重复。
+
 ## 1. 显存与容量
 
 | 参数 | 引擎 | 作用 | 调大/调小的后果 |
@@ -16,9 +28,12 @@ sidebar_position: 9.4
 | `--mem-fraction-static` | SGLang | 权重 + KV 池占比 | 同上 |
 | `--max-model-len` | vLLM | 上下文上限 | 大：单请求 KV 峰值↑ |
 | `--max-num-seqs` | vLLM | 最大并发序列 | 大：并发↑、抢占风险↑ |
+| `--max-running-requests` | SGLang | 同上（SGLang 侧） | 同上 |
 | `--kv-cache-dtype` | vLLM | KV 精度（fp8 等） | fp8：KV 减半、需精度验收；**默认 scale 全为 1.0，不等于校准过** |
 | `--calculate-kv-scales` | vLLM | 预热期在线估 KV 的 scale | 与 `fp8` 搭配；per-head 粒度需走 llm-compressor 校准（见第 6 章 6.5） |
 | `--max-total-tokens` | SGLang | KV 池 token 总量 | 直接决定并发上限 |
+
+> 经验判据：`utilization × 显存 − 权重 − 激活峰值 − NCCL 缓冲` 才是可用 KV 池。把 utilization 顶到 1.0 时，最先崩的是大 batch 的激活峰值，不是 KV。
 
 ## 2. 批处理与调度
 
@@ -29,49 +44,100 @@ sidebar_position: 9.4
 | `--enable-chunked-prefill` | vLLM | 分块开关（V1 默认开） | 关闭：长 prompt 独占 step |
 | `--schedule-policy` | SGLang | `lpm`（最长前缀优先）/ `fcfs` | lpm：命中率↑、饥饿风险 |
 | `--schedule-conservativeness` | SGLang | 调度保守度 | 影响批处理激进程度 |
+| `--enable-dp-attention` | SGLang | DP 注意力（KV 按请求切分） | 开：KV 不重复；需要足够请求数才划算 |
+| `--speculative-algorithm` | SGLang | 投机解码算法入口 | 与草稿模型配套，见第 4 章 |
 
 > 前两行不是凭经验试的：**`ITL P99 ≈ t(预算)`**，反解即得 `预算 ≤ SLO·F_eff/(2·P_active)`；而真正给 prefill 的额度是 `预算 − 在途 decode 数`。推导与实算见 [Prefill 优化专题](/part2/prefill-optimization) 4.3 节。
 
+调度的关键不是"哪个参数更优"，而是**预算 × 并发 × SLO 三者的约束三角**：加并发必然抬高单步耗时，抬预算必然抬高 ITL。三个量里只能按住两个。
+
 ## 3. 缓存
 
-| 参数 | 引擎 | 作用 |
-|---|---|---|
-| prefix caching | vLLM | V1 默认开启（无需配置） |
-| `--enable-hierarchical-cache` | SGLang | 淘汰 KV 溢写主机内存 |
-| `--page-size` / `--block-size` | SGLang / vLLM | KV 页大小（小：命中率高、开销大） |
-| `--kv-transfer-config` | vLLM | KV connector 配置（LMCache/Mooncake/NIXL） |
+| 参数 | 引擎 | 作用 | 备注 |
+|---|---|---|---|
+| prefix caching | vLLM | V1 默认开启（无需配置） | 老版本用 `--enable-prefix-caching` |
+| `--enable-hierarchical-cache` | SGLang | 淘汰 KV 溢写主机内存 | 需要足够的 host DRAM 与 PCIe 带宽 |
+| `--hicache-ratio` / `--hicache-size` | SGLang | 分层缓存占比 / 绝对容量 | 二选一，语义不同（以官方文档为准） |
+| `--page-size` / `--block-size` | SGLang / vLLM | KV 页大小（小：命中率高、开销大） | 长上下文与高并发场景影响明显 |
+| `--kv-transfer-config` | vLLM | KV connector 配置（LMCache/Mooncake/NIXL） | PD 分离与跨实例复用的入口 |
+
+缓存类参数的收益高度依赖**前缀重叠度**：多轮对话与固定系统提示命中率高，一次性长文档问答命中率接近 0。开缓存前先量命中率，再调页大小。
 
 ## 4. 并行
 
-| 参数 | 引擎 | 作用 |
+| 参数 | 引擎 | 作用 | 约束 |
+|---|---|---|---|
+| `--tensor-parallel-size` | vLLM | TP 度 | 应在 NVLink 域内；跨机 TP 延迟不可接受 |
+| `--pipeline-parallel-size` | vLLM | PP 度（跨机） | `TP × PP = 总卡数`，单请求延迟 ×PP |
+| `--data-parallel-size` | vLLM | DP 副本数 | 与 TP 组合决定显存冗余系数 |
+| `--enable-expert-parallel` | vLLM | MoE 专家并行 | 小 batch 下 all-to-all 可能反超收益 |
+| `--tp-size` / `--ep-size` | SGLang | TP / EP 度 | EP 度越大大规模 MoE 越省显存 |
+| `--moe-a2a-backend` / `--deepep-mode` | SGLang | all-to-all 后端与模式（normal/low_latency） | low_latency 适合 decode，normal 适合大 batch |
+| `--context-parallel-size` | vLLM | 上下文并行 | 超长序列 prefill 才需要 |
+
+**常见误配**：把 TP 开到跨机，延迟与通信开销吞掉全部收益；或在小模型上用 EP，通信量比省下的显存更贵。并行策略的推导见第 9 章 9.1 与 9.4。
+
+## 5. 量化、投机与结构化输出
+
+| 参数 | 作用 | 备注 |
 |---|---|---|
-| `--tensor-parallel-size` | vLLM | TP 度（应在 NVLink 域内） |
-| `--pipeline-parallel-size` | vLLM | PP 度（跨机）；`TP × PP = 总卡数`，单请求延迟 ×PP |
-| `--enable-expert-parallel` | vLLM | MoE 专家并行 |
-| `--tp-size` / `--ep` | SGLang | 同上 |
-| `--moe-a2a-backend` / `--deepep-mode` | SGLang | all-to-all 后端与模式（normal/low_latency） |
-| `--context-parallel-size` | vLLM | 上下文并行 |
+| `--quantization` | 推理量化方法（awq/gptq/fp8/nvfp4，以支持列表为准） | 与权重格式必须匹配，否则启动即报错 |
+| `--dtype` | 计算精度（auto/bfloat16/float16） | auto 取模型 config；老卡无 BF16 时需显式指定 |
+| `--speculative-config` | 投机解码配置（方法、草稿 token 数） | 高 batch 下可能负收益，需按 goodput 验收 |
+| `--structured-outputs-config` / `--grammar-backend` | 结构化输出后端 | JSON Schema / regex / EBNF 的编译开销在首 token |
+| `--compilation-config` | 编译与 CUDA Graph 相关配置 | 抓图尺寸影响小 batch 延迟与大 batch 显存 |
 
-## 5. 量化与采样
+量化验收的红线：**同一批 golden set 上，量化前后任务指标不出现显著回退**；只对比困惑度不足以下结论（见第 6 章 6.6）。
 
-| 参数 | 作用 |
-|---|---|
-| `--quantization` | 推理量化方法（awq/gptq/fp8/nvfp4，以支持列表为准） |
-| `--dtype` | 计算精度（auto/bfloat16/float16） |
-| `--speculative-config` | 投机解码配置（方法、草稿 token 数） |
-| `--structured-outputs-config` / `--grammar-backend` | 结构化输出后端 |
+## 6. 模型品类与适配器
 
-## 6. 运维与启动
+| 参数 | 引擎 | 作用 | 备注 |
+|---|---|---|---|
+| `--enable-lora` | vLLM | 开启多 LoRA 服务 | 需配合 `--max-loras`、`--max-lora-rank` |
+| `--lora-modules` | vLLM | 注册适配器（名称与路径） | 名称即对外模型名，路由与计量按它计 |
+| `--limit-mm-per-prompt` | vLLM | 单请求多模态输入数量上限 | 防显存被图像 token 打爆 |
+| `--served-model-name` | 两者 | 对外模型名 | 路由与缓存键的基础，改名会打断缓存命中 |
 
-| 参数 | 作用 |
-|---|---|
-| `--served-model-name` | 对外模型名（路由与缓存键的基础） |
-| `--enable-prefix-caching` | 老版本显式开启（V1 默认） |
-| `--enforce-eager` | 禁用 CUDA Graph（调试/对比用） |
-| `--disable-log-requests` | 关闭请求日志（隐私/性能） |
-| `--api-key` / 网关鉴权 | 鉴权配置 |
+适配器类参数的核心风险不是性能，而是**计量口径**：多 LoRA 共享底座时，按 adapter 分别计量还是按底座合并计量，决定账单能不能对得上（见第 17 章）。
 
-## 7. 常见误区
+## 7. 鉴权、可观测与运维
+
+| 参数 | 作用 | 备注 |
+|---|---|---|
+| `--api-key` | 引擎级鉴权 | 生产应由网关注入身份，引擎侧仅作兜底 |
+| `--disable-log-requests` | 关闭请求级日志 | 隐私合规场景常用；排障时需要临时打开 |
+| `--enforce-eager` | 禁用 CUDA Graph | 调试与对比用，生产开启会掉性能 |
+| `--enable-sleep-mode` | 显存休眠（弹性场景） | 唤醒延迟与状态恢复需实测 |
+| `--chat-template` / `--tool-call-parser` | 对话模板与工具调用解析 | 模板与模型训练格式不匹配会显著降质 |
+
+## 8. 参数决策流程
+
+```text
+1) 先定 SLO（TTFT/ITL/并发）→ 2) 按第 4.8 篇调优手册从 P0 开始
+3) 每次只改一个参数，按 goodput 回归（附录 D 的门禁表）
+4) 记录生效配置（含引擎版本）进 ADR——参数是部署契约的一部分
+```
+
+应看到：每次实验都留下"改动、口径、前后 goodput、判定"四列记录；连改三个参数后无法归因，等于没做实验。
+
+若不符合：goodput 前后波动小于噪声带却下了结论 → 样本量不足，回到附录 D 的 5000 条与三次取中位数。
+
+## 9. 参数 → 症状反查表
+
+| 症状 | 先查 | 再查 |
+|---|---|---|
+| 启动即 OOM | `--gpu-memory-utilization`、`--max-model-len` | 权重精度与 TP 配置是否匹配 |
+| 运行中 OOM（大 batch 才崩） | 激活峰值、CUDA Graph 抓图尺寸 | NCCL 缓冲与 host 侧 pin memory |
+| 抢占率持续大于 0 | KV 池总量、并发上限 | 上下文长度分布是否长尾 |
+| TTFT P99 飙升 | 排队深度、`--max-num-batched-tokens` 被 decode 挤占 | 前缀缓存命中率 |
+| ITL 抖动 | 单步预算、批组成 | 抢占与换入换出 |
+| 缓存命中率低 | 路由是否按前缀亲和 | 页大小、前缀污染 |
+| 吞吐远低于同卡公开数据 | TP 是否跨机、`--enforce-eager` 是否开着 | 量化后端与 kernel 是否真的生效 |
+| 输出质量下降 | 量化方法与校准集 | 对话模板 / 工具调用解析 |
+
+反查表的用法是**先证伪再调参**：症状对应的第一列如果解释不了现象，不要继续调第二列，先补观测。
+
+## 10. 常见误区
 
 | 误区 | 事实 |
 |---|---|
@@ -81,16 +147,9 @@ sidebar_position: 9.4
 | "缓存开着总没坏处" | 前缀污染 + 权重更新未 flush 会造成错误/劣化 |
 | "EP 越大越快" | 小 batch 下通信主导，反而更慢（相变） |
 | "关掉 chunked prefill 延迟更低" | TTFT 可能降，但 ITL 抖动与吞吐恶化 |
+| "参数抄生产配置就对了" | 负载画像不同，同一配置的 goodput 可差数倍 |
 
-## 8. 参数决策流程
-
-```text
-1) 先定 SLO（TTFT/ITL/并发）→ 2) 按第 4.8 篇调优手册从 P0 开始
-3) 每次只改一个参数，按 goodput 回归（第 4.11 篇实验方法）
-4) 记录生效配置（含引擎版本）进 ADR——参数是部署契约的一部分
-```
-
-## 9. 版本敏感声明
+## 11. 版本敏感声明
 
 ```text
 本篇参数基于 2026 年主流版本（vLLM V1 系、SGLang v0.5.x）整理；
@@ -98,6 +157,9 @@ V0→V1 的迁移中部分参数已移除或改名（如 swap 相关）；
 每次引擎升级前对照官方 release notes 核对参数变更。
 ```
 
+参数名的稳定性低于语义：同名参数在不同版本可能改变默认值与作用范围。因此**部署契约里要记版本，而不只记参数值**。
+
 ## 参考资料
 
 - [vLLM 参数文档](https://docs.vllm.ai/en/latest/configuration/)｜[SGLang 参数文档](https://docs.sglang.ai/)
+- [vLLM 优化与调优文档](https://docs.vllm.ai/en/latest/configuration/optimization.html)｜[SGLang 超参数调优](https://docs.sglang.ai/advanced_features/hyperparameter_tuning.html)

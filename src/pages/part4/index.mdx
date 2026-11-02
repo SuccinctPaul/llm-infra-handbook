@@ -54,6 +54,24 @@ sidebar_position: 4.0
 | 专题 · LMCache 降本工程与生产红线 | [/part4/lmcache-cost-engineering](/part4/lmcache-cost-engineering) |
 | 专题 · 多模型异构部署 | [/part4/multi-model-heterogeneous-deploy](/part4/multi-model-heterogeneous-deploy) |
 
+### 与第五部分的分工：这里给方法，那里给施工
+
+上面九篇与[第五部分](/part5)的 5.1–5.11 主题重叠，但**不是两套内容**，是同一批主题的两个视角：第四部分回答「选哪个、为什么这么选」（可移植、给方法论与选型表），第五部分回答「怎么装、怎么验」（给机柜落图、命令、清单、验收标准）。
+
+| 主题 | 第四部分（方法 · 选型 · 可移植） | 第五部分（施工 · 验收 · 可运行） |
+|---|---|---|
+| 机房架构 | [自建机房高性能计算架构](/part4/datacenter-architecture)：网络平面、供电液冷、能力卡评估 | [5.1 机房与异构机器架构](/part5/architecture)：机柜落图、上电顺序、亲和域标注 |
+| 资源管理 | [GPU 集群资源管理与调度](/part4/gpu-resource-management)：调度器选型、隔离边界、故障证据 | [5.2 资源管理](/part5/resource-management)：三级配额、拓扑感知配置 |
+| 引擎部署 | [vLLM 单卡与多卡生产部署](/part4/vllm-production-deploy)：版本选型、多卡联调、滚动升级 | [5.3 vLLM 部署与调试](/part5/vllm-deploy-debug)：可执行命令、故障模式表 |
+| 可观测 | [推理可观测平台建设](/part4/observability-platform)：四层信号、PromQL、值班看板 | [5.4 可观测平台](/part5/observability)：采集组件与看板的落地配置 |
+| 压测 | [性能压测平台与方法](/part4/load-testing-platform)：负载模型、工具选型、goodput 报告 | [5.5 性能测试平台](/part5/benchmark-platform)：回归门禁与容量模型闭环 |
+| 高可用 | [高可用、容灾与多活设计](/part4/ha-dr-multiactive)：故障分级、跨 AZ 多活、混沌验证 | [5.6 高可用与容灾](/part5/ha-dr)：RTO/RPO 落地、限流降级配置 |
+| 网关 | [AI 网关选型与生产实践](/part4/ai-gateway-selection)：选型表、六大能力、SSE 陷阱 | [5.7 AI 网关](/part5/ai-gateway)：配置与上线检查 |
+| 成本 | [LMCache 降本工程与生产红线](/part4/lmcache-cost-engineering)：盈亏平衡点、九条红线 | [5.8 LMCache 与成本工程](/part5/lmcache-cost)：三级缓存部署与 salt 验收 |
+| 多模型 | [多模型异构部署](/part4/multi-model-heterogeneous-deploy)：模型-池映射、版本隔离、拼盘容量 | [5.11 多模型异构部署](/part5/multi-model)：注册、灰度与退役流程 |
+
+只做技术选型、或要在商业云上落地，读第四部分就够；要在自有机器上从零建到能接生产流量，按第五部分 5.1 → 5.11 的顺序施工，遇到「为什么这么选」再回查这里。
+
 ### 社区故障库（证据层）
 
 | 篇目 | 链接 |

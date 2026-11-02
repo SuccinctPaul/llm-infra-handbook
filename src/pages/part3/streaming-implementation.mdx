@@ -129,6 +129,35 @@ usage 在最后一个 chunk 返回（需 stream_options.include_usage）
 □ 压测包含流式消费与中断场景
 ```
 
+## 9. 现场验证与对账
+
+```bash
+# ① 首字节 vs 总时长：TTFB 应远小于 total，两者接近说明响应被整体缓冲
+curl -sN -o /dev/null -w 'ttfb=%{time_starttransfer}s total=%{time_total}s\n' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m","stream":true,"max_tokens":300}' http://gateway:8000/v1/chat/completions
+
+# ② 生成期间连接应为 ESTAB，且 Recv-Q 不持续增长（持续增长 = 客户端不消费）
+ss -tn state established '( sport = :8000 )' | head -5
+
+# ③ 心跳：生成持续够久时，半分钟内应出现一条注释行
+timeout 30 curl -sN -H 'Content-Type: application/json' \
+  -d '{"model":"m","stream":true,"max_tokens":2000}' \
+  http://gateway:8000/v1/chat/completions | grep -m1 ': ping'
+```
+
+应看到：`ttfb` 在几百毫秒量级、`total` 随输出长度增长；连接处于 ESTAB 且 `Recv-Q` 保持在个位数 KB；心跳在 15–30s 间隔内出现。对账口径是「事件流首尾到达时间差 ≈ `total` − `ttfb`」，差值明显偏大即说明中间有缓冲或应用层没有逐 chunk flush。
+
+不符合时按顺序查：`ttfb` 接近 `total` → 代理缓冲与 `X-Accel-Buffering`、框架是否真 flush；`Recv-Q` 单调上涨 → 客户端消费速度与写缓冲上限；心跳缺失 → 心跳定时器与 idle timeout 是否提前清了连接；出现乱码或重复 → 回到第 2 节的增量解码，不要在网络上找原因。
+
+## 边界与不适用
+
+| 情形 | 为什么本章流式实现不成立 | 改去哪 |
+|---|---|---|
+| 非流式批量返回 | SSE 与增量解码是流式假设，批量返回无此复杂度 | 直接返回全量，不做流式 |
+| 网关层做全量缓冲 | 透传假设网关不缓冲，缓冲后首块延迟即 TTFB 失真 | 网关关闭缓冲或改分块透传 |
+| 客户端不支持 SSE | 实现假设客户端可接流，不支持时流式无意义 | 降级为轮询或分段返回 |
+
 ## 小结
 
 流式实现是"最后一公里"工程：它不改变模型能力，却决定用户体验的上限。三个最容易翻车的地方——**代理缓冲、UTF-8 边界、断开传播**——都应成为代码评审的固定检查项。

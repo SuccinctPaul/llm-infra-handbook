@@ -31,6 +31,8 @@ NCCL 自动选择算法（可 NCCL_ALGO 观察/指定）
 - 常见于 DP、序列并行、ZeRO 类切分；
 - 通常由 ring 变体实现，通信量与 all-reduce 同阶。
 
+> 推理侧适用性判断（训练技术能否直接搬到推理）：`ZeRO` / `FSDP` 的核心收益是把优化器状态与梯度分片以省训练显存，推理没有优化器与反向，这套分片在推理侧无对应收益——推理的等价手段是 TP/PP/EP 按权重分片，不是 ZeRO。`序列并行`（Ulysses / DeepSpeed-Ulysses）在推理侧的对应物是[上下文并行](/part2/context-parallelism)：长 prompt 的 prefill 可用 CP 切分，注意力按序列维切分；decode 阶段每步只有 1 个 token，序列并行无收益，不要在 decode 池开 CP。
+
 ### all-to-all（MoE EP 的命门）
 
 ```text
@@ -84,12 +86,24 @@ NUMA：网卡与 GPU 的亲和影响 RDMA 效率（Mooncake 的拓扑感知选�
 
 原则：**默认值优先，只在定位到具体瓶颈后调**；盲目调参常把可用配置改坏。
 
+### 4.1 跨厂商集合通信库对照
+
+NCCL 的算法结论不能直接搬到其他硬件，库名与环境变量先对齐（行为细节以各厂商官方文档为准）：
+
+| 硬件 | 通信库 | 对应关系 | 说明 |
+|---|---|---|---|
+| NVIDIA GPU | NCCL | 本节默认 | `NCCL_ALGO` / `NCCL_PROTO` 调优见上表 |
+| AMD GPU | RCCL | NCCL 的 ROCm 对应实现，接口与环境变量命名对齐 NCCL | MI 系列 serving 需确认 RCCL 版本与引擎的 ROCm 后端矩阵，all-reduce 带宽先用 `all_reduce_perf` 实测，不套用 NVLink 口径 |
+| 昇腾 NPU | HCCL | 昇腾的集合通信库，随 CANN 版本演进 | 跨品牌混布时不要假设 NCCL 与 HCCL 互通，跨品牌集合通信走上层传输抽象（如 NIXL / Mooncake Transfer Engine） |
+
+推理侧的含义：同构域内用原厂商库并限制 TP/EP 在高速域内；跨品牌混布不做跨库集合通信，只做任务级分流（不同卡型跑不同池），见[第 11 章](/part2/heterogeneous-compute)。
+
 ## 5. 通信-计算重叠
 
 ```text
 技术：
   1) 梯度/激活分块：算一块、传一块（ring 天然重叠）
-  2) 双 batch overlap：一批通信、另一批计算（SGLang，batch>64 才有净收益）
+  2) 双 batch overlap：一批通信、另一批计算（经验阈值 batch≥64–128 才有净收益，随 kernel 覆盖度与每步 token 数变化，以实测为准）
   3) 异步 all-to-all + 计算流水（DeepEP）
   4) ping-pong pipeline（MegaScale-Infer 的注意力/FFN 分解）
 判定：overlap 是否生效，看 Nsight 中通信与计算的时间线重叠度
@@ -123,6 +137,19 @@ ib_write_bw -d mlx5_0 -x 3 -F --report_gbits
 | NCCL 超时/挂死 | 网卡/交换机/版本不匹配 | 固定版本矩阵、查 `NCCL_DEBUG` |
 | 双 batch overlap 变慢 | batch < 64–128，无可重叠 | 按 regime 开关 |
 | 带宽利用率低 | 小消息 + 高延迟算法 | 换 tree/低延迟路径 |
+
+## 边界与失效条件
+
+第 1 节的通信量表与第 2 节的 regime 判据，都建立在同构链路与均匀消息两个假设上。
+
+| 失效条件 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 跨机异构链路 | ring 的 2(N−1)/N 只在同构、无拥塞链路成立；NVLink + IB 要用 hierarchical，直接套 ring 会低估机间段 | `nvidia-smi topo -m` 与 IB 拓扑 |
+| 大消息 | tree 的延迟优势只在消息小到 α 主导时成立，大消息的分级带宽不如 ring | 消息大小与所选算法 |
+| 强制 `NCCL_ALGO` | 它是上限约束不是保证；拓扑不支持时会被降级，指定后可能更差 | `NCCL_DEBUG=INFO` 的实际选路 |
+| 专家负载偏斜 | "消息数 = batch × top_k"假设均匀路由；all-to-all 耗时由最慢 rank 决定 | 每卡收发的字节数分布 |
+| 双 batch overlap | batch 低于 64–128 时无净收益，阈值随 kernel 覆盖度与每步 token 数变化 | batch 与 nsys 重叠面积 |
+| 换掉 IB 200G | 单流约 24–26 GB/s 是 IB 口径，RoCE 与以太网要按实测重估 | `ib_write_bw` 或对应链路的基准 |
 
 ## 8. 检查清单
 

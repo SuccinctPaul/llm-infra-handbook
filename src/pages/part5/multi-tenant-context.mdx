@@ -81,7 +81,7 @@ Agent 类长会话（[agentic-rl-inference](/part4/agentic-rl-inference)）的�
 2. **缓存键未绑版本**：模型升级/量化策略变更后，旧的 KV 与新权重不匹配——命中旧 KV = 静默质量事故（[kv-compression-and-eviction](/part1/kv-compression-and-eviction) 的三大一致性陷阱之一）；
 3. **KV 卸载后的数据残留**：卸载到 Redis/NVMe 的 KV 是**用户 prompt 的数学副本**——严格说属于用户数据，租户隔离、TTL 清理、加密传输缺一不可（[security-governance](/part3/security-governance) 反复强调的易漏点）。
 
-**键设计规范**（生产强制，字段顺序固定，分隔符固定）：
+**键设计规范**（生产强制，字段顺序固定，分隔符固定）。完整的七维键规范由[第 14 章 §14.7](/part3/kv-cache-infra)统一维护——格式版本、模型、权重版本、适配器、量化、并行度、块哈希；本页只回答**租户维度怎么进键**：
 
 ```text
 <tenant>:<model>@<weight-rev>:<quant>:<page_size>:<prefix-hash>
@@ -150,6 +150,14 @@ curl -s http://<gateway>/v1/chat/completions -H "Authorization: Bearer <tenant-k
 | 某租户命中率恒为零 | prompt 含动态内容或路由打散 | 动态内容后置/外置；查路由日志 |
 | 某租户命中率异常高于理论上限 | 跨租户键污染 | 立即隔离，查键的租户维度 |
 | 权重更新后全量 miss | 版本维度生效的正常现象 | 确认新版本命中回升即可 |
+
+## 边界与不适用
+
+| 情形 | 为什么本章上下文管理不成立 | 改去哪 |
+|---|---|---|
+| 无状态单轮问答 | 会话粘性与三级预算是多轮假设，单轮照做只增键复杂度 | 关闭粘性，缓存键只用 prompt 前缀 |
+| 租户键不隔离的共享缓存 | 键设计假设含租户维度，去掉后串租户 | 必须按租户分区或独立池，不共享裸键 |
+| 超长会话无上限 | 上下文预算假设有上限，无上限会打穿 KV 分区 | 设单会话上限 + 摘要截断，见配额预检 |
 
 ## 本章小结
 

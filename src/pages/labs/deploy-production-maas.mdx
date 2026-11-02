@@ -307,7 +307,7 @@ spec:
           for: 5m
           labels: {severity: warn}
         - alert: PrefixHitDrop
-          expr: sum(rate(vllm:prefix_cache_hits_total[10m])) / (sum(rate(vllm:prefix_cache_hits_total[10m])) + sum(rate(vllm:prefix_cache_queries_total[10m]))) < 0.3
+          expr: sum(rate(vllm:prefix_cache_hits_total[10m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total[10m])), 1e-9) < 0.3
           for: 15m
           labels: {severity: warn}
 ```

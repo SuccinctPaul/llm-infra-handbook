@@ -18,6 +18,36 @@ sidebar_position: 9.1
 | GET | `/health` `/ready` | 存活/就绪探针 |
 | GET | `/metrics` | Prometheus 指标 |
 
+### 协议方言：同一后端要同时说几种"方言"
+
+自建 MaaS 网关几乎必然要同时接受三类客户端方言，它们的请求/响应形状与流式事件**不通用**：
+
+| 方言 | 端点 | 与 Chat-Completions 的关键差异 | 网关必须额外做的事 |
+|---|---|---|---|
+| OpenAI Chat Completions | `/v1/chat/completions` | 基准 | — |
+| OpenAI Responses | `/v1/responses` | 请求是**块数组**（`input` 里混排文本/图片/工具结果），响应是**状态机**；流式事件类型与生命周期事件成套 | 建/推 lifecycle 事件；事件类型齐全才能让严格 SDK 通过 |
+| Anthropic Messages | `/v1/messages` | `system` 是顶层数组而非 message；`content` 是块数组；SSE 事件为 `message_start` / `content_block_delta` / `message_delta` 等命名事件；`usage` 字段名不同（`input_tokens` / `output_tokens` / `cache_read_input_tokens`） | 独立的事件映射与 usage 归一；错误信封形状也不同 |
+
+三条工程结论：
+
+1. **协议归一发生在网关，不是引擎**。引擎只出 OpenAI 兼容的内部形状；把方言翻译放在网关侧，引擎升级不受客户端方言影响。
+2. **流式事件不能跨方言照搬**。Chat-Completions 的 SSE 优化（chunk 拼装、心跳、错误帧）不能直接套到 Responses 与 Messages——后两者是状态机与命名事件，缺事件严格 SDK 直接报错。上线门禁用**官方 SDK** 跑"流式 + 工具调用 + 错误注入"三件套，而不是用 curl 验证（见[专题 · AI 网关选型与生产实践](/part4/ai-gateway-selection) §3）。
+3. **usage 字段必须归一到内部账本**。不同方言的 token 字段名与缓存命中字段名各不相同（`cached_tokens` / `cache_read_input_tokens` / `prompt_cache_key` 等），计费与命中率统计只能读归一后的内部结构，否则同一份流量会算出不同的账。
+
+> 各方言的字段与事件名随厂商版本演进，**以官方文档为准**；本表只用于说明"必须承认存在多种方言"，不作为字段字典。
+
+### 不属于推理数据面的端点
+
+有些端点与推理服务同属一家平台，但**不在数据面**。把它们划清楚能避免一类常见错误——把控制面能力做成推理实例的一部分：
+
+| 能力 | 典型端点 | 为什么不在数据面 |
+|---|---|---|
+| 模型微调 | `/v1/fine_tuning/jobs` 一类 | 是**训练**任务：需要 GPU 独占、生命周期以小时计、产物是新的权重版本；混进推理池会污染在线容量与 SLO |
+| 内容审核 | `/v1/moderations` 一类 | 是**旁路分类调用**（见[延伸 · 内容安全与 Guardrails 推理侧工程](/part3/guardrails-serving)），有自己的配额与延迟预算，与主生成调用解耦 |
+| 模型登记与版本 | 管理面 API | 属于控制面，写操作要审计与幂等（见[延伸 · 控制面 API](/part3/control-plane-api)） |
+
+> 端点路径随厂商版本变化，**以官方文档为准**。
+
 ## 请求字段（chat/completions）
 
 | 字段 | 类型 | 说明 |

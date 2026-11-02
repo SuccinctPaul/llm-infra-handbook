@@ -99,6 +99,35 @@ python/sglang/
 SGLang 对应：radix_cache.py + scheduler.py + managers/ 三件套
 ```
 
+### 4.1 先看行数分布，再定读码顺序
+
+读码路线不该凭目录名猜。clone 下来后先统计各子目录的 LOC 占比，占比最大的两块就是主战场：
+
+```python
+# 按目录统计 LOC：决定先读哪条链路（数字来自本地 clone，不是猜）
+from pathlib import Path
+
+root = Path("vllm")
+groups = {
+    "v1/core":   ["v1/core"],        # 调度 / KV 管理 / 块池
+    "v1/engine": ["v1/engine"],      # EngineCore 主循环 / 输出处理
+    "v1/worker": ["v1/worker"],      # 执行 / graph / backend
+    "models":    ["model_executor/models"],
+    "layers":    ["model_executor/layers"],
+}
+for name, rels in groups.items():
+    loc = sum(len(p.read_text(errors="ignore").splitlines())
+              for rel in rels for p in (root / rel).rglob("*.py"))
+    print(f"{name:11s} {loc:6d} 行")
+
+# 期望：v1/core 与 model_executor/models 是最大的两块
+# 先读它们，再按第 2 节「一次请求的旅程」把链路串起来
+```
+
+**口径**：上述行数是本地 clone 的 `*.py` 物理行数（含空行与注释、不含测试目录），只用于同一版本内的相对占比排序；不要拿它和别的统计工具（逻辑行、去注释行）横向比较，绝对值没有意义，排序才有。
+
+行数不告诉你哪段重要，但能告诉你**时间花在哪不会浪费**：占比不到 5% 的目录，除非症状直指它（见第 5 节），否则先跳过。
+
 ## 5. 定位问题的高频入口
 
 | 症状 | 第一现场 |
@@ -119,6 +148,16 @@ SGLang 对应：radix_cache.py + scheduler.py + managers/ 三件套
 4) 善用测试：tests/v1/ 下的单测是最好的"行为文档"
 5) 记笔记：把类关系画成图（比文字留存率高）
 ```
+
+版本与路径对账（路线 A/B/C 里的文件名在目标版本里是否还在，先查再读）：
+
+```bash
+git clone --depth 1 https://github.com/vllm-project/vllm && cd vllm
+git log -1 --format='%H %cs'        # 钉住 commit，避免读到漂移的 master
+ls vllm/v1/core vllm/v1/engine vllm/v1/worker | head
+```
+
+应看到 `scheduler.py`、`kv_cache_manager.py`、`block_pool.py` 都在对应目录。若某个路径不存在，说明版本布局已变（以官方仓库为准），先按 `git log` 找到改名点，再改读码路线，不要照着旧地图找文件。
 
 ## 7. 常见困惑
 
