@@ -117,6 +117,14 @@ sidebar_position: 10.1
 | HBF（High Bandwidth Flash） | SSD 闪存介质 + HBM 封装的"近端大容量"介质；容量工具而非带宽工具，适合"量大不热"的 MoE 专家/冷 KV，见 [KV 存储介质分层](/part3/kv-storage-media-deep-dive) |
 | USRBIO | 3FS 的用户态零拷贝 I/O 接口（io_uring 式共享内存 ring + RDMA），绕过 FUSE 的内核拷贝 |
 | GDS / GDR | GPUDirect Storage / RDMA：让 NVMe/网卡直连显存、绕 CPU bounce buffer；权重场景 4×，KV 的 page 级小对象会削弱收益 |
+| Belady 最优 | 离线淘汰上界：每次淘汰"下次访问最远"的对象；用于判断在线策略还有多少优化空间，见 [存储层 KV 驱逐](/part3/kv-eviction-policy-deep-dive) |
+| S3-FIFO | 三个静态 FIFO 队列的淘汰算法：小队列过滤一次性访问、主队列保留复访对象；适合"少数极热 + 大量一次性"的 KV 前缀分布 |
+| CacheBlend | 对多段已缓存 KV 做选择性重算再拼接的复用方法（EuroSys'25）；用注意力偏差挑出少量 token 重算，把命中从精确前缀放宽到近似前缀，见 [cache edits](/part3/cache-edits-deep-dive) |
+| 带宽时延积（BDP） | 带宽 × RTT；链路在途数据少于 BDP 时跑不满带宽，是小页 KV 需要打包或多流的根因 |
+| CRAQ | Chain Replication with Apportioned Queries：写沿链传播、读可分摊到 clean 副本，3FS 用它提供线性一致 |
+| SQNR | 量化信噪比；均匀量化下每多 1 bit 约提升 6 dB，动态范围越大量化越差 |
+| Prefetch（预取） | 在数据被使用前提前搬运；判据是"传输时间 < 下一段计算时间"，否则只是把拥塞提前 |
+| KV 副本系数 | TP 超过 KV 头数后每个 KV 头被多 rank 复制的倍数 `ceil(H_kv/TP)×TP/H_kv`，决定显存是否还能线性下降 |
 
 
 ## 模型架构

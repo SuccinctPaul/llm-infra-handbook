@@ -1,117 +1,225 @@
 ---
 title: 深挖 · PyTorch 到 ATen 的 dispatch 链路
-description: 追一个算子从 Python 调用下钻到 CUDA kernel 的完整链路：dispatch 机制、boxing、TensorIterator，以及 autograd 与推理模式绕过了什么。
+description: 从 Python 调用一路下钻到 CUDA kernel：dispatch key、算子注册、boxed 与 unboxed、TensorIterator，以及推理引擎自定义算子绕过了什么。
 sidebar_position: 2.40
 ---
 
 # 深挖：PyTorch 到 ATen 的 dispatch 链路
 
-> 朋友路线图第一句话：「把 PyTorch 的 Python 层扒掉，去看底层的 ATen 库是怎么实现的。」本页就是把这句话落成一条可下钻的链路——从 `torch.nn.functional` 的 Python 调用，一路追到 CUDA kernel，中间经过哪些层、每层做了什么、推理时能绕过哪些。
+> "把 PyTorch 的 Python 层扒掉，看底层 ATen 怎么实现"——这句话的落点是**一条可验证的链路**：一次调用经过哪些层、每层付什么代价、推理引擎在哪一层做减法。本页不背架构图，而是用注册代码、dispatch 表和 profiler 把每一层打开。
 
 ## 1. 问题定义
 
-一个 `torch.nn.functional.silu(x)` 调用，到真正在 GPU 上跑完，中间隔了至少五层。大多数工程师只认识最上面的 Python 层和最下面的 kernel 层，中间三层（dispatch、boxing、TensorIterator）是「黑箱」。本页把黑箱打开：**每层的职责是什么、推理时哪些层可以跳过、跳过它们省的是什么。**
-
-## 2. 五层链路总览
+一个 `torch.nn.functional.silu(x)`，从 Python 到 SM 上执行，至少经过五层：
 
 ```text
-Python 层        torch.nn.functional.silu(x)
-   │  生成 ATen 调用（C++ 算子）
-   ▼
-ATen 算子层      at::silu(Tensor x)          ← 每个 Python op 对应一个 C++ 函数
-   │  boxing：把 Tensor 参数打包，进入 dispatch
-   ▼
-Dispatch 层      Dispatcher 按 dispatch key 选后端   ← 本页核心
-   │  Type dispatch：CPU / CUDA / Quantized / ...
-   ▼
-实现层           at::native::silu_cuda(...)   ← 真正的 CUDA 入口
-   │  TensorIterator：统一广播 + 循环结构
-   ▼
-Kernel 层        gpu_kernel / CUDA kernel     ← 真正在 SM 上跑的代码
+Python 绑定         torch.nn.functional.silu
+ATen 算子           at::silu(Tensor)
+Dispatcher          按 DispatchKey 选实现（可 boxed，也可 unboxed）
+后端实现            at::native::silu（CPU）/ at::native::silu_cuda（CUDA）
+Kernel              逐元素循环，常由 TensorIterator 生成并 launch
 ```
 
-## 3. Dispatch 机制：为什么需要一层「分发」
+大多数工程师只认识首尾两层。中间三层决定了三件事：
 
-PyTorch 支持几十种后端（CPU、CUDA、MPS、Quantized、Sparse、Meta、Autograd……），同一个 `silu` 算子在不同后端有不同实现。**dispatch 机制就是在运行时决定「这个 Tensor 该走哪个后端的实现」**。
+1. 为什么同一个算子能跨 CPU/CUDA/量化后端无缝运行；
+2. 为什么小算子高频调用时，"框架开销"会超过 kernel 本身；
+3. 推理引擎为什么要自己注册算子、自己写 kernel，而不是直接调 ATen。
 
-核心是 **dispatch key**——每个 Tensor 带一组 key（如 `CUDA`、`AutogradCUDA`、`CPU`），Dispatcher 按 key 的优先级顺序查表，命中第一个有注册实现的 key：
+## 2. Dispatch 的最小模型：key 集合 + 注册表
+
+PyTorch 的后端不是一个枚举，而是一组 **dispatch key**。一个 Tensor 携带一个 key 集合，Dispatcher 按优先级从高到低查注册表，命中第一个有实现的 key。
 
 ```text
-Tensor 的 key 集合：{AutogradCUDA, CUDA}
-Dispatcher 查表顺序：AutogradCUDA → 有实现？ → 没有 → CUDA → 有实现 → 命中
+Tensor 的 key 集合示例：{AutogradCUDA, CUDA}
+查表顺序：AutogradCUDA → 有实现？ → 有 → 进入 autograd 包装
+                                     → 无 → 继续查 CUDA → 命中 kernel
 ```
 
-这就是「为什么同一个算子能无缝跑在 CPU 和 CUDA 上」——不是代码里写满了 if/else，而是 dispatch 层按 key 做了运行时多态。**boxing** 是这一层的配套：把 C++ 调用打包成统一格式（避免为每种签名生成一套 dispatch 代码）。
+可以把 key 分成四族，理解这四族就够读大多数引擎代码：
 
-## 4. 推理时能绕过什么：autograd 与 inference_mode
-
-这是「扒掉 Python 层」最实际的收益。默认情况下，每次算子调用都会走 `Autograd` 这个 dispatch key，它负责**记录计算图**（为反向传播做准备）。推理不需要反向传播，这些记录全是浪费：
-
-| 模式 | 绕过了什么 | 省的是什么 |
+| 族 | 例子 | 作用 |
 |---|---|---|
-| 默认 | 无 | 每次算子调用都建 `grad_fn` 节点、记录输入输出 |
-| `torch.no_grad()` | 不记录 grad_fn | 省计算图构建的内存与时间 |
-| `torch.inference_mode()` | 不记录 grad_fn，且**禁止创建 requires_grad Tensor** | 比 no_grad 更彻底，还省掉「检查是否需要记录」的开销 |
+| 设备/后端 | `CPU`、`CUDA`、`MPS`、`Meta` | 决定在哪种硬件上算 |
+| 功能/模式 | `Autograd`、`InferenceMode`、`FuncTorch` | 决定是否记录梯度、是否走函数化变换 |
+| 布局/ dtype | `Sparse`、`Quantized`、`NestedTensor` | 决定数据表示与专用实现 |
+| 别名/视图 | `InplaceOrView`、`ADInplaceOrView` | 处理原地修改与视图的版本计数 |
 
-**为什么推理引擎默认全链路 `inference_mode`**：它不只是「关掉反向传播」，而是从 dispatch 层面**换了一套 dispatch key**（`InplaceOrView` 等推理专用 key），跳过了整个 autograd 的 key 分支。这解释了「同一个 kernel，inference_mode 下更快」的机制——不是 kernel 快了，是**到 kernel 之前的路短了**。
+**优先级不是随意的**：功能键（autograd、inference）必须高于设备键，否则"关掉梯度"就无从谈起；别名键要高于一切，否则原地修改会绕过版本检查。读源码时看到 `DispatchKeySet` 的位运算，本质上就是在维护这个优先级。
 
-## 5. TensorIterator：为什么逐元素算子是「广播 + 循环」
+## 3. 算子是怎么注册进去的
 
-`silu`、`relu`、`add` 这类逐元素算子，PyTorch 用 **TensorIterator** 统一实现。它解决的问题是：**两个形状不同的 Tensor 相加，怎么把「广播」和「循环」统一起来**。
+### 3.1 C++ 侧：schema 与实现分离
 
-```text
-TensorIterator 做的事：
-1. 广播：把 shape [3,1] 和 [1,4] 统一成 [3,4] 的输出 shape
-2. 内存布局：决定按什么顺序遍历（stride 最小的维度先遍历，保证连续访存）
-3. 生成循环：把「逐元素 op」变成「在统一 shape 上逐元素调用 kernel」
+ATen 的注册分两步：先用 schema 声明"这个算子长什么样"，再把具体实现挂到某个 key 上。
+
+```cpp
+// 示意：注册一个自定义算子（宏与命名空间以官方文档为准）
+TORCH_LIBRARY(myops, m) {
+  m.def("rmsnorm(Tensor x, Tensor w, float eps) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(myops, CUDA, m) {
+  m.impl("rmsnorm", TORCH_FN(rmsnorm_cuda));
+}
+
+TORCH_LIBRARY_IMPL(myops, Meta, m) {
+  m.impl("rmsnorm", TORCH_FN(rmsnorm_meta));  // 只算形状，不碰数据
+}
 ```
 
-这是 profile 里「kernel 时间占比低但端到端慢」的常见根因之一：**广播和 reshape 的代价在 TensorIterator 这一层**（内存布局重排），不在 kernel 里。分不清「框架开销」还是「kernel 开销」，就会在错误的层做优化。
+这段代码解释了三件事：
 
-## 6. 为什么要扒这一层
+- **schema 是契约**：参数、返回、别名标注都在这里，Dispatcher 与 Python 绑定都靠它生成；
+- **实现按 key 挂载**：同一个 schema 可以有 CPU/CUDA/Meta 多份实现，运行时按 key 选；
+- **Meta 实现不是装饰**：它让"只推导形状"的路径（图捕获、编译、`fake_tensor`）不必真的分配显存。
 
-回到朋友路线图的初衷——「对细节有把控」。扒 dispatch 链路的三个实际用途：
+### 3.2 Python 侧：`torch.library`
 
-1. **定位性能瓶颈在哪一层**：端到端慢，是 Python 调度慢、dispatch 慢、还是 kernel 慢？用 profiler 看火焰图，能定位到具体层，避免「换更快的 kernel」但瓶颈其实在 Python 层。
-2. **理解推理引擎的优化**：vLLM/SGLang 大量用 `inference_mode` + 自定义 kernel 绕过 ATen 的通用路径，理解 dispatch 才能理解「为什么它们要自己写 kernel」。
-3. **写 profile 报告**：区分「框架开销」与「kernel 开销」，是手写算子对比报告（见[RMSNorm 逐级实现](/part2/rmsnorm-kernel-ladder-deep-dive)）的第一步。
+PyTorch 2.x 提供了 Python 注册入口，适合快速实验与引擎插件：
 
-## 7. 边界与失效条件
+```python
+import torch
+from torch.library import Library
 
-| 情形 | 为什么不再成立 | 先查什么 |
+lib = Library("myops", "DEF")
+
+# 声明 schema；"CompositeExplicitAutograd" 表示由组合算子实现，不单独注册反向
+lib.define("rmsnorm(Tensor x, Tensor w, float eps) -> Tensor")
+
+@torch.library.impl(lib, "rmsnorm", "CUDA")
+def rmsnorm_cuda(x, w, eps):
+    rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return x * rms * w
+
+# 调用：走 Dispatcher，与内置算子同一条路径
+y = torch.ops.myops.rmsnorm(x, w, 1e-6)
+```
+
+**应该看到什么**：`torch.ops.myops.rmsnorm` 可以被 `torch.compile`、`torch.export` 与 CUDA Graph 捕获；如果只注册了 CUDA 实现却在 CPU Tensor 上调用，会得到明确的"未找到实现"错误，而不是静默回落。
+
+### 3.3 引擎为什么要自己注册算子
+
+以 vLLM 为例（具体符号与文件路径随版本变化，以官方仓库为准），它把注意力、采样、量化、通信等热点做成自定义算子，原因不是"ATen 不好"，而是三个具体约束：
+
+| 约束 | ATen 通用路径的问题 | 自定义算子的做法 |
 |---|---|---|
-| 小 Tensor 高频调用 | dispatch + boxing 的固定开销 > kernel 本身 | 是否该用算子融合减少调用次数 |
-| inference_mode 下需要梯度 | 会直接报错（禁止创建 requires_grad） | 是否误用了推理模式 |
-| 自动 fallback 到 CPU | dispatch 命中不到 CUDA 实现时静默降级 | Tensor 是否在正确 device 上 |
-| 版本升级导致 dispatch key 名变化 | key 集合与注册名随版本演进 | 以官方文档为准，勿硬编码 key 名 |
+| 融合 | 多个小算子各自 launch，中间结果落显存 | 一个 kernel 内完成，减少读写与 launch |
+| 布局 | 通用实现要兼容任意 stride | 绑定 paged KV 的固定布局，直接算地址 |
+| 捕获 | 动态形状与分支妨碍 CUDA Graph | 固定形状/固定缓冲，便于整图捕获 |
 
-## 8. 验证手段
+代价同样明确：自定义算子失去通用性，换模型、换卡、换 dtype 都要重新验证；一旦注册了错误的 key（例如只注册 CUDA 却忘了 Meta），图捕获阶段就会失败。
 
-```bash
-# 用 torch profiler 看一次 silu 调用的层级开销（概念验证，需 torch 环境）
-python3 - <<'PY'
+## 4. Boxed 与 unboxed：一次调用到底走了哪条路
+
+Dispatcher 有两种调用形态：
+
+```text
+unboxed：at::_ops::silu::call(x)        参数是强类型 C++ 对象，无打包
+boxed  ：Dispatcher::callBoxed(op, stack) 参数压进 IValue 栈，通用但多一次拆包
+```
+
+**为什么要关心这个区别**：boxed 路径是"通用逃生通道"——它让 Python、JIT、自定义后端能用同一套接口调任意算子，但每次调用都要把 Tensor 打包成 `IValue`、查 schema、再拆包。小 Tensor 高频调用时，这部分固定开销会主导端到端时间；大 Tensor 时它被 kernel 时间淹没。
+
+一个可观测的推论：**同样是把两个向量相加，形状越小，boxed 开销占比越高**。这也是推理引擎在 decode 阶段（每步只处理一个 token）特别在意"每步 launch 多少个 kernel"的原因：单步计算量小，固定开销藏不住。
+
+## 5. TensorIterator：逐元素算子的统一循环
+
+`silu`、`add`、`relu` 这类逐元素算子不手写循环，而是交给 **TensorIterator**：
+
+```text
+1. 广播：把输入 shape 对齐成输出 shape
+2. 重排：选一个访存最优的遍历顺序（stride 最小者优先）
+3. 分块：把迭代空间切成适合并行的块
+4. 生成：对每个元素调用同一个标量函数
+```
+
+它解决的是"一份算子代码适配任意 shape/stride/广播"的问题。代价是：**布局重排与广播可能产生额外拷贝**，而这段开销不在你的 kernel 计时里。
+
+一个常见误判：profile 显示某算子 kernel 只有 20 μs，但端到端这一步慢了 200 μs——差额往往在 TensorIterator 的 `contiguous()` 拷贝、Python 绑定或同步点上。看到"kernel 很短、端到端很慢"，先查这三处，而不是继续优化 kernel。
+
+## 6. inference_mode 到底绕过了什么
+
+默认模式下，autograd key 会在每次算子调用时记录 `grad_fn`、保存反向所需张量。推理不需要这些，于是有两种关闭方式：
+
+| 模式 | 行为 | 代价 |
+|---|---|---|
+| `torch.no_grad()` | 不记录 `grad_fn`，但仍允许创建 `requires_grad=True` 的张量 | 仍需检查每个输入是否需要梯度 |
+| `torch.inference_mode()` | 切换 dispatch key 集合，禁用版本计数与 autograd 元数据 | 在该模式下创建的张量不能再参与需要梯度的计算 |
+
+`inference_mode` 更快，不是因为它换了一个更快的 kernel，而是因为**到 kernel 之前的路径更短**：少了 autograd 包装、少了版本计数、少了部分元数据分配。它也有边界：在 `inference_mode` 下创建的张量是"推理张量"，一旦流出该作用域再参与训练计算会报错。引擎通常在整个前向与采样链路内保持该模式，并在需要持久化的边界显式克隆。
+
+## 7. 用 profiler 把"框架开销"与"kernel 开销"分开
+
+```python
 import torch
 from torch.profiler import profile, ProfilerActivity
 
-x = torch.randn(1024, 1024, device="cuda")
-with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-    for _ in range(100):
+def run(x, n=200):
+    for _ in range(n):
         torch.nn.functional.silu(x)
-print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=8))
+
+x_small = torch.randn(64, 64, device="cuda")
+x_large = torch.randn(8192, 8192, device="cuda")
+
+for name, x in (("small", x_small), ("large", x_large)):
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        run(x)
+    evts = prof.key_averages()
+    row = next(e for e in evts if e.key == "aten::silu")
+    print(f"{name:5s} CPU {row.self_cpu_time_total/1e3:8.1f} ms  "
+          f"CUDA {row.self_device_time_total/1e3:8.1f} ms")
+```
+
+**应该看到什么**：`small` 的 CPU 时间远大于 CUDA 时间（固定开销主导），`large` 的 CUDA 时间远大于 CPU 时间（计算主导）。若 `small` 的 CUDA 时间也很大，先确认是否每次调用都触发了隐式同步（例如 `.item()` 或打印）。
+
+**口径**：上面的判断是同一台机器、同一 torch 版本、同一输入形状下的相对比较，不构成跨机器的加速承诺；要得到可引用的数字，按本页 A/B 流程记录 CPU/CUDA 时间与分位数。
+
+这条曲线给出一个实用判据：**当单次调用的 CPU 时间与 CUDA 时间同量级时，融合或批处理能带来接近线性的收益；当 CUDA 时间已占绝对多数时，融合的收益上限就是省下的那点 launch 时间。**
+
+## 8. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| Tensor 极小且调用极频繁 | 固定开销主导，kernel 优化无意义 | 每步 launch 次数、是否可融合 |
+| 用了 `torch.compile` 或 CUDA Graph | Python 与 dispatch 开销被摊掉，链路不再是瓶颈 | 图是否真的捕获成功、有无图断裂 |
+| 自定义算子只注册了部分 key | 图捕获或 Meta 推导阶段直接失败 | 是否补了 Meta/Composite 实现 |
+| `inference_mode` 张量流出作用域 | 后续训练或需要梯度的计算报错 | 张量生命周期与克隆点 |
+| 版本升级改变 key 名称或注册宏 | 硬编码的符号失效 | 以官方文档与仓库为准，固定版本阅读 |
+| 只看 kernel 计时 | 漏掉布局重排、同步、Python 绑定 | 用端到端时间线与 CPU 侧计时对照 |
+
+## 9. 验证手段
+
+```bash
+# 1) 导出 dispatch 表，确认算子注册在哪些 key 上（需 torch 环境）
+python3 - <<'PY'
+import torch
+print(torch._C._dispatch_dump_table("aten::silu"))
+PY
+
+# 2) 看一次自定义算子注册是否生效
+python3 - <<'PY'
+import torch
+print(hasattr(torch.ops, "myops"))
+print(torch.ops.myops.rmsnorm.default._schema)
 PY
 ```
 
-应看到 `aten::silu` 的 CPU 侧（dispatch）与 CUDA 侧（kernel）分开计时——这是「框架开销 vs kernel 开销」的直观证据。若 CPU 侧时间占比高，说明瓶颈在 dispatch/调用，不在 kernel，此时换 kernel 无意义。
+**应该看到什么**：第一条输出里 `aten::silu` 出现在多个 key 下，且 CUDA 实现存在；第二条能打印出 schema，说明注册成功。若 `hasattr` 为假，先确认 `Library` 对象没有被提前回收，以及 `define` 与 `impl` 的命名空间一致。
 
 ## 小结
 
-- 一次算子调用隔五层：Python → ATen 算子 → dispatch → 实现 → kernel，dispatch 层按 dispatch key 做运行时多态，是「跨后端无缝」的机制基础。
-- `inference_mode` 不是「关反向传播」那么简单，它从 dispatch 层换了推理专用 key 集合，跳过了整个 autograd 分支——这是推理引擎全链路用它提速的机制。
-- TensorIterator 统一了「广播 + 循环」，逐元素算子的性能陷阱常在广播/布局重排，不在 kernel。
-- 分不清「框架开销」还是「kernel 开销」，就会在错误的层做优化——这是「扒掉 Python 层」最实际的收益。
+- 一次算子调用隔五层；dispatch 用 key 集合做运行时多态，是"同一算子跨后端"的机制基础。
+- schema 与实现分离、按 key 挂载，使 Meta 推导、图捕获、自定义后端能共用同一个算子契约。
+- boxed 路径是通用逃生通道，代价是打包/拆包；小 Tensor 高频调用时这部分开销会主导。
+- TensorIterator 统一了广播与循环，布局重排的代价常被误记到 kernel 头上。
+- `inference_mode` 省的是"到 kernel 之前的路"，不是 kernel 本身；它有明确的张量生命周期边界。
+- 引擎自定义算子的动机是融合、布局绑定与可捕获性，代价是通用性与验证成本。
 
 ## 参考资料
 
 - [PyTorch Dispatcher（官方文档）](https://pytorch.org/docs/stable/notes/dispatcher.html)
 - [PyTorch TensorIterator（官方文档）](https://pytorch.org/docs/stable/notes/tensoriterator.html)
-- [深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton](/part2/rmsnorm-kernel-ladder-deep-dive)
+- [PyTorch `torch.library`（官方文档）](https://pytorch.org/docs/stable/library.html)
+- [vLLM 仓库（自定义算子与 CUDA 扩展）](https://github.com/vllm-project/vllm)
+- [深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton](/part2/rmsnorm-kernel-ladder-deep-dive)｜[深挖 · 性能归因](/part2/profiling-attribution-deep-dive)

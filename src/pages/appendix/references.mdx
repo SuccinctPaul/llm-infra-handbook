@@ -12,6 +12,7 @@ sidebar_position: 10.2
 |---|---|
 | [Attention Is All You Need](https://arxiv.org/abs/1706.03762)（2017） | Transformer 原始论文 |
 | [GQA: Training Generalized Multi-Query Transformer](https://arxiv.org/abs/2305.13245)（2023） | 分组查询注意力 |
+| [Fast Transformer Decoding: One Write-Head is All You Need](https://arxiv.org/abs/1911.02150)（2019） | MQA：所有查询头共享一组 KV |
 | [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437)（2024） | MLA + DeepSeekMoE + FP8 训练 |
 | [DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence](https://arxiv.org/abs/2606.19348)（2026） | CSA + HCA 混合注意力、mHC；1M 上下文下 FLOPs 27% / KV 10%（对比 V3.2） |
 | [DeepSeek-V2 Technical Report](https://arxiv.org/abs/2405.04434)（2024） | MLA 原始论文与解耦 RoPE |
@@ -36,6 +37,7 @@ sidebar_position: 10.2
 | 资料 | 主题 |
 |---|---|
 | [Gated Delta Networks: Improving Mamba2 with Delta Rule](https://arxiv.org/abs/2412.06464)（2024，ICLR 2025） | 带遗忘门的 delta rule 线性注意力 |
+| [Mamba: Linear-Time Sequence Modeling with Selective State Spaces](https://arxiv.org/abs/2312.00752)（2023） | 固定状态替代增长 KV 的原始路线 |
 | [Kimi Linear: An Expressive, Efficient Attention Architecture](https://arxiv.org/abs/2510.26692)（2025） | KDA 与 3:1 混合架构；KV 用量与长上下文吞吐 |
 | [dasc: Decay-Aware State Compression for Hybrid Linear-Attention Serving](https://arxiv.org/abs/2608.30386)（2026） | 状态检查点压缩与保留时长分析 |
 
@@ -57,6 +59,9 @@ sidebar_position: 10.2
 
 | 资料 | 主题 |
 |---|---|
+| [Belady (1966): A Study of Replacement Algorithms](https://dl.acm.org/doi/10.1147/sj.52.0078) | 离线最优淘汰上界 |
+| [FIFO Queues are All You Need（SOSP 2023）](https://dl.acm.org/doi/10.1145/3600006.3613147) | S3-FIFO：三队列过滤一次性访问 |
+| [GDSF: Cost-Aware Replacement（1998）](https://www.hpl.hp.com/techreports/98/HPL-98-69.pdf) | 频率 × 代价 / 大小的成本感知淘汰 |
 | [Semantic Caching for Low-Cost LLM Serving](https://arxiv.org/abs/2508.07675)（2025） | 语义缓存的形式化、失配成本与在线算法 |
 | [Rethinking Caching for LLM Serving Systems (SISO)](https://arxiv.org/abs/2508.18736)（2025） | 质心式语义缓存与动态阈值 |
 | [Continuous Semantic Caching (MobiHoc 2026)](https://arxiv.org/abs/2604.20021)（2026） | 连续查询空间下的理论保证 |
@@ -78,6 +83,7 @@ sidebar_position: 10.2
 | [PagedAttention (SOSP 2023)](https://arxiv.org/abs/2309.06180) | 分页 KV Cache 管理 |
 | [SGLang](https://arxiv.org/abs/2312.07104)（2023） | RadixAttention 与结构化程序执行 |
 | [Mooncake (FAST 2025)](https://arxiv.org/abs/2407.00079) | KVCache 中心化分离架构 |
+| [3FS（Fire-Flyer File System）](https://github.com/deepseek-ai/3FS) | 存算分离、FoundationDB 元数据、CRAQ 链式复制 |
 | [DistServe (OSDI 2024)](https://arxiv.org/abs/2401.09670) | PD 分离的系统化 |
 | [MegaScale-Infer (SIGCOMM 2025)](https://doi.org/10.1145/3718958.3750506) | 注意力/FFN 分解与乒乓流水 |
 | [SARATHI](https://arxiv.org/abs/2308.16369)（2023） | chunked prefill 与解码混批 |
@@ -134,6 +140,8 @@ sidebar_position: 10.2
 | [QuaRot](https://arxiv.org/abs/2404.00456)（2024） | 旋转消除离群值，4 bit 无损 |
 | [H2O](https://arxiv.org/abs/2306.14048)（2023）｜[SnapKV](https://arxiv.org/abs/2404.14469)（2024） | KV 驱逐与重要性保留 |
 | [KIVI](https://arxiv.org/abs/2402.03150)（2024） | KV Cache 的 2 bit 非对称量化 |
+| [KVQuant](https://arxiv.org/abs/2401.18079)（2024，NeurIPS） | 10M 上下文的 KV 量化：per-channel Key、pre-RoPE、离群值分离 |
+| [CacheBlend](https://arxiv.org/abs/2405.16444)（2024，EuroSys 2025） | RAG 多段 KV 的选择性重算与拼接复用 |
 
 ## 模型压缩（稀疏、剪枝、蒸馏）
 

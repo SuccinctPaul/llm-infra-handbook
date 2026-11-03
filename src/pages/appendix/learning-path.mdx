@@ -1,92 +1,378 @@
 ---
 title: 附录 E · 学习路径
-description: 入门 / 进阶 / 专家三级学习路径与检查清单。
+description: 从会调到会改的五级阶梯：ATen 下钻、手写算子、profile 归因、引擎源码、网络与硬件，每级给判据与验收。
 sidebar_position: 10.5
 ---
 
 # 附录 E · 学习路径
 
-## 入门级（约 2 周）
+> 这张路径图回答一个问题：一个只会调 API、会改启动参数的人，怎样一步步变成能判断"这个优化值不值得做、瓶颈到底在哪、收益能不能复现"的工程师。顺序不是课程编排，而是由"可观测性先于优化"这条约束推出来的。
 
-**目标**：建立完整心智模型，能跑通基础部署。
+## 0. 为什么是这五级，而不是一张课程表
 
-| 阶段 | 内容 | 验收 |
+推理优化的知识可以分成三层：
+
+| 层 | 内容 | 缺失时的症状 |
 |---|---|---|
-| 第 1 周 | 第 1–3 章（架构、两阶段、PagedAttention） | 能手推 KV Cache 大小公式；解释三种缓存机制的差异 |
-| 第 2 周 | 第 22 章 Day 1–2 + 附录 A 术语表 | 单机 vLLM 跑通；K8s 化完成；TTFT/TPOT 会看 |
+| 机制层 | 模型为什么这样算、KV 为什么这样存、引擎为什么这样调度 | 只会背结论，换个模型或负载就失效 |
+| 工具层 | 怎样把机制变成可观测的数字（profiler、计数器、压测） | 把噪声当收益，把回退当优化 |
+| 硬件层 | 算力、带宽、时延、拓扑、功耗的物理上限 | 容量与配比靠拍脑袋，方案在真机上不成立 |
 
-检查清单：
+三层的依赖关系是**单向**的：机制决定该看什么指标，指标决定该改哪一层，硬件决定改了有没有用。所以路径的顺序是：
 
 ```text
-[ ] 能解释 prefill 与 decode 为何需要不同优化
-[ ] 能估算 7B/70B 模型在不同上下文下的 KV 显存
-[ ] 能说明 PagedAttention / Prefix Caching / RadixAttention 的分工
-[ ] 独立部署一个 OpenAI 兼容服务并完成冒烟测试
+L0 跑通并建立度量
+ → L1 扒掉 Python 层，理解 ATen 与 dispatch
+ → L2 手写算子（C++ → CUDA → Triton）
+ → L3 profile 归因（先时间线，后计数器）
+ → L4 读引擎源码（vLLM / SGLang / TRT-LLM）
+ → L5 补网络与硬件（PCIe / NVLink / RDMA / NUMA / 功耗墙）
 ```
 
-## 进阶级（约 2 个月）
+**为什么不能从 L2 开始**：没有 L0 的度量，写完 kernel 只能比"感觉快了"；没有 L1 的链路认知，会把框架开销误判成 kernel 慢；没有 L3 的归因，换 kernel 的收益无法与噪声分离。反过来，L5 放最后不是因为它不重要，而是因为它只有在 L3 暴露出"带宽不够、跨 NUMA、链路打满"这类症状时才有落点——但做容量规划的人应当提前读。
 
-**目标**：掌握引擎与多卡协同，能优化生产部署。
+每一级都有一个**可观测的过关判据**，而不是"看完某几章"。下面逐级展开。
 
-| 阶段 | 内容 | 验收 |
-|---|---|---|
-| 第 3–4 周 | 第 4–6 章 + 第 8 章 | 能配置采样/投机解码/结构化输出；读懂引擎调度主循环 |
-| 第 5–6 周 | 第 7、9 章 | 能为给定模型推导并行策略；解释 EP 与 batch 的相变 |
-| 第 7–8 周 | 第 12–14 章 + 第 22 章 Day 3–4 | 部署分级缓存与 PD 分离；完成一次 goodput 对比实验 |
+## 1. L0：跑通，并建立自己的度量
 
-检查清单：
+**这一级只解决一件事**：让"快"和"慢"变成可比较的数字。
 
-```text
-[ ] 用 vLLM/SGLang 完成 TP + EP 部署并解释参数选择
-[ ] 部署 LMCache + Redis 并测量命中率变化
-[ ] 用 profiling 工具定位一次真实瓶颈（计算 or 带宽 or 调度）
-[ ] 产出一份含口径说明的 benchmark 报告
+### 为什么先做这个
+
+推理系统的优化本质是受控实验。没有基线，任何改动都无法归因；没有口径，两个数字根本不能相减。最常见的失败不是不会优化，而是**优化了错误的对象**：单请求延迟降了 20%，集群 goodput 没动，因为瓶颈在排队而不在计算。
+
+### 做什么
+
+1. 单卡拉起一个 OpenAI 兼容服务，确认健康检查与流式输出可用；
+2. 用固定模型、固定输入长度分布、固定并发跑三轮压测，记录 TTFT、ITL、E2E 的分位数与吞吐；
+3. 把指标口径写成一页纸：硬件型号、引擎版本、模型权重哈希、ISL/OSL 分布、并发、样本量、预热与丢弃窗口。
+
+```bash
+# 1) 记录环境指纹（版本类字段以官方文档为准）
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+python3 -c "import torch, vllm; print(torch.__version__, vllm.__version__)"
+
+# 2) 固定负载跑三轮（示意参数，字段以官方文档为准）
+for i in 1 2 3; do
+  vllm bench serve \
+    --model <model> \
+    --dataset-name random \
+    --input-len 512 --output-len 256 \
+    --num-prompts 500 --max-concurrency 32 \
+    --save-result --result-filename run-$i.json
+done
+
+# 3) 压测期间抓引擎指标（端口以你的部署为准）
+curl -s localhost:8000/metrics | grep -E "num_requests_(running|waiting)|prefix_cache"
 ```
 
-## 专家级（半年以上）
+**应该看到什么**：三轮的 TTFT P99 差异落在可解释的噪声带内（例如 ±5%），`num_requests_waiting` 在稳态期不持续增长，`num_requests_running` 接近你设定的并发上限。若三轮差异很大，先查是否有其他任务共享 GPU、是否每轮都从冷缓存开始。
 
-**目标**：能设计与优化完整 MaaS 平台，参与社区或产生原创成果。
+### 过关判据
 
-| 阶段 | 内容 | 验收 |
+- 能用自己的话解释 TTFT、ITL、goodput 三者的区别，并说明为什么优化必须锁定同一个 SLO；
+- 有一份可复跑的基线记录，别人照着命令能得到同量级的结果；
+- 知道当前配置下瓶颈是"排队""计算"还是"带宽"，哪怕只是粗判。
+
+对应章节：[快速开始](/introduction/getting-started)、[推理的两阶段](/part1/prefill-and-decode)、[性能压测平台](/part4/load-testing-platform)、[附录 D · 基准测试](/appendix/benchmarks)。
+
+## 2. L1：扒掉 Python 层，理解 ATen 与 dispatch
+
+**这一级解决**：一个 `torch.nn.functional.silu(x)` 到底经过了哪些层，哪一层在花时间。
+
+### 为什么这一级不可跳
+
+所有推理引擎都站在同一个底座上：PyTorch 的算子库（ATen）与它的分发机制（dispatcher）。引擎的"自定义算子""图捕获""inference_mode"这些优化，全部是在这条链路上做减法。不理解链路，就只能记住"某引擎这样写比较快"，无法判断它为什么快、在什么条件下不快。
+
+更实际的理由：**dispatch 是框架开销的主要来源之一**。小算子高频调用时，Python 解释、参数打包（boxing）、dispatch 查表、TensorIterator 的布局重排，可能比 kernel 本身还贵。分不清这段开销，就会在错误的层做优化。
+
+### 做什么
+
+三个实验，逐个把黑箱打开：
+
+| 实验 | 动作 | 观察点 |
 |---|---|---|
-| 第 3–4 月 | 第 10、11、15–17 章 | 设计 PD 分离 + 异构集群的容量模型；建立 SLO 看板与成本核算 |
-| 第 5–6 月 | 第 18–21、23 章 + 附录 F | 完成一次开源引擎贡献或内部优化落地；维护自己的开放问题清单 |
+| dispatch 表 | 导出某个算子的注册表 | 同一个算子注册在哪些 dispatch key 上、优先级如何 |
+| 层级计时 | 用 profiler 同时抓 CPU 与 CUDA | `aten::silu` 的 CPU 时间与 kernel 时间是否同一量级 |
+| 推理模式 | 对比默认 / `no_grad` / `inference_mode` | 到 kernel 之前的路径短了多少、显存与耗时如何变化 |
 
-专家级的**选做深化**（按业务相关性挑一到两个，不要全做）：
+```python
+import torch
 
-| 深化方向 | 页面 | 适合谁 |
-|---|---|---|
-| 新硬件代际 | [第 7 章](/part2/accelerators) | 负责采购与选型 |
-| 新模型范式 | [深挖 · 混合线性注意力](/part1/hybrid-linear-attention)、[深挖 · 扩散语言模型](/part1/diffusion-llm-inference) | 负责模型接入与评测 |
-| 缓存契约与计费 | [延伸 · Prompt 缓存语义](/part3/prompt-cache-semantics)、[计量计费](/part3/metering-billing) | 负责商业化与账务 |
-| 延迟工程 | [深挖 · 请求生命周期](/part3/request-lifecycle) | 负责线上 SLO |
+# 1) 看 dispatch 注册表：同一个算子在不同后端/功能键上的实现
+print(torch._C._dispatch_dump_table("aten::silu"))
 
-检查清单：
-
-```text
-[ ] 从零搭建并通过 SLO 验收的 MaaS 平台（第 22 章全流程）
-[ ] 提出并验证一项针对自有工作负载的优化（含 A/B 与成本影响）
-[ ] 跟踪附录 B/C 的生态动态，能对新技术做准入评估
-[ ] 形成个人/团队的技术雷达（采用 / 试点 / 观望 / 淘汰）
+# 2) 看一次调用在 CPU 侧与 GPU 侧各花多少
+from torch.profiler import profile, ProfilerActivity
+x = torch.randn(4096, 4096, device="cuda")
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    for _ in range(50):
+        torch.nn.functional.silu(x)
+print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
 ```
 
-## 引擎优化轨（6 个月）
+**应该看到什么**：dispatch 表里同一个算子出现在多个 key 下（CPU、CUDA、Autograd、Quantized 等），顺序体现优先级；profiler 表里 CPU 侧总时间与 CUDA 侧总时间分开列出。若 CPU 侧占比高而 kernel 很短，说明瓶颈在调用与 dispatch，不在算力。
 
-**目标**：走完"写 kernel → 接进引擎 → 用数据证明收益 → 提交 PR"的闭环。适合按[能力模型四轨](/part4/engineer-competency)选 K/C/E 轨的人。
+### 过关判据
 
-| 月 | 内容 | 交付 |
+- 能在纸上画出"Python → ATen 算子 → dispatch → 后端实现 → kernel"五层，并说出每层的一句话职责；
+- 能解释 `inference_mode` 与 `no_grad` 的差别不只是"关梯度"，而是 dispatch key 集合不同；
+- 能判断一个慢调用是框架开销还是 kernel 开销，并给出验证命令。
+
+对应章节：[深挖 · PyTorch 到 ATen 的 dispatch 链路](/part2/aten-dispatch-deep-dive)、[深挖 · 简单算子逐级实现](/part2/rmsnorm-kernel-ladder-deep-dive)。
+
+## 3. L2：手写算子，C++ → CUDA → Triton 三梯
+
+**这一级解决**：把一个数学式子变成能在 GPU 上跑、且能证明比基线快的代码。
+
+### 为什么是三梯，不是直接上 CUDA
+
+三梯分别解决三个不同的问题，跳过任何一梯都会留下盲区：
+
+| 梯 | 解决什么 | 不做的后果 |
 |---|---|---|
-| 1 | 第 2/3/8 章 + 实验 1 + [Kernel 编程](/part2/kernel-programming-deep-dive) | GEMM 阶梯报告 |
-| 2 | [CUTLASS / CuTe / Triton](/part2/cutlass-cute-triton-deep-dive) + [低比特 Kernel](/part2/low-bit-kernel-deep-dive) + [稀疏化](/part1/sparsity-pruning-deep-dive) + 实验 13/19 | Triton/CUTLASS/低比特对照报告 |
-| 3 | [FlashAttention 实现](/part2/flash-attention-implementation-deep-dive) + 实验 14/15 | FA 实现 + profiling 报告 |
-| 4 | 第 9 章 + [RDMA 与集合通信编程](/part2/rdma-collective-programming-deep-dive) + [计算通信 Overlap](/part2/compute-communication-overlap-deep-dive) + 实验 16/18 | 通信曲线 + overlap 归因 + 调优记录 |
-| 5 | [计算图优化与编译栈](/part2/graph-compiler-stack-deep-dive) + [源码地图](/part2/engine-source-map) | 图优化分析报告 |
-| 6 | [引擎特性落地](/part2/engine-feature-implementation) + 实验 17 | 可提交 PR + benchmark |
+| C++ 参考实现 | 语义基线：输入输出、边界、数值容差 | 没有对照，kernel 算错了也不知道 |
+| CUDA 实现 | 线程/共享内存/合并访存/规约的物理直觉 | 只会调库，遇到形状变化就性能塌方 |
+| Triton 实现 | 用 tile 抽象快速迭代，逼近手写性能 | 每个想法都要写一天 CUDA，试错成本过高 |
 
-Gate 与能力模型一致：第 2 月过 G2（会写），第 4–6 月过 G3（会改）。
+选 RMSNorm 作为载体，是因为它同时包含**逐元素变换**与**跨元素规约**，又足够短，能在一次实验里走完"正确性 → 带宽上限 → 调优"的完整闭环。
 
-## 持续跟踪机制
+### 做什么
 
-- 每月：浏览 llm-d / vLLM / SGLang / Mooncake 的 Release Notes；
-- 每季度：复审附录 B/C 与第 23 章开放问题清单；
-- 每年：重跑核心 benchmark，更新附录 D 的环境与数据。
+1. 用 PyTorch 写参考实现，固定随机种子与容差；
+2. 写 CUDA 版本，先用最简单的"一线程一元素 + 共享内存规约"，再按 roofline 调 block 大小与向量化；
+3. 写 Triton 版本，用 `tl.load` / `tl.sum` 表达同一逻辑；
+4. 三版对齐数值，再比较有效带宽（实测字节数 ÷ 耗时 ÷ 理论带宽）。
+
+```python
+# Triton 版 RMSNorm 的骨架（省略 mask 与边界处理，完整版见实验 13）
+import triton
+import triton.language as tl
+
+@triton.jit
+def rmsnorm_kernel(x_ptr, w_ptr, y_ptr, n_cols, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    rms = tl.sqrt(tl.sum(x * x, axis=0) / n_cols + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+    tl.store(y_ptr + row * n_cols + cols, (x / rms * w).to(tl.float32), mask=mask)
+```
+
+**应该看到什么**：三版输出最大绝对误差在 1e-5 量级（FP32 累加）；Triton 与 CUDA 的有效带宽达到同一量级；把 `BLOCK` 调到小于列数时出现明显回退（说明规约被拆成多趟）。若 CUDA 版明显慢于 Triton，先查是否漏了向量化加载与 shared memory bank conflict。
+
+### 过关判据
+
+- 能解释这个算子是 memory-bound 还是 compute-bound，并用算术强度（每字节浮点运算数）佐证；
+- 能给出"实测有效带宽 / 理论峰值带宽"的比值，并说明剩余差距来自哪里；
+- 能说出至少两个会让 kernel 性能塌方的形状或对齐条件。
+
+对应章节：[深挖 · Kernel 编程入门](/part2/kernel-programming-deep-dive)、[深挖 · 简单算子逐级实现](/part2/rmsnorm-kernel-ladder-deep-dive)、[深挖 · CUTLASS / CuTe / Triton](/part2/cutlass-cute-triton-deep-dive)、[实验 13 · GEMM Kernel 阶梯](/labs/gemm-kernel-lab)。
+
+## 4. L3：profile 归因，从"感觉慢"到证据链
+
+**这一级解决**：给定一个端到端变慢的现象，能拿出"瓶颈在这、证据是这、改动是这、收益是这"的完整链条。
+
+### 为什么不能只看 kernel 时间
+
+端到端时间由四类成分构成，任何一类都可能主导：
+
+| 成分 | 典型症状 | 先看什么 |
+|---|---|---|
+| 计算 | SM 利用率高、tensor pipe 忙 | 算术强度、MMA 利用率 |
+| 访存 | DRAM 吞吐接近峰值、SM 在等数据 | 实际带宽 / 峰值带宽、cache 命中 |
+| 启动与同步 | kernel 很短但数量极多、时间线有大段空隙 | launch 次数、stream 同步点 |
+| 框架与调度 | CPU 侧时间长、GPU 有空闲 | CPU 火焰图、批处理与排队 |
+
+### 做什么
+
+按"先粗后细"三步：
+
+1. **时间线**（Nsight Systems）：看 GPU 是否有空洞、CPU 是否在等、kernel 之间是否串行；
+2. **计数器**（Nsight Compute）：对可疑 kernel 抓 SM 占用率、DRAM 吞吐、warp stall 原因；
+3. **源码**：把 stall 原因映射回具体的访存模式或分支。
+
+```bash
+# 1) 抓时间线（示意，参数以官方文档为准）
+nsys profile -t cuda,nvtx,osrt -o timeline --force-overwrite true python bench.py
+
+# 2) 对单个 kernel 抓计数器
+ncu --set full --kernel-name regex:rmsnorm --launch-count 1 python bench.py
+
+# 3) 只看关键指标，避免被上百个计数器淹没
+ncu --metrics \
+  sm__throughput.avg.pct_of_peak_sustained_elapsed,\
+  gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,\
+  smsp__warps_active.avg.pct_of_peak_sustained_active \
+  python bench.py
+```
+
+**应该看到什么**：时间线上 GPU 空洞对应 CPU 段或同步点；NCU 里若 DRAM 吞吐接近峰值而 SM 吞吐低，说明是 memory-bound，继续调计算单元没有意义；若 `warps_active` 很低且 stall 原因是 `long_scoreboard`，说明在等全局内存，优先改访存而不是改指令。
+
+### 过关判据
+
+- 能做出一页归因报告：现象、时间线证据、计数器证据、根因、改动、收益、副作用；
+- 能区分"kernel 变快"与"端到端变快"，并解释差额去了哪里；
+- 知道 profiling 本身会扰动系统，结论要用不带 profiler 的 A/B 复核。
+
+对应章节：[深挖 · 性能归因](/part2/profiling-attribution-deep-dive)、[深挖 · 调试与诊断工具链](/part2/debugging-toolchain)、[实验 15 · Nsight 定位与优化](/labs/nsight-profiling-lab)。
+
+## 5. L4：读引擎源码，vLLM / SGLang / TRT-LLM
+
+**这一级解决**：把"文档说它支持某某"变成"我知道它在哪一行做这个决定"。
+
+### 为什么要读源码
+
+文档描述的是**设计意图**，源码定义的是**实际行为**。两者的差额，正是生产事故的来源：调度器在显存压力下先抢占谁、前缀缓存命中后怎样计费、PD 传输由哪一侧发起、chunked prefill 如何与 decode 混批——这些问题在文档里往往只有一句话，在源码里是一个分支。
+
+### 怎么读，而不是从第一行读
+
+按**请求生命周期**追三条主线，每条只追五个左右的关键文件：
+
+| 主线 | 要回答的问题 | 入口线索 |
+|---|---|---|
+| 请求进来之后 | 排队、分批、token 预算、抢占各在哪 | API server → scheduler → 调度输出 |
+| KV 怎么分配 | 块从哪来、命中怎么判定、满了怎么办 | block manager / cache engine |
+| 计算怎么下发 | 模型前向、CUDA Graph、采样、流式返回 | worker / model runner |
+
+三引擎的差异主要在**调度器**与**KV 管理**，所以读的时候不要平均用力：vLLM 先读 V1 调度循环与 KV connector，SGLang 先读 RadixAttention 与后端调度，TensorRT-LLM 先读 executor 与 KV cache manager。
+
+### 做什么
+
+1. 固定版本（tag 或 commit），把版本号写进笔记；
+2. 用调试器或日志在关键分支打断点，而不是只读代码；
+3. 每读一段，写一句"如果我是作者，为什么这样设计；换一种写法会付什么代价"；
+4. 用一个可复现的实验验证你的理解（改一个参数，观察行为是否如你所料）。
+
+**应该看到什么**：你能预测一次参数改动的结果，并在实验里得到同向结果。若预测失败，说明还有一个没读到的分支——这比读完全部文件更有价值。
+
+### 过关判据
+
+- 能画出所选引擎的请求生命周期图，标出排队、分批、KV 分配、传输、返回五个点；
+- 能回答至少十个"行为题"，例如：前缀缓存命中后，调度器怎样把命中 token 计入本 step 的预算；
+- 能定位一个真实 bug 或做一个小改动，并给出验证方法。
+
+对应章节：[深挖 · 引擎源码地图](/part2/engine-source-map)、[深挖 · 推理调度器设计](/part2/scheduler-deep-dive)、[深挖 · 引擎扩展开发指南](/part2/engine-plugin-development)、[实战 · 引擎特性落地](/part2/engine-feature-implementation)。
+
+## 6. L5：补网络与硬件，六道墙
+
+**这一级解决**：知道方案的物理上限在哪，从而在纸上就能否掉不成立的架构。
+
+### 六道墙
+
+| 墙 | 物理量 | 什么时候撞上 | 常见越墙手段 |
+|---|---|---|---|
+| 显存容量 | GB | 模型 + KV + 激活放不下 | 量化、并行切分、KV 卸载 |
+| HBM 带宽 | TB/s | decode 每 token 都要读一遍权重 | 量化权重、增大 batch、GQA/MLA |
+| PCIe 带宽 | GB/s | 权重加载、KV 上下卡、GDS 路径 | 多卡并行加载、GPUDirect、压缩 |
+| 机内互联 | GB/s | TP/EP 的 all-reduce / all-to-all | 拓扑感知并行、通信重叠、减少同步 |
+| 网络 | GB/s 与 μs | PD 传输、跨实例缓存、多机并行 | RDMA、多网卡聚合、逐层流水线 |
+| NUMA 与功耗/散热 | 时延、W、℃ | 跨 socket 访存、持续满载降频 | 绑核绑内存、功耗封顶、液冷 |
+
+**为什么把 NUMA 与功耗放在最后**：它们最容易被忽略，却最常解释"配置一样、结果不一样"。跨 NUMA 节点取 KV 会让有效带宽腰斩；持续满载触发降频会让压测的短时峰值无法外推到生产。
+
+### 做什么
+
+1. 给定模型、上下文长度、并发与 SLO，算一遍显存、带宽、网络三本账；
+2. 用工具验证账本：`nvidia-smi topo -m` 看拓扑，`numactl -H` 看 NUMA，`ib_write_bw` 看 RDMA 实际带宽；
+3. 把"理论峰值"与"实测有效值"的比值记录下来，作为后续容量规划的折扣系数。
+
+```bash
+# 拓扑与 NUMA
+nvidia-smi topo -m
+numactl -H
+
+# 机内与跨机带宽（需对应工具与设备）
+nvbandwidth -t device_to_host
+ib_write_bw -d mlx5_0 -F --report_gbits
+
+# 持续负载下看频率与功耗（是否触发降频）
+nvidia-smi --query-gpu=clocks.sm,power.draw,temperature.gpu --format=csv -l 1
+```
+
+**应该看到什么**：`nvidia-smi topo -m` 里 GPU 与网卡的亲和关系（`PIX`/`PXB`/`SYS`）决定该把 RDMA 流量绑到哪张卡；`numactl -H` 里每个 GPU 对应的 NUMA 节点应与你的绑核策略一致；持续压测时 SM 频率若明显低于标称 boost，说明撞上了功耗或温度墙。
+
+### 过关判据
+
+- 能在不跑实验的情况下，用公式判断一个方案是否被某道墙否掉；
+- 能解释"标称带宽"与"有效带宽"的差距来自哪里（协议开销、访存模式、拥塞、NUMA）；
+- 知道哪些数字必须实测、哪些可以按厂商规格做量级判断。
+
+对应章节：[深挖 · 硬件与网络的六道墙](/part2/hardware-network-walls-deep-dive)、[加速器架构基础](/part2/accelerators)、[深挖 · 集合通信算法与拓扑](/part2/collective-communication)、[部署工程篇 · GPU 硬件运维](/deploy-eng/gpu-hardware-ops)。
+
+## 7. 时间预算：每级大概多久
+
+下面的时间按"每周投入 8–10 小时"估算，全职学习可压缩一半左右；具体取决于你已有的 CUDA 与系统基础。
+
+| 级别 | 时间 | 判断"可以往下走"的信号 |
+|---|---|---|
+| L0 | 1–2 周 | 有自己的基线记录，能复跑出同量级数字 |
+| L1 | 1–2 周 | 能画出五层链路，能用 profiler 分开 CPU/CUDA |
+| L2 | 3–4 周 | 三版算子数值对齐，能解释带宽利用率 |
+| L3 | 2–4 周 | 能独立产出归因报告并做 A/B |
+| L4 | 1–2 个月 | 能预测一次参数改动的行为并验证 |
+| L5 | 持续 | 能在纸上否掉不成立的容量方案 |
+
+**六个月的引擎优化轨**（与旧版课程表对应，按"写 kernel → 接进引擎 → 用数据证明 → 提交 PR"组织）：
+
+| 月 | 重点 | 产物 |
+|---|---|---|
+| 1 | L0 + L1：基线、profiling、dispatch | 基线报告 + 链路笔记 |
+| 2 | L2：RMSNorm / GEMM 三梯 | 三版实现 + 带宽对比 |
+| 3 | L3：时间线与计数器 | 一份归因报告 |
+| 4–5 | L4：vLLM/SGLang 源码主线 | 生命周期图 + 十道行为题 |
+| 6 | L5 + 落地：容量账 + 一个小 PR | 容量表 + 可提交的改动 |
+
+**不要用时间当唯一标准**：有人两周过 L2，有人三个月还在调 bank conflict。gate 看的是产物与判据，不是日历。
+
+## 8. 五级阶梯的 gate 与产物
+
+| 级别 | 能回答的问题 | 产物 | 没过怎么办 |
+|---|---|---|---|
+| L0 | 现在多快、瓶颈在哪一类 | 基线记录 + 口径页 | 先别优化，补齐度量 |
+| L1 | 这次调用慢在框架还是 kernel | 五层链路图 + 一次 profiling | 回到 PyTorch 文档与 dispatcher 笔记 |
+| L2 | 这个算子理论上能多快 | 三版实现 + 带宽对比 | 先写参考实现，再谈优化 |
+| L3 | 端到端收益为什么与 kernel 收益不一致 | 归因报告 + A/B 数据 | 补时间线，别只看计数器 |
+| L4 | 引擎在某个分支为什么这样决策 | 生命周期图 + 行为题答案 | 固定版本，按主线追，不要通读 |
+| L5 | 这个架构在物理上是否成立 | 三本账 + 实测折扣系数 | 先算量级，再谈选型 |
+
+**不要跳级，但可以并行**：L4 与 L5 可以在 L3 之后同时推进；L0 的度量习惯必须从第一天保持。
+
+## 9. 常见路线错误
+
+| 错误 | 为什么错 | 纠正 |
+|---|---|---|
+| 直接抄一个高性能 kernel | 不知道它假设了什么形状与对齐，换个模型就塌 | 先写参考实现，再做 roofline 分析 |
+| 用单请求延迟推断集群收益 | 忽略了排队、批处理与抢占 | 在目标并发下压测 goodput |
+| 把博客里的加速比当承诺 | 口径不同，硬件与负载不同 | 只引结论连同条件，自己复现 |
+| 读源码从第一行开始 | 迷失在工具函数里 | 按请求生命周期追三条主线 |
+| 只看 GPU 利用率 | 利用率高也可能是无效功（抢占重算） | 同时看命中率、抢占率、goodput |
+| 忽略 NUMA 与功耗墙 | 配置相同、结果不同 | 记录拓扑与频率，纳入基线 |
+
+## 10. 这套路径与全书的映射
+
+| 阶梯 | 主读章节 | 配套实验 |
+|---|---|---|
+| L0 | 第 1–3 章、第 16 章 | 实验 4、6 |
+| L1 | 第 8 章 + ATen 深挖 | 实验 17 |
+| L2 | 第 7–8 章 + Kernel 三篇 | 实验 13、14、19 |
+| L3 | 第 8 章 + 性能归因 | 实验 15、18 |
+| L4 | 第 8、10、18 章 | 实验 1、3、17 |
+| L5 | 第 7、9 章 + 硬件六道墙 | 实验 16 |
+
+## 小结
+
+- 路径的顺序由依赖关系决定：先有度量，才有归因；先懂链路，才知道该改哪一层；先算物理上限，才能否掉不成立的方案。
+- 每一级的过关标准是"能回答什么问题、能产出什么证据"，不是"看完了哪几章"。
+- 手写算子的目的不是取代引擎，而是获得判断"这个 kernel 还有多少空间"的能力。
+- 读源码要按请求生命周期追主线，并用实验验证理解；读不懂的地方，往往正是系统设计的取舍点。
+- 硬件与网络不是背景知识，而是容量规划与架构决策的否决权。
+
+## 参考资料
+
+- [PyTorch Dispatcher（官方文档）](https://pytorch.org/docs/stable/notes/dispatcher.html)｜[TensorIterator（官方文档）](https://pytorch.org/docs/stable/notes/tensoriterator.html)
+- [vLLM 官方文档](https://docs.vllm.ai/)｜[SGLang 官方文档](https://docs.sglang.ai/)｜[TensorRT-LLM 官方文档](https://nvidia.github.io/TensorRT-LLM/)
+- [NVIDIA Nsight Systems 文档](https://docs.nvidia.com/nsight-systems/)｜[Nsight Compute 文档](https://docs.nvidia.com/nsight-compute/)
+- [Triton 官方文档](https://triton-lang.org/)｜[CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/)
+- [RDMA perftest 工具](https://github.com/linux-rdma/perftest)｜[NVIDIA nvbandwidth](https://github.com/NVIDIA/nvbandwidth)

@@ -57,6 +57,8 @@ export default defineConfig({
             { text: '深挖 · MLA 与矩阵吸收', link: '/part1/mla-deep-dive' },
             { text: '深挖 · 稀疏注意力：NSA 与 DSA', link: '/part1/sparse-attention-deep-dive' },
             { text: '深挖 · KV 压缩与驱逐', link: '/part1/kv-compression-and-eviction' },
+            { text: '深挖 · KV 压缩的 bit 账与误差界', link: '/part1/kv-compression-math-deep-dive' },
+            { text: '深挖 · 架构即缓存策略：KV 账本的代际演化', link: '/part1/kv-architecture-ledger-deep-dive' },
             { text: '深挖 · KV 链式哈希与命中率依赖', link: '/part1/kv-chain-hash-deep-dive' },
             { text: '深挖 · 混合线性注意力与状态缓存', link: '/part1/hybrid-linear-attention' },
             { text: '深挖 · PagedAttention 源码走读', link: '/part1/paged-attention-source-tour' },
@@ -125,6 +127,9 @@ export default defineConfig({
         { text: '深挖 · 引擎扩展开发指南', link: '/part2/engine-plugin-development' },
         { text: '深挖 · 推理引擎测试体系', link: '/part2/engine-testing' },
         { text: '深挖 · 调试与诊断工具链', link: '/part2/debugging-toolchain' },
+        { text: '深挖 · 性能归因：Roofline、计数器与时间线', link: '/part2/profiling-attribution-deep-dive' },
+        { text: '深挖 · 硬件与网络的六道墙', link: '/part2/hardware-network-walls-deep-dive' },
+        { text: '深挖 · KV 分片与放置：TP/CP/DP 下的副本账', link: '/part2/kv-sharding-and-placement-deep-dive' },
         { text: '深挖 · 单卡极致调优清单', link: '/part2/single-gpu-tuning' },
         {
           text: '引擎实现脊柱：从读到写',
@@ -191,7 +196,9 @@ export default defineConfig({
           items: [
             { text: '延伸 · Prompt 缓存语义与计费', link: '/part3/prompt-cache-semantics' },
             { text: '延伸 · 语义缓存：理论、攻击与工程', link: '/part3/semantic-caching' },
+            { text: '总览 · KV Cache 存储系统的八个方向', link: '/part3/kv-storage-system-overview' },
             { text: '深挖 · KV 存储介质分层与 GDS/GDR 直通', link: '/part3/kv-storage-media-deep-dive' },
+            { text: '深挖 · 存储层 KV 驱逐：从 Belady 到成本感知', link: '/part3/kv-eviction-policy-deep-dive' },
             { text: '深挖 · cache edits：从精确前缀匹配到部分匹配', link: '/part3/cache-edits-deep-dive' },
             { text: '延伸 · 多模态推理服务', link: '/part3/multimodal-serving' },
             { text: '延伸 · 语音推理服务：ASR、TTS 与实时双流', link: '/part3/speech-serving' },
@@ -259,7 +266,9 @@ export default defineConfig({
           items: [
             { text: '延伸 · Agentic 与 RL Rollout 推理', link: '/part4/agentic-rl-inference' },
             { text: '深挖 · KV 存储系统：3FS 与 Mooncake 架构对比', link: '/part4/kv-store-system-deep-dive' },
+            { text: '深挖 · KV 传输路径：prefetch、GDS/GDR 与小页打包', link: '/part4/kv-transfer-path-deep-dive' },
             { text: '实战 · 端到端性能调优手册', link: '/part4/performance-playbook' },
+            { text: '全景 · 推理优化的十个旋钮：预算、耦合与决策顺序', link: '/part4/inference-optimization-panorama' },
             { text: '延伸 · 推理评测与质量闭环', link: '/part4/eval-quality-loop' },
             { text: '延伸 · 模型发布、灰度与回滚', link: '/part4/model-release-canary' },
             { text: '实战 · 复现实验手册（8×H100）', link: '/part4/reproduction-lab' },

@@ -39,16 +39,32 @@ sidebar_position: 0.3
 第 5 天：读第 22 章的 Day 3–5 → 决定要不要上缓存与 PD 分离
 ```
 
+### 0.1 三条互补的线：能力、存储、系统
+
+书里有三条容易被混在一起、实际层次不同的线。按你当下的问题选：
+
+| 你的问题 | 这条线回答什么 | 入口 |
+|---|---|---|
+| 我怎么从"会调"变成"会改"？ | 学习路径：ATen → 手写算子 → profile → 引擎源码 → 硬件网络 | [附录 E · 学习路径](/appendix/learning-path) |
+| KV 到底该放哪、怎么搬、怎么省？ | KV 存储系统的八个方向与依赖链 | [总览 · KV Cache 存储系统的八个方向](/part3/kv-storage-system-overview) |
+| 十个优化旋钮先拧哪个、为什么收益不能相加？ | 推理优化的预算、耦合与决策顺序 | [全景 · 推理优化的十个旋钮](/part4/inference-optimization-panorama) |
+
+三条线不重复：第一条是**人的成长顺序**，第二条是**数据对象的生命周期**，第三条是**系统目标的预算分配**。同一个问题可以从任一条进入，但结论要回到同一套口径（goodput + 质量门禁）。
+
 ## 1. 主题域索引
 
 ### KV Cache（全书主线）
 
 ```text
-原理：KV Cache 内存管理 / PagedAttention 源码走读 / MLA 与矩阵吸收 / KV 压缩与驱逐
+原理：KV Cache 内存管理 / PagedAttention 源码走读 / MLA 与矩阵吸收 / KV 压缩与驱逐 /
+      KV 压缩的 bit 账 / 架构即缓存策略（KV 账本代际演化）
+存储：总览（八个方向）/ KV 存储介质分层与 GDS/GDR / 存储层 KV 驱逐 / KV 存储系统（3FS vs Mooncake）/
+      KV 传输路径（prefetch、GDS/GDR、小页打包）/ 链式哈希与命中率
+复用：前缀缓存 / RadixAttention / cache edits / Prompt 缓存语义与计费
+并行：KV 分片与放置（TP/CP/DP 的副本账）
 引擎：调度器设计 / Prefill 优化 / Decode 优化
-平台：KV Cache 基础设施（LMCache+Redis）/ Prompt 缓存语义与计费
-生态：KV 与数据传输生态
-专题：多模态 encoder 缓存 / 混合线性注意力状态缓存 / 端云 KV 传输（开放问题）
+平台：KV Cache 基础设施（LMCache+Redis）/ 多租户上下文管理
+生态：KV 与数据传输生态 / 多模态 encoder 缓存 / 混合线性注意力状态缓存
 ```
 
 ### 性能与延迟
@@ -56,7 +72,8 @@ sidebar_position: 0.3
 ```text
 定量工具箱 / 注意力家族成本模型 / 推理调度器设计 / Prefill 优化 / Decode 优化 /
 投机解码数学 / 采样策略家族 / CUDA Graph 与编译栈 / 单卡极致调优 /
-计算通信 Overlap / 低比特 Kernel / MoE GroupGEMM /
+性能归因（Roofline、计数器与时间线）/ 推理优化十旋钮全景 /
+硬件与网络的六道墙 / 计算通信 Overlap / 低比特 Kernel / MoE GroupGEMM /
 请求生命周期与超时预算 / 流式实现 / 性能调优手册 / 复现实验手册
 ```
 
@@ -64,7 +81,7 @@ sidebar_position: 0.3
 
 ```text
 多卡协同 / 集合通信算法 / 计算通信 Overlap 实现 / 上下文并行 /
-MoE 服务工程 / MoE 架构原理 / MoE GroupGEMM /
+KV 分片与放置（TP/CP/DP 副本账）/ MoE 服务工程 / MoE 架构原理 / MoE GroupGEMM /
 部署拓扑图集 / 异构算力 / GPU 共享原语 / 新一代加速器
 ```
 
