@@ -1,0 +1,224 @@
+---
+title: 深挖 · 存储层 KV 驱逐：从 Belady 到成本感知
+description: 区分序列内 token 驱逐与存储层 page 驱逐，推导 Belady 上界、LRU/LRU-K/ARC/S3-FIFO 的失效场景，并给出感知链式哈希与重算成本的淘汰策略。
+sidebar_position: 3.39
+---
+
+# 深挖：存储层 KV 驱逐：从 Belady 到成本感知
+
+> 第 3 章讲的是"序列内丢哪些 token"，本页讲另一个问题：**KV 池满了，先丢哪个 page**。后者的代价不是"少一点上下文"，而是"下次命中失败、整段重算"，而且链式哈希会让驱逐一页连带失效一串。
+
+## 1. 两种驱逐，不要混用
+
+| 维度 | 序列内 token 驱逐 | 存储层 page 驱逐 |
+|---|---|---|
+| 对象 | 单个请求内的 token KV | 缓存池中的 page/chunk |
+| 触发 | 序列超过长度或显存预算 | 池容量达到上限 |
+| 影响范围 | 只影响该请求 | 影响所有共享该前缀的请求 |
+| 判据 | 注意力重要性 | 未来被访问的概率 × 重算成本 |
+| 正确性风险 | 质量静默下降 | 命中失败、重算，通常不返回错答案 |
+
+本页只讨论后者。序列内驱逐见[深挖 · KV 压缩与驱逐](/part1/kv-compression-and-eviction)。
+
+## 2. 第一性原理：淘汰在最小化什么
+
+缓存命中节省的是"重算成本"，未命中支付的是"重算时间 + 取回时间"。设第 i 个对象的大小为 s_i、下次访问距离为 d_i、未命中的代价为 c_i，则淘汰策略的目标是：
+
+```text
+最小化  Σ (未命中次数 × c_i)
+约束    Σ (驻留对象大小) ≤ 容量
+```
+
+如果知道未来访问序列，最优策略是 **Belady**：每次淘汰"下次访问最远"的对象。它是离线算法，不能直接用于生产，但它是**上界**——任何在线策略的命中率都不会超过它。用它做基准，可以判断"还有多少优化空间"。
+
+在线策略只能预测未来，于是产生不同的假设：
+
+| 策略 | 假设 | 失效场景 |
+|---|---|---|
+| FIFO | 越早进入越可能不再用 | 热点对象被周期性挤出 |
+| LRU | 最近用过的还会用 | 顺序扫描/一次性大前缀冲刷整个池 |
+| LFU | 用得多的会继续用 | 访问模式漂移后旧热点赖着不走 |
+| LRU-K | 看最近第 K 次访问 | K 大时冷启动慢、元数据多 |
+| ARC | 在工作集与扫描之间自适应 | 实现复杂、参数敏感 |
+| S3-FIFO | 多数对象只访问一次，用两个 FIFO 过滤 | 极端热点集中时不如精确频率 |
+| TinyLFU | 用频率草图做准入 | 草图精度与内存开销 |
+
+**没有普遍最优**：选择取决于访问分布。KV 前缀缓存的分布通常"少数系统提示极热、大量 RAG 文档只读一次"，这正是 S3-FIFO/TinyLFU 这类"过滤一次性访问"的策略占优的场景。
+
+## 3. KV 驱逐的特殊性：对象不是独立的
+
+通用缓存假设对象可以独立淘汰。KV 页不是：
+
+```text
+链式哈希：hash(page i) 依赖 hash(page i-1) 与 page i 的 token
+→ 淘汰 page i，page i+1、i+2 … 的哈希链断裂
+→ 后续页即使数据还在，也无法被判为“命中”
+```
+
+三个后果：
+
+1. **淘汰单位应是子树，不是单页**：在 radix tree 上从叶子往根淘汰；淘汰中间节点等于丢弃整棵子树；
+2. **共享前缀要引用计数**：多个请求共享同一前缀块时，只有引用归零才能淘汰；
+3. **命中率不能按页统计**：淘汰一页导致后续 N 页失效，损失是 N 倍。
+
+```text
+实际损失 = 被淘汰页及其后代页的 token 数 × 每 token 重算成本
+```
+
+所以"按页数算命中率"会系统性高估缓存效果；要按"失效的 token 数"算。
+
+## 4. 成本感知：不是所有未命中都一样贵
+
+通用缓存把每次未命中当成同价。KV 不是：重算一个长前缀比重算一个短前缀贵，重算一个高价值请求比低价值请求贵。
+
+**GreedyDual-Size-Frequency（GDSF）** 一类的做法给每个对象一个优先级：
+
+```text
+priority_i = (访问频率_i × 未命中代价_i) / 大小_i + 老化项
+```
+
+淘汰优先级最低者。三个因子分别对应：
+
+| 因子 | 含义 | KV 场景的取值 |
+|---|---|---|
+| 访问频率 | 未来还会不会被读 | 近期命中计数 |
+| 未命中代价 | 重算一次多贵 | 前缀 token 数 × 单位算力成本 |
+| 大小 | 占多少容量 | page/chunk 字节 |
+| 老化项 | 防止旧热点赖着 | 随时间衰减 |
+
+**为什么除以大小**：同样 1 GB 容量，存 10 个热的小块比存 1 个冷的大块更划算。但 KV 块大小差异大、且共享前缀会改变实际大小，计算时要按"独占字节"而不是"逻辑字节"。
+
+## 5. TTL 与版本：驱逐的另一种形式
+
+KV 池的失效不只由容量触发，还由**版本**触发：
+
+```text
+权重更新 / 量化方案切换 / 布局版本变化 / 驱逐策略版本变化
+→ 缓存键变化 → 整池 KV 逻辑失效
+```
+
+这类失效比容量驱逐更彻底：容量驱逐是"丢一部分"，版本失效是"全丢"。所以 TTL 的设计要与发布节奏对齐：
+
+| 场景 | TTL 建议 | 理由 |
+|---|---|---|
+| 版本稳定、前缀复用高 | 长 TTL + 容量淘汰 | 让热前缀长期驻留 |
+| 频繁发布 | TTL 短于发布周期 | 避免发布后读到旧版本 |
+| 多租户 | 按租户命名空间设 TTL | 防止租户数据长期滞留 |
+| 合规要求 | TTL 由数据保留策略决定 | 缓存也属于数据 |
+
+**注意**：TTL 到期与容量淘汰是两套机制，可能同时触发。排查命中率异常时，先确认是哪一套在丢块。
+
+## 6. 仿真：不同策略在同一 trace 上的差距
+
+```python
+import random
+from collections import OrderedDict, deque
+
+def gen_trace(n=20000, hot=20, cold=2000, hot_ratio=0.7):
+    """70% 访问集中在 20 个热对象，30% 均匀落在 2000 个冷对象。"""
+    rng = random.Random(0)
+    return [rng.randrange(hot) if rng.random() < hot_ratio else rng.randrange(hot, hot + cold)
+            for _ in range(n)]
+
+def lru(trace, cap):
+    cache, hits = OrderedDict(), 0
+    for x in trace:
+        if x in cache:
+            hits += 1; cache.move_to_end(x)
+        else:
+            cache[x] = 1
+            if len(cache) > cap: cache.popitem(last=False)
+    return hits / len(trace)
+
+def fifo(trace, cap):
+    cache, q, hits = set(), deque(), 0
+    for x in trace:
+        if x in cache:
+            hits += 1
+        else:
+            cache.add(x); q.append(x)
+            if len(cache) > cap: cache.discard(q.popleft())
+    return hits / len(trace)
+
+def s3fifo(trace, cap, small_ratio=0.1):
+    """简化版：小 FIFO 过滤一次性访问，大 FIFO 存复访对象。"""
+    small_cap = max(1, int(cap * small_ratio))
+    small, main, freq, hits = deque(), deque(), {}, 0
+    for x in trace:
+        if x in small or x in main:
+            hits += 1; freq[x] = min(3, freq.get(x, 0) + 1)
+            continue
+        small.append(x)
+        if len(small) > small_cap:
+            y = small.popleft()
+            if freq.get(y, 0) >= 1:
+                main.append(y)
+            else:
+                freq.pop(y, None)
+        while len(main) > cap - small_cap:
+            main.popleft()
+    return hits / len(trace)
+
+trace = gen_trace()
+for cap in (50, 100, 200):
+    print(f"cap={cap:3d} LRU={lru(trace,cap):.3f} FIFO={fifo(trace,cap):.3f} S3FIFO={s3fifo(trace,cap):.3f}")
+```
+
+**应该看到什么**：在"少数极热 + 大量一次性"的分布下，FIFO 最低；简化版 S3-FIFO 在小容量时略高于 LRU，容量变大后与 LRU 接近。真实 S3-FIFO 的收益需要生产 trace 验证，不能把这个合成结果当结论——它只说明"策略差异随容量与分布变化"。若你的 trace 是"热点缓慢漂移"，结论可能反过来。
+
+## 7. 工程实现：把策略落到 KV 池
+
+| 决策 | 建议 | 原因 |
+|---|---|---|
+| 淘汰单位 | radix 子树 / 引用计数归零的块 | 避免链式失效 |
+| 元数据 | 频率计数用草图，别用精确哈希 | 内存与锁竞争 |
+| 并发 | 分片 + 每分片独立淘汰 | 全局 LRU 的锁是瓶颈 |
+| 驱逐顺序 | 先冷租户、再冷前缀、最后热前缀 | 保护共享系统提示 |
+| 可观测 | 命中率、驱逐量、失效 token 数、重算成本 | 只看命中率会误判 |
+| 与路由联动 | 驱逐后通知路由层 | 否则路由仍把请求发往无缓存的实例 |
+
+**一个容易忽略的点**：驱逐是本地决策，但命中是全局行为。实例 A 驱逐了一个块，路由层仍以为 A 有缓存，把请求发过去，结果 A 未命中、B 有缓存却没用上。解决要么让路由层订阅驱逐事件，要么把"缓存位置"做成带 TTL 的软状态。
+
+## 8. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| 访问分布是纯扫描 | LRU 被冲刷，任何频率策略都难救 | 是否该按前缀分组/分区 |
+| 对象大小差异极大 | "按个数"的命中率失真 | 按字节与重算成本加权 |
+| 共享前缀多 | 引用计数与子树淘汰改变收益 | 独占字节与引用计数 |
+| 驱逐与 PD 传输共存 | 传输中的块被驱逐，对端收到不完整 KV | 传输期间 pin |
+| 版本失效 | TTL 与容量淘汰同时触发，命中率骤降 | 发布节奏与缓存键 |
+| 只优化命中率 | 命中便宜但重算更便宜的块没有价值 | 用 goodput/成本口径 |
+| 多租户隔离 | 全局淘汰会让大租户挤掉小租户 | 配额与分层淘汰 |
+
+## 9. 验证手段
+
+```bash
+# 1) Redis 作为 L3 时的淘汰策略与统计（字段以官方文档为准）
+redis-cli CONFIG GET maxmemory-policy
+redis-cli INFO stats | grep -E "keyspace_hits|keyspace_misses|evicted_keys"
+
+# 2) 引擎侧前缀缓存指标（指标名以官方文档为准）
+curl -s localhost:8000/metrics | grep -E "prefix_cache_(hits|queries)|num_preemptions"
+
+# 3) 用生产 trace 回放比较策略（示意：把 trace 喂给第 6 节脚本）
+python3 replay.py --trace prod_trace.jsonl --policy s3fifo --capacity 500
+```
+
+**应该看到什么**：`evicted_keys` 持续增长说明容量不足或 TTL 太短；`keyspace_hits / (hits + misses)` 是 Redis 层命中率，不等于端到端命中率；引擎侧前缀缓存命中率与驱逐量要一起看，命中率高但驱逐量也高，说明池子在抖动。
+
+## 小结
+
+- 存储层驱逐影响所有共享前缀的请求，序列内驱逐只影响单请求质量；Belady 是离线上界，在线策略取决于访问分布，没有普遍最优。
+- KV 页不独立：链式哈希决定淘汰要按子树与引用计数，命中率要按失效 token 数算，不能按页数算。
+- 未命中代价不同，成本感知（频率 × 重算成本 / 独占字节）比单纯 LRU 更贴近 KV 场景。
+- TTL 与版本失效是另一套驱逐机制，必须与发布节奏对齐；驱逐是本地决策、命中是全局行为，路由层必须知道缓存位置变化。
+
+## 参考资料
+
+- [Belady, A Study of Replacement Algorithms for a Virtual-Storage Computer（IBM Systems Journal, 1966）](https://dl.acm.org/doi/10.1147/sj.52.0078)
+- [LRU-K（O'Neil et al., 1993）](https://dl.acm.org/doi/10.1145/170035.170081)｜[ARC（FAST'03）](https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache)
+- [FIFO Queues are All You Need for Cache Eviction（SOSP'23）](https://dl.acm.org/doi/10.1145/3600006.3613147)
+- [TinyLFU（W-TinyLFU, 2015）](https://arxiv.org/abs/1512.00727)
+- [GDSF: Cost-Aware Replacement（Cherkasova, 1998）](https://www.hpl.hp.com/techreports/98/HPL-98-69.pdf)
+- [深挖 · KV 链式哈希与命中率依赖](/part1/kv-chain-hash-deep-dive)｜[第 14 章 · KV Cache 基础设施](/part3/kv-cache-infra)

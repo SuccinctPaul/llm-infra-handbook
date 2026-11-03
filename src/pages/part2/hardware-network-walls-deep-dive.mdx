@@ -1,0 +1,259 @@
+---
+title: 深挖 · 硬件与网络的六道墙
+description: 用容量、带宽、时延与功耗四类物理量给推理系统划上限：HBM、PCIe、NVLink、RDMA、NUMA 与功耗散热，每道墙给算账公式与验收命令。
+sidebar_position: 2.43
+---
+
+# 深挖：硬件与网络的六道墙
+
+> 架构方案在纸上是否成立，取决于它有没有撞上六道物理墙。本页不列硬件参数表，而是给每道墙一个**算账公式 + 撞墙判据 + 越墙手段**，让你在买卡之前就能否掉不成立的方案。
+
+## 1. 问题定义
+
+推理系统的性能问题，最终都会落到四类物理量上：
+
+```text
+容量：放不放得下        （GB）
+带宽：喂不喂得饱        （GB/s）
+时延：等不等得起        （μs / ms）
+功耗：撑不撑得住        （W / ℃）
+```
+
+"六道墙"是把这四类量按数据路径排开：
+
+| # | 墙 | 物理量 | 典型瓶颈场景 |
+|---|---|---|---|
+| 1 | 显存容量 | GB | 模型 + KV + 激活放不下 |
+| 2 | HBM 带宽 | TB/s | decode 每 token 读一遍权重 |
+| 3 | PCIe 带宽 | GB/s | 权重加载、KV 上下卡、GDS 路径 |
+| 4 | 机内互联 | GB/s | TP/EP 的 all-reduce 与 all-to-all |
+| 5 | 网络 | GB/s 与 μs | PD 传输、跨实例缓存、多机并行 |
+| 6 | NUMA 与功耗/散热 | 时延、W、℃ | 跨 socket 访存、持续满载降频 |
+
+术语速查：HBM 是 GPU 上的高带宽显存；PCIe 是主机与设备之间的通用总线；NVLink 是 GPU 之间的高速互联；RDMA 是"网卡直接读写远端内存、不经过对方 CPU"的传输方式；NUMA 是"CPU 访问不同内存节点代价不同"的硬件布局。
+
+## 2. 墙 1：显存容量
+
+### 算账
+
+```text
+显存需求 = 权重 + KV Cache + 激活与 workspace + 框架开销
+权重     = 参数量 × 每参数字节（FP16 2 B、FP8 1 B、INT4 约 0.5 B）
+KV       = 层数 × 2 × KV 头数 × 头维度 × 序列长度 × 每元素字节
+```
+
+以 70B、80 层、8 个 KV 头、头维度 128、FP16 为例，每 token KV 约 320 KiB；32k 上下文、并发 32 时，仅 KV 就约 320 KiB × 32768 × 32 ≈ 320 GiB——**远超单卡 80 GB**。这就是长上下文必须做并行、量化或分层缓存的算术原因。
+
+### 撞墙判据
+
+- 启动时 OOM，或 `gpu_memory_utilization` 调到很高仍放不下；
+- 运行中抢占率持续大于 0（KV 池不够，调度器被迫换出）；
+- 并发上不去，且显存占用已接近上限。
+
+### 越墙手段
+
+| 手段 | 省的是 | 代价 |
+|---|---|---|
+| 权重量化 | 权重字节 | 精度、kernel 支持 |
+| KV 量化 | KV 字节 | 精度、scale 校准 |
+| TP/PP/EP | 单卡权重与 KV | 通信、复杂度 |
+| KV 分层卸载 | 显存驻留量 | 带宽、命中率 |
+| 限制上下文与并发 | KV 总量 | 产品能力 |
+
+## 3. 墙 2：HBM 带宽
+
+### 算账
+
+decode 的单步时间下限由"必须读多少字节"决定：
+
+```text
+单步下限 ≈ (权重字节 + 本步新增 KV 读取字节) / 有效 HBM 带宽
+```
+
+以 70B FP16（约 140 GB 权重）为例，HBM 峰值 3.35 TB/s 时，理论上限约 24 token/s；有效带宽打到七折，就只剩约 17 token/s。**这与 GPU 有多少算力无关**——decode 的算术强度太低，算力在等数据。
+
+### 撞墙判据
+
+- `gpu__dram_throughput` 接近峰值，SM 吞吐却不高；
+- 增大 batch 后吞吐上升（权重读取被摊薄），但单请求 ITL 变差；
+- 换更高算力但同带宽的卡，decode 吞吐没有改善。
+
+### 越墙手段
+
+- 减少字节：权重量化、KV 量化、GQA/MLA；
+- 摊薄读取：增大 batch、连续批处理；
+- 提高有效带宽：更好的访存布局、融合算子、避免重复读 KV。
+
+## 4. 墙 3：PCIe
+
+### 算账
+
+PCIe Gen5 x16 的双向理论带宽约 128 GB/s（单向约 64 GB/s），实际有效值通常是峰值的七到九成。它约束三类动作：
+
+```text
+权重冷启动：权重字节 / PCIe 有效带宽
+KV 上下卡：KV 字节 / PCIe 有效带宽
+GDS 路径：NVMe → PCIe → 显存，省掉的是主机内存 bounce buffer
+```
+
+一个 140 GB 的模型，走 64 GB/s 的 PCIe 冷启动下限约 2.2 s；如果每次都重新加载，扩缩容的"秒级"就无从谈起。权重加载的优化（并行读、GDS、预置镜像）本质上都在打这道墙。
+
+### 撞墙判据
+
+- 冷启动时间与模型大小近似线性，且远高于网络拉取时间；
+- `nvidia-smi` 或厂商工具显示 PCIe 吞吐接近上限；
+- KV 卸载后 decode 的 ITL 抖动与卸载量相关。
+
+### 越墙手段
+
+- 多卡并行加载、分层预取；
+- GPUDirect Storage（GDS）绕过主机内存；
+- 权重常驻、快照恢复、模型缓存；
+- 减少上下卡次数（把 KV 留在显存或近端介质）。
+
+## 5. 墙 4：机内互联
+
+### 算账
+
+TP 的每次前向要做 all-reduce，EP 要做 all-to-all。通信量随并行度与 batch 变化：
+
+```text
+TP all-reduce 单步字节 ≈ 2 × (N-1)/N × 激活字节     （ring 算法量级）
+通信时间 ≈ 字节 / 有效互联带宽 + 固定时延
+```
+
+NVLink 4 的单 GPU 双向带宽约 900 GB/s（H100 量级），而 PCIe Gen5 只有约 64 GB/s 单向——**同一份通信量，走 PCIe 比走 NVLink 慢一个数量级**。这就是"TP 要留在 NVLink 域内"的算术依据。
+
+### 撞墙判据
+
+- 并行度提高后吞吐不升反降；
+- 时间线上通信 kernel 与计算串行，没有 overlap；
+- 跨机 TP 的通信时间占比随序列长度线性上升。
+
+### 越墙手段
+
+- 拓扑感知放置：TP 放机内，PP/DP 跨机；
+- 通信重叠：计算与 all-reduce 分块流水；
+- 换并行策略：EP/CP 替代大 TP；
+- 压缩通信：FP8 all-reduce、梯度/激活压缩（需精度验收）。
+
+## 6. 墙 5：网络
+
+### 算账
+
+网络有两个约束，缺一不可：
+
+```text
+带宽约束：QPS × 单请求 KV 字节 ≤ 链路总带宽
+时延约束：单请求传输时间 = KV 字节 / 有效带宽 + RTT
+```
+
+100 GbE 的理论带宽是 12.5 GB/s，400 GbE 是 50 GB/s。一个 2k token、640 MiB KV 的请求，走 100G 单链路仅 wire 时间就约 54 ms；若要支撑 50 QPS，需要 50 × 640 MiB/s ≈ 32 GB/s，至少 3 条 100G 或 1 条 400G 才够。
+
+**带宽时延积（BDP）**常被忽略：要跑满 400G、RTT 为 2 μs，链路上必须有约 100 KB 的在途数据。小消息逐条发，永远跑不满带宽——这就是 KV 小页需要打包发送的物理原因。
+
+### 撞墙判据
+
+- `ib_write_bw` 实测远低于线速（先查消息大小与队列深度）；
+- PD 场景下 TTFT 随 QPS 上升而线性恶化（拥塞）；
+- 跨机并行时通信时间不随计算重叠而被隐藏。
+
+### 越墙手段
+
+- RDMA/RoCE、GPUDirect RDMA；
+- 多网卡聚合、按流分片；
+- 逐层流水线、预取、消息打包；
+- 缓存感知路由，减少跨机传输次数。
+
+## 7. 墙 6：NUMA 与功耗/散热
+
+### NUMA
+
+多 socket 机器上，CPU 访问远端内存的带宽更低、时延更高；GPU 挂在某个 PCIe 根复合体下，与特定 socket 更"近"。跨 NUMA 取 KV 或做数据预处理，会让有效带宽下降一档（具体幅度取决于平台）。
+
+**判据**：同一份代码，绑核与不绑核的吞吐差异超过噪声带；`numactl -H` 显示 GPU 与网卡不在同一节点。
+
+**手段**：`numactl --cpunodebind` / `--membind`、GPU 与网卡同 socket 放置、避免跨节点做 KV 拷贝。
+
+### 功耗与散热
+
+GPU 的 boost 频率依赖功耗与温度余量。持续满载时，芯片会降频到可持续功率；短时压测的峰值不能直接外推到生产。
+
+**判据**：长压测（十分钟以上）的吞吐比短压测低，且 `nvidia-smi` 显示 SM 频率下降、温度接近上限。
+
+**手段**：功耗封顶换稳定性、液冷/风道优化、按可持续频率做容量规划、把降频折损写进容量折扣系数。
+
+## 8. 把六道墙算成一张表
+
+```python
+def walls(params_b, kv_kib_per_token, seq_len, concurrency,
+          hbm_gbs=3350, pcie_gbs=64, net_gbs=12.5):
+    """量级估算：返回容量、带宽、网络三本账（不是性能承诺）。"""
+    weights_gb = params_b * 2                       # FP16 权重
+    kv_gb = kv_kib_per_token * 1024 * seq_len * concurrency / 1e9
+    decode_tps = hbm_gbs / weights_gb               # 单请求上限（忽略 KV 读取）
+    transfer_s = kv_gb / net_gbs                    # 单请求 KV 传输下限
+    return {
+        "weights_gb": round(weights_gb, 1),
+        "kv_gb": round(kv_gb, 1),
+        "decode_tps_ceiling": round(decode_tps, 1),
+        "kv_transfer_s": round(transfer_s, 3),
+    }
+
+print(walls(70, 320, 32768, 32))   # 70B、320 KiB/token、32k、并发 32
+print(walls(8, 128, 8192, 64))     # 8B、128 KiB/token、8k、并发 64
+```
+
+**应该看到什么**：70B 在 32k × 32 并发下 KV 约 320 GiB，单卡放不下；8B 的 KV 约 64 GiB，仍超过单卡但可通过 TP/量化解决。decode 上限只与权重字节和带宽有关，与并发无关；KV 传输时间只与网络带宽有关，与 GPU 算力无关。
+
+若结果与你的直觉不符，先核对三个假设：每参数字节、每 token KV 字节、有效带宽折扣。**这三个数决定了所有结论**，不要用标称峰值替代有效值。
+
+## 9. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| 用标称峰值做容量规划 | 有效带宽通常只有峰值的五到九成 | 实测折扣系数 |
+| 混布与 MIG | 带宽、L2、算力被分片或邻居争用 | 隔离环境复测 |
+| 模型是 MoE | 权重读取按激活专家算，不是全量 | 激活参数量与路由分布 |
+| 网络走 TCP 而非 RDMA | 时延与 CPU 开销显著上升 | 协议与消息大小 |
+| 短时压测外推到生产 | 功耗墙导致持续频率更低 | 十分钟以上长压测 |
+| 只看单卡规格 | 拓扑（NVLink/PCIe/NUMA）决定实际带宽 | `nvidia-smi topo -m` |
+
+## 10. 验证手段
+
+```bash
+# 拓扑：GPU 之间、GPU 与网卡之间是 NVLink、PCIe 还是跨 NUMA
+nvidia-smi topo -m
+numactl -H
+
+# 机内带宽（需 nvbandwidth）
+nvbandwidth -t device_to_device
+nvbandwidth -t device_to_host
+
+# 跨机 RDMA：从小到大扫消息，找带宽拐点
+for s in 4096 65536 1048576 8388608; do
+  ib_write_bw -d mlx5_0 -s $s -F --report_gbits | tail -1
+done
+
+# 持续负载下的频率、功耗与温度
+nvidia-smi --query-gpu=clocks.sm,power.draw,temperature.gpu,utilization.gpu \
+  --format=csv -l 5
+```
+
+**应该看到什么**：`nvidia-smi topo -m` 中同机 GPU 之间应为 `NV#`，跨机为 `SYS`；`nvbandwidth` 的 device-to-host 结果应接近 PCIe 有效带宽；RDMA 扫描中消息越大带宽越接近线速，小消息受时延限制明显；持续负载下频率若持续低于 boost 标称值，说明撞上了功耗或温度墙，容量规划要按实测频率打折。
+
+## 小结
+
+- 六道墙分别约束容量、带宽、时延与功耗；每道墙都有可算的上限，不需要等压测才发现方案不成立。
+- decode 撞的是 HBM 带宽墙，prefill 更多撞算力与机内互联墙；两者优化方向相反，是 PD 分离的物理基础。
+- PCIe 与网络墙决定"数据搬得动吗"，NUMA 与功耗墙决定"实测能不能达到标称"。
+- 所有容量规划都应使用**有效带宽**而非标称峰值，并把折扣系数写进文档。
+- 拓扑不是部署细节，而是并行策略与网卡绑定的前置条件。
+
+## 参考资料
+
+- [NVIDIA H100 Tensor Core GPU（架构与规格）](https://www.nvidia.com/en-us/data-center/h100/)
+- [NVIDIA GPUDirect Storage 文档](https://docs.nvidia.com/cuda/gpudirect-storage/)｜[GPUDirect RDMA 文档](https://docs.nvidia.com/cuda/gpudirect-rdma/)
+- [PCI-SIG PCIe 5.0 规范概览](https://pcisig.com/specifications)｜[NVLink 与 NVSwitch](https://www.nvidia.com/en-us/data-center/nvlink/)
+- [RDMA perftest](https://github.com/linux-rdma/perftest)｜[NVIDIA nvbandwidth](https://github.com/NVIDIA/nvbandwidth)
+- [深挖 · 集合通信算法与拓扑](/part2/collective-communication)｜[加速器架构基础](/part2/accelerators)｜[深挖 · KV 传输路径](/part4/kv-transfer-path-deep-dive)

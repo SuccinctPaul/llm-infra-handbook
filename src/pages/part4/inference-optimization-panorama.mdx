@@ -1,0 +1,281 @@
+---
+title: 全景 · 推理优化的十个旋钮：预算、耦合与决策顺序
+description: 把并行、融合、量化、投机解码、调度、负载均衡、PD 分离、通信库、KV Cache 与 SLO 放进同一张预算表：先算上限，再判断耦合，最后按代价排序。
+sidebar_position: 4.34
+---
+
+# 全景：推理优化的十个旋钮：预算、耦合与决策顺序
+
+> 优化项不是一张可以逐条打勾的清单。它们共享同一份算力、带宽、显存与时间预算，改一个会移动另一个的瓶颈。本页先给预算方程，再给耦合矩阵，最后给决策顺序——目的是让"下一步该做什么"有依据，而不是靠试。文中涉及的引擎参数与默认值以官方文档为准。
+
+术语先对齐：PD 分离指把 prefill 与 decode 拆到不同实例；SLO 是服务等级目标（如 TTFT P99 ≤ 1 s）；goodput 是满足 SLO 的有效吞吐；TP/PP/DP/EP/CP 分别是张量/流水/数据/专家/上下文并行。
+
+**前置**：本页假设你已理解[第 2 章](/part1/prefill-and-decode)的两阶段与[附录 E](/appendix/learning-path) L0 的度量口径；不熟悉某个旋钮时，先跳到对应深挖页，再回来看耦合关系。
+
+## 1. 问题定义
+
+推理系统的目标不是"最快"，而是在 SLO 约束下最大化有效吞吐：
+
+```text
+最大化 goodput
+约束：TTFT P99 ≤ 目标、ITL P99 ≤ 目标、错误率 ≤ 目标、质量 ≥ 目标
+```
+
+goodput 的定义必须带 SLO，否则数字不可比：
+
+```text
+goodput = 单位时间内满足全部 SLO 的完成请求数（或输出 token 数）
+```
+
+这个定义把十个旋钮串了起来：它们要么改变延迟预算，要么改变并发容量，要么改变单位成本。
+
+## 2. 延迟预算：时间花在哪，决定该拧哪个旋钮
+
+### 2.1 TTFT 的分解
+
+```text
+TTFT = 排队 + prefill 计算 + KV 传输（PD 场景）+ 首 token 采样
+```
+
+| 成分 | 量级公式 | 主要旋钮 |
+|---|---|---|
+| 排队 | Little 定律：队列长度 / 到达率 | 调度、扩容、路由 |
+| prefill | 2 × P × ISL / F_eff + attention 项 | 并行、融合、chunked prefill、稀疏注意力 |
+| KV 传输 | 单请求 KV 字节 / 有效带宽 | PD 分离、逐层流水、GDR |
+| 首 token | 采样与后处理 | 融合、批处理 |
+
+### 2.2 ITL 的分解
+
+```text
+ITL ≈ 单步 decode 时间 + 调度抖动
+单步 ≈ max(权重读取 / 带宽, 计算 / 算力) + KV 读取 / 带宽 + 通信
+```
+
+decode 的算术强度低，通常由权重读取主导：
+
+```text
+单步下限 ≈ 权重字节 / 有效 HBM 带宽
+```
+
+以 70B FP16、单卡 80 GB、3.35 TB/s 为例：权重 140 GB 需要 TP=8，每卡约 17.5 GB，单步下限约 5.2 ms；叠加 KV 读取与通信，实际 ITL 通常高于这个下限。
+
+### 2.3 并发容量
+
+```text
+最大并发 ≈ KV 池容量 / 单请求 KV 字节
+单请求 KV = (ISL + OSL) × 每 token KV
+```
+
+这条式子把"上下文长度""并发""显存"三者锁在一起：任何两个确定，第三个就被确定。
+
+## 3. 十个旋钮：各自改哪一项预算
+
+| # | 旋钮 | 主要作用 | 代价 | 什么时候有效 |
+|---|---|---|---|---|
+| 1 | 并行（TP/PP/EP/CP/DP） | 分摊权重与 KV，扩展容量 | 通信、气泡、复制 | 单卡放不下或算力不够 |
+| 2 | 算子融合 | 减少 launch 与中间读写 | 实现复杂度、可捕获性 | 小 batch、decode、固定形状 |
+| 3 | 量化 | 减少权重/KV 字节 | 精度、kernel 支持 | memory-bound 且精度可验收 |
+| 4 | 投机解码 | 每步多出 token | 额外算力、接受率依赖 | 低 batch、输出确定性高 |
+| 5 | 调度（chunked prefill、continuous batching） | 混批、降抖动、提吞吐 | 实现复杂、ITL 波动 | 流量混合、长短请求共存 |
+| 6 | 负载均衡/路由 | 分配请求、提升缓存命中 | 状态与一致性 | 多实例、前缀共享 |
+| 7 | PD 分离 | 消除 prefill/decode 干扰 | 传输、运维、容量规划 | ISL 与 OSL 都有规模 |
+| 8 | 通信库与拓扑 | 提高集合通信效率 | 调参、硬件绑定 | 多卡/多机并行 |
+| 9 | KV Cache（前缀、分层、驱逐） | 省重算、扩容量 | 存储、传输、一致性 | 前缀复用高、长上下文 |
+| 10 | SLO 与容量策略 | 定义目标与余量 | 产品权衡 | 始终 |
+
+**这张表的读法**：先看"什么时候有效"，再看"代价"。一个旋钮在错误的前提下，收益可以是零甚至为负。
+
+### 3.1 四个旋钮的定量直觉
+
+**并行不是一条轴。** 图中"多 P 并行"指 TP/PP/DP/EP/CP 这套并行策略，不是"多个 Prefill 实例"——后者属于 PD 分离里的 P 池扩缩。它们对预算的影响不同：
+
+```text
+TP：单卡权重 ↓、通信 ↑、超过 KV 头数后 KV 复制
+PP：单卡层数 ↓、流水气泡 ↑、ITL 地板不随 P 下降
+CP：单卡 KV ↓、attention 跨 rank 通信 ↑
+DP：容量 ↑、缓存副本 ↑（命中率被摊薄）
+EP：专家权重 ↓、all-to-all ↑、KV 不变
+```
+
+**融合的收益上限**是"省下的 launch 与中间读写"：
+
+```text
+融合收益 ≈ N_fused × (launch 开销 + 中间张量读写字节 / 带宽)
+```
+
+batch 越小、张量越小，launch 与固定开销占比越高，融合越值；batch 大时计算主导，融合只省一点。
+
+**量化的收益上限**是"少读的字节"：
+
+```text
+decode 加速上限 ≈ 16 / 每元素位数        （memory-bound 区间）
+一旦反量化计算超过读取时间，继续降 bit 不再加速
+```
+
+**投机解码的收益**取决于接受率 α 与草稿长度 k：
+
+```text
+期望接受 token 数 ≈ (1 - α^(k+1)) / (1 - α)
+但每步要多算 k 个草稿 token 的验证
+净收益 > 1 的条件：接受带来的 token 增量 > 验证的额外计算
+```
+
+**调度（chunked prefill）的收益**是"降低长 prefill 对 decode 的阻塞"，代价是混批让单步变长：
+
+```text
+ITL 抖动 ↓，但 ITL 均值可能 ↑
+判据：SLO 看 P99 还是均值——两者可能给出相反的结论
+```
+
+**缓存感知路由的收益**是"把命中率从随机分布的期望拉回亲和分布的期望"：
+
+```text
+TTFT ≈ hit × t_cached + (1 - hit) × t_full
+路由把 hit 从 p 提到 q，收益 = (q - p) × (t_full - t_cached)
+```
+
+这五个式子共同说明：**每个旋钮的收益都有一个"上限表达式"**，先算上限，再决定是否值得投入。
+
+## 4. 耦合：为什么收益不能相加
+
+### 4.1 共享瓶颈导致次可加
+
+两个优化都作用于同一个瓶颈时，总收益小于各自收益之和：
+
+```text
+优化前：T = 100 ms，其中瓶颈段 60 ms
+优化 A：瓶颈段减半 → T = 70 ms（省 30）
+优化 B：瓶颈段减半 → 再省 15（不是 30）
+```
+
+这就是 Amdahl 定律的另一种表述：**第二个优化只能作用于剩下的部分。**
+
+### 4.2 移动瓶颈导致符号翻转
+
+| 组合 | 交互 | 结果 |
+|---|---|---|
+| 量化 + 投机解码 | 量化省带宽，投机加算力；若已 compute-bound，投机收益被吃掉 | 可能负收益 |
+| FP8 KV + 大 batch | KV 减半 → 并发翻倍，但 attention 计算随 batch 上升 | 收益取决于原先瓶颈 |
+| PD 分离 + 前缀缓存 | PD 传输按请求走，缓存命中减少 prefill，也减少传输 | 同向，但传输容量要重算 |
+| 前缀缓存 + 无亲和路由 | 缓存命中被路由打散 | 命中率归零 |
+| TP 加大 + KV 头数少 | 超过 KV 头数后 KV 复制 | 显存不降反升 |
+| chunked prefill + 严格 ITL | 混批让单步变长 | ITL 超标 |
+| 融合 + CUDA Graph | 融合减少 launch，图捕获减少 CPU 开销 | 同向；但动态形状可能破坏捕获 |
+
+### 4.3 质量约束是硬耦合
+
+量化、投机、驱逐、稀疏注意力都会改变输出分布。**任何收益都必须通过质量门禁**，否则是在用正确性换数字：
+
+```text
+净收益 = 性能收益 - 质量劣化带来的业务损失
+```
+
+质量劣化往往不是平均分下降，而是某个任务分层定向变差——这类失败只能靠分层评测发现。
+
+## 5. 决策顺序：先便宜后昂贵，先结构后内核
+
+```text
+第 0 步：建立基线（TTFT/ITL/goodput/质量/成本）
+第 1 步：定位瓶颈类别（排队 / 计算 / 带宽 / 通信 / 框架）
+第 2 步：做零风险配置项（前缀缓存、token 预算、并发上限、路由亲和）
+第 3 步：做低风险算法项（FP8 KV、权重量化、融合）
+第 4 步：做结构项（PD 分离、分层缓存、并行调整）
+第 5 步：做高风险项（投机解码、驱逐、自研 kernel）
+第 6 步：回归与固化（A/B、Guardrail、ADR）
+```
+
+**为什么这个顺序**：代价与风险递增，而收益不一定递增。第 2 步往往能拿到最大的性价比；第 5 步只在通用手段榨干后才有意义。
+
+## 6. 一个算得清的实例
+
+设定：70B、FP16、ISL 2k、OSL 256、目标 TTFT P99 ≤ 1 s、ITL P99 ≤ 50 ms、8×H100（80 GB/卡，3.35 TB/s）、FP16 KV 320 KiB/token。
+
+```text
+① 权重：140 GB，TP=8 → 17.5 GB/卡
+② KV/请求：(2048 + 256) × 320 KiB ≈ 0.75 GB
+③ 每卡 KV 池：假设 40 GB → 单卡可容约 52 个请求（TP 组内共享同一批请求）
+④ prefill：2 × 70e9 × 2048 / (8 × 400e12) ≈ 0.09 s（有效算力按 400 TFLOPS/卡）
+⑤ decode 单步下限：17.5 GB / 3.35 TB/s ≈ 5.2 ms（未计 KV 读取与通信）
+⑥ 现实 ITL：下限加 KV 读取、通信、采样，量级 10–20 ms（取 15 ms），满足 50 ms
+⑦ 单请求 E2E：0.09 + 256 × 0.015 ≈ 3.9 s
+⑧ 并发 52 时，QPS 上限 ≈ 52 / 3.9 ≈ 13.3
+⑨ KV 传输（若 PD）：0.75 GB × 13.3 ≈ 10 GB/s → 至少 1 条 100G，留余量要 2 条
+```
+
+**注意 ⑥ 与代码的差别**：第 7 节的 `budget()` 用 ⑤ 的下限 5.2 ms 算 ITL，因此会给出偏乐观的 QPS（约 36）；现实值要乘上"下限到实测"的折扣（本例约 3 倍），得到 ⑧ 的 13.3。**预算的作用是给出上界，不是承诺**。
+
+**这张账的用途**：在压测前就能判断"目标 QPS 是否可能"。若业务要 30 QPS，当前配置在 ⑧ 就已经不可能，必须先加卡、量化或缩上下文，而不是调 kernel。
+
+**口径说明**：以上为量级估算，有效算力、KV 池大小、通信开销都按假设取值；真实数字以你的硬件与引擎实测为准，不构成性能承诺。
+
+## 7. 把预算写成代码
+
+```python
+def budget(params_b, isl, osl, kv_kib, gpus, hbm_gbs=3350,
+           weight_bytes=2, eff_tflops=400, kv_pool_gb=40):
+    weights_gb = params_b * weight_bytes
+    per_gpu = weights_gb / gpus
+    kv_per_req = (isl + osl) * kv_kib * 1024 / 1e9
+    max_conc = int(kv_pool_gb / kv_per_req)
+    prefill_s = 2 * params_b * 1e9 * isl / (gpus * eff_tflops * 1e12)
+    step_ms = per_gpu / hbm_gbs * 1e3
+    e2e_s = prefill_s + osl * step_ms / 1e3
+    qps = max_conc / e2e_s if e2e_s else 0
+    return dict(per_gpu_gb=round(per_gpu, 1), kv_per_req_gb=round(kv_per_req, 2),
+                max_conc=max_conc, prefill_s=round(prefill_s, 3),
+                step_ms=round(step_ms, 1), e2e_s=round(e2e_s, 2), qps=round(qps, 1))
+
+print(budget(70, 2048, 256, 320, 8))
+print(budget(70, 2048, 256, 160, 8))   # FP8 KV：每 token 减半
+```
+
+**应该看到什么**：FP8 KV 那一行 `max_conc` 约翻倍、`qps` 随之上升，但 `step_ms` 不变——因为 decode 单步由权重读取主导，KV 减半不影响权重。若你的模型让 `step_ms` 也大幅下降，说明 KV 读取在该配置下占比很高，这是另一个瓶颈信号。
+
+## 8. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| 流量是 Agent/长输出 | OSL 分布重尾，均值掩盖尾延迟 | 分位数与分层统计 |
+| 多租户 | 配额与公平改变有效并发 | 每租户 SLO |
+| MoE | 权重读取按激活专家算，不按总参数 | 激活参数与路由分布 |
+| 质量约束严格 | 量化/投机/驱逐的收益被质量门禁否掉 | 分层 golden set |
+| 网络不足 | PD 与分层缓存的收益被传输吃掉 | 聚合带宽账 |
+| 只用单请求延迟 | 忽略排队与批处理 | 目标并发下的 goodput |
+| 忽略功耗墙 | 长压测降频，短测峰值不可外推 | 频率与温度曲线 |
+
+## 9. 验证手段
+
+```bash
+# 1) 基线：固定流量、跑三轮、记录分位数与 goodput
+vllm bench serve --model <m> --dataset-name random \
+  --input-len 2048 --output-len 256 --num-prompts 1000 \
+  --max-concurrency 32 --save-result --result-filename base.json
+
+# 2) 单变量 A/B：只改 KV 精度
+vllm bench serve --model <m> --dataset-name random \
+  --input-len 2048 --output-len 256 --num-prompts 1000 \
+  --max-concurrency 32 --save-result --result-filename fp8kv.json
+#   引擎侧另起一次带 --kv-cache-dtype fp8 的服务（字段以官方文档为准）
+
+# 3) 对照预算：算出的 qps 与实测 goodput 是否同量级
+python3 - <<'PY'
+# 用第 7 节的 budget() 复算，输入换成实测的 KV 池与有效算力
+PY
+```
+
+**应该看到什么**：实测 goodput 与预算同量级（差 20% 以内属正常）；若相差数倍，先查预算里的 KV 池、有效算力、并发上限是否与引擎实际配置一致。A/B 的差值要落在噪声带外才下结论。
+
+## 小结
+
+- 推理优化是在 SLO 约束下最大化 goodput，不是单点延迟最小化；TTFT、ITL、并发容量三条预算式把十个旋钮锁在一起。
+- 优化收益次可加：共享瓶颈时第二个优化只能作用于剩余部分；移动瓶颈时收益可能翻转。
+- 质量是硬约束，量化/投机/驱逐必须过分层评测，否则是用正确性换数字。
+- 决策顺序按代价与风险递增：先配置项，再算法项，再结构项，最后内核项；压测前先用预算式判断目标是否可能。
+
+## 参考资料
+
+- [第 16 章 · 可观测性、SLO 与容量规划](/part3/observability-slo)｜[实战 · 端到端性能调优手册](/part4/performance-playbook)
+- [Roofline 模型（Williams et al., CACM 2009）](https://dl.acm.org/doi/10.1145/1498765.1498785)
+- [Google SRE Book · Service Level Objectives](https://sre.google/sre-book/service-level-objectives/)
+- [vLLM 官方文档（调度、前缀缓存、量化）](https://docs.vllm.ai/)｜[SGLang 官方文档](https://docs.sglang.ai/)
+- [深挖 · 推理调度器设计](/part2/scheduler-deep-dive)｜[深挖 · PD 分离](/part2/pd-disaggregation)｜[深挖 · KV 分片与放置](/part2/kv-sharding-and-placement-deep-dive)

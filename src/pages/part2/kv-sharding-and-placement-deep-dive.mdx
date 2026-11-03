@@ -1,0 +1,224 @@
+---
+title: 深挖 · KV 分片与放置：TP/CP/DP 下的副本账
+description: 并行策略决定 KV 存几份、切在哪一维、谁能读到：从 KV 头数与 TP 的整除关系推导副本系数，理清 PP/CP/DP/EP 各自动了 KV 的哪一维。
+sidebar_position: 2.44
+---
+
+# 深挖：KV 分片与放置：TP/CP/DP 下的副本账
+
+> 第 9 章讲并行策略怎么切模型，本页只问一个更具体的问题：**切完之后，KV Cache 落在哪张卡上、存了几份、跨实例传输时谁发给谁。** 算错这份副本账，显存规划会差一个倍数，PD 传输会发错 rank。
+
+## 1. 问题定义
+
+KV Cache 的形状可以写成：
+
+```text
+每 token KV = 层数 × 2（K 与 V）× KV 头数 × 头维度 × 每元素字节
+```
+
+并行策略沿着四个维度切模型，每个维度对 KV 的影响不同：
+
+| 策略 | 切什么 | 对 KV 的影响 |
+|---|---|---|
+| TP（张量并行） | 权重矩阵的列/行 | 按 KV 头切；头数不够时复制 |
+| PP（流水并行） | 层 | 每 stage 只持有自己那几层的 KV |
+| CP（上下文并行） | 序列长度 | 按 token 切 KV，attention 需要跨 rank 交换 |
+| DP（数据并行） | 请求 | 每个副本持有完整 KV；副本数 = 并发容量 |
+| EP（专家并行） | MoE 专家 | **不切 KV**（attention 仍在 DP/TP 组内） |
+
+**第一性结论**：KV 的显存账不是"总 KV ÷ 卡数"。只有 TP 与 CP 真正减少单卡 KV；PP 减少的是"同时在卡的层数"；DP 增加副本；EP 不改变 KV 分布。
+
+## 2. TP：按 KV 头切，头不够就复制
+
+### 2.1 整除时：一份
+
+设 KV 头数为 `H_kv`、TP 度为 `T`。当 `H_kv % T == 0` 时，每个 rank 分到 `H_kv / T` 个头，KV 无复制：
+
+```text
+每 rank KV = 总 KV / T
+例：H_kv = 8，T = 8 → 每 rank 1 个头
+```
+
+### 2.2 不整除时：复制
+
+当 `T > H_kv`，KV 头无法继续切，多出来的 rank 只能**复制**同一份 KV：
+
+```text
+副本系数 r = ceil(T / H_kv)            （近似；实现按头分组）
+每 rank KV = 总 KV / min(T, H_kv) × (T / min(T, H_kv)) 的复制部分
+```
+
+更实用的写法：
+
+```text
+有效 KV 头数 = max(H_kv, T) 的整除对齐
+每 rank 持有 = ceil(H_kv / T) 个头（至少 1）
+总显存占用 = 每 rank KV × T = 总 KV × ceil(H_kv / T) × T / H_kv
+```
+
+以 `H_kv = 4`、`T = 8` 为例：每个 rank 至少 1 个头，8 个 rank 只能覆盖 4 个头，于是每个头被复制 2 份，**总 KV 显存翻倍**。这就是"TP 开到超过 KV 头数后，显存不再线性下降"的原因。
+
+### 2.3 为什么引擎仍然这样开
+
+因为 TP 还切了权重与计算。当权重是显存大头时，多复制一份 KV 仍然划算；当 KV 是显存大头（长上下文、高并发）时，超过 KV 头数的 TP 就不划算了——此时应该换 CP 或减少并发。
+
+## 3. PP：每 stage 只持有自己的层
+
+PP 按层切分，第 s 个 stage 持有第 `L_s` 层的 KV：
+
+```text
+每 stage KV = 总 KV × (L_s / L)
+```
+
+它减少的是"单卡同时驻留的层数"，但有三个副作用：
+
+| 副作用 | 机制 | 影响 |
+|---|---|---|
+| 流水气泡 | stage 之间要等 | 吞吐下降，需要更多 micro-batch 填充 |
+| KV 不连续 | 每 stage 只知道自己的层 | PD 传输要按 stage 分别发 |
+| 负载不均 | 首尾 stage 计算量不同 | 需要均衡切分或调整 micro-batch |
+
+**放置含义**：PP 下"某张卡有没有这个请求的 KV"取决于它负责哪几层，而不是请求是否路由到它。做缓存亲和路由时，必须把 stage 信息纳入。
+
+## 4. CP：按 token 切，attention 要跨 rank
+
+CP 把序列维切开，每个 rank 持有 `S / C` 个 token 的 KV：
+
+```text
+每 rank KV = 总 KV / C
+```
+
+代价在 attention：每个 token 的注意力要看到全序列，所以要么做 ring all-gather（环形传递 KV 块），要么做 all-to-all。通信量随序列长度线性增长，且**因果掩码让负载不均**（前面的 token 要看的历史更长）。
+
+三个工程点：
+
+1. **KV 布局**：CP 切的是 token 维，块表要能表达"本地 token 区间"与"全局位置"的映射；
+2. **位置编码**：RoPE 的位置必须是全局位置，不能按本地重新编号；
+3. **传输**：CP 的通信发生在每层 attention 内，和 PD 的整块传输不是一回事，不能共用同一套缓冲策略。
+
+## 5. DP 与 EP：一个加副本，一个不动 KV
+
+### DP
+
+DP 把请求分给多个完整副本，每个副本持有完整模型与完整 KV。它不减少单请求的 KV，而是**增加总容量**：
+
+```text
+集群 KV 容量 ≈ 单副本容量 × DP 度
+```
+
+对缓存的影响：同一前缀在不同 DP 副本各存一份，命中率取决于路由是否把同前缀请求打到同一副本。**DP 度越高，缓存亲和路由越重要**。
+
+### EP
+
+EP 切的是 MoE 专家，attention 层仍在原来的并行组内。因此：
+
+```text
+EP 不改变 KV 的头数与副本数；
+但 EP 会改变“哪些 rank 参与 attention 计算”，从而影响 KV 的读写者。
+```
+
+一个常见误解是"EP 能省 KV 显存"。它省的是专家权重，不是 KV；把 EP 当 KV 优化手段，方向就错了。
+
+## 6. 异构 PD：两端 TP 不同时怎么对齐
+
+PD 分离允许 prefill 与 decode 用不同并行度（P 端算力优先、D 端显存优先）。这时 KV 的 rank 映射不再一一对应：
+
+```text
+P 端：H_kv 个头，TP = 8 → 每 rank 1 个头
+D 端：TP = 4 → 每 rank 2 个头
+→ 一个 D rank 要接收两个 P rank 的 KV
+```
+
+工程上要解决三件事：
+
+| 问题 | 做法 |
+|---|---|
+| 头复制校验 | 确认两端对同一 KV 头的副本数一致，否则拼接错位 |
+| rank 映射表 | 在 connector 元数据里显式给出"源 rank → 目标 rank" |
+| 布局转换 | 头顺序、HND/NHD 布局不同时要转换，放大传输字节 |
+
+**判据**：两端 `H_kv / TP` 的比值不同，就必然存在一对多或多对一传输；如果 connector 没有显式映射，默认按 rank 编号对齐会静默错位。
+
+## 7. 算一遍：每 rank 到底占多少
+
+```python
+import math
+
+def kv_per_rank(total_kv_gb, layers, tp, kv_heads, pp=1, cp=1):
+    """按“层 × 头 × 序列”三维修正的单 rank KV 估算。"""
+    per_layer = total_kv_gb / layers
+    shard = per_layer / pp / cp                 # PP 按层切，CP 按 token 切
+    heads_per_rank = max(1, math.ceil(kv_heads / tp))
+    fraction = heads_per_rank / kv_heads        # 单 rank 持有的头占比
+    replication = heads_per_rank * tp / kv_heads
+    return shard * fraction, replication
+
+# 例：总 KV 80 GB、80 层、KV 头=4（头数少于 TP 时发生复制）
+for tp in (2, 4, 8, 16):
+    per_rank, repl = kv_per_rank(80, 80, tp, 4)
+    print(f"TP={tp:2d} 每 rank≈{per_rank:5.2f} GB  复制系数≈{repl:.2f}")
+```
+
+**应该看到什么**：TP 从 2 增到 4 时每 rank 近似减半；TP 超过 KV 头数（4）后，每 rank 不再下降，复制系数大于 1。若你的结果仍在线性下降，说明公式里漏掉了"至少 1 个头"的约束。
+
+## 8. 放置：块表、归属与缓存亲和
+
+并行之后，"这个块在哪"由三部分组成：
+
+```text
+位置 = (实例, stage/PP 组, TP rank) × (CP 分片区间) × (DP 副本)
+```
+
+缓存亲和路由要回答的是：给定前缀哈希，哪些实例可能持有它？在 TP/PP 下，一个请求的 KV 分散在整组卡上，路由必须以**实例组**为单位；在 DP 下，同一前缀可能在多个副本各有一份，路由要选"命中且负载低"的那个。
+
+**反模式**：只按实例 IP 做亲和，忽略 PP stage 与 DP 副本，导致"路由到了有缓存的实例，但那个 stage 没有这几层"。
+
+## 9. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| KV 头数不能被 TP 整除 | 复制系数不是整数，实现按分组对齐 | 引擎日志里的每 rank 头数 |
+| MLA / 潜向量 KV | 只有一组潜向量，TP 下通常复制而非切分 | 模型实现与并行配置 |
+| 线性注意力状态 | 状态不是按 token 的 KV，分片规则不同 | 状态形状与并行说明 |
+| CP 与因果掩码 | 负载不均，尾部 rank 成为瓶颈 | 每 rank 计算时间 |
+| 异构 PD 两端 TP 不同 | rank 映射不是一一对应 | connector 元数据 |
+| PP 微批过多 | 气泡与 KV 缓冲翻倍 | micro-batch 数与显存 |
+| DP 副本多但无亲和路由 | 缓存命中率被副本摊薄 | 路由策略与命中率 |
+
+## 10. 验证手段
+
+```bash
+# 1) 看引擎实际采用的并行布局与每 rank KV 块数（字段以官方文档为准）
+vllm serve <model> --tensor-parallel-size 8 --pipeline-parallel-size 2
+# 启动日志中确认：每 rank 的 KV heads、block 数、显存占用
+
+# 2) 看拓扑，确认 TP 组是否落在 NVLink 域内
+nvidia-smi topo -m
+
+# 3) 复算每 rank KV（纯标准库）
+python3 - <<'PY'
+import math
+total, layers, tp, heads, pp, cp = 80, 80, 8, 4, 1, 1
+hpr = max(1, math.ceil(heads / tp))
+per_rank = total / layers / pp / cp * hpr / heads
+print(f"每 rank 每层≈{per_rank:.2f} GB, 复制系数≈{hpr * tp / heads:.2f}")
+PY
+```
+
+**应该看到什么**：启动日志里的每 rank KV 头数与公式一致；`nvidia-smi topo -m` 中同一 TP 组的 GPU 应为 `NV#`；若日志显示的头数是 1 而公式算出 0.5，说明实现采用了向上取整与复制。
+
+## 小结
+
+- KV 显存账不是"总量 ÷ 卡数"：TP 与 CP 真正减少单卡 KV，PP 减少同时驻留层数，DP 增加副本，EP 不动 KV。
+- TP 超过 KV 头数后进入复制区，显存不再线性下降；这是长上下文场景选并行策略的关键分界线。
+- CP 切 token 维，代价是 attention 内的跨 rank 通信与因果掩码导致的负载不均。
+- 异构 PD 两端 TP 不同必然产生一对多/多对一映射，connector 必须显式给出 rank 映射。
+- 缓存亲和路由要以"实例组 + stage + 副本"为单位，不能只看实例 IP。
+
+## 参考资料
+
+- [第 9 章 · 多卡协同：并行策略与通信](/part2/multi-gpu-parallelism)｜[深挖 · 上下文并行（CP）系统工程](/part2/context-parallelism)
+- [vLLM 并行与分布式推理文档](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+- [Megatron-LM 论文（张量/流水/序列并行）](https://arxiv.org/abs/1909.08053)
+- [Ring Attention（上下文并行）](https://arxiv.org/abs/2310.01889)
+- [深挖 · KV 传输路径](/part4/kv-transfer-path-deep-dive)｜[深挖 · P:D 配比求解](/part2/pd-ratio-solving-deep-dive)

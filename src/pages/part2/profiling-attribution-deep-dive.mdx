@@ -1,0 +1,202 @@
+---
+title: 深挖 · 性能归因：Roofline、计数器与时间线
+description: 把"变慢了"拆成计算、访存、固定开销与排队四类成分：算术强度与 roofline、NCU 计数器判读、时间线空洞定位，以及可复现的 A/B 判据。
+sidebar_position: 2.42
+---
+
+# 深挖：性能归因：Roofline、计数器与时间线
+
+> 优化的第一步不是改代码，而是证明**瓶颈在哪一类资源上**。本页给一套可复用的归因流程：先用算术强度判断理论上限，再用计数器确认实际卡在哪，最后用时间线解释"为什么端到端收益小于 kernel 收益"。所有结论都要求能复现。
+
+## 1. 问题定义
+
+"这个服务变慢了"不是一个可执行的判断。它至少包含四类成分：
+
+```text
+端到端时间 = 排队时间 + 框架/调度时间 + max(计算时间, 访存时间) × 步数 + 同步与传输时间
+```
+
+四类成分对应四种完全不同的手段：
+
+| 成分 | 典型证据 | 该做什么 | 不该做什么 |
+|---|---|---|---|
+| 排队 | 请求等待数持续上升、GPU 有空闲 | 扩容、调并发、调度策略 | 换 kernel |
+| 框架/调度 | CPU 侧占比高、GPU 时间线有空洞 | 批处理、CUDA Graph、减少同步 | 调 tile 大小 |
+| 计算 | SM 吞吐接近峰值、算术管线饱和 | 换算法、提算术强度、融合 | 加带宽 |
+| 访存 | DRAM 吞吐接近峰值、SM 在等数据 | 量化、提高复用、改布局 | 加算力 |
+
+归因的任务，就是把这四类成分按证据分开，而不是凭经验猜。
+
+## 2. 第一性原理：算术强度与 roofline
+
+任何算子的性能上限由两个物理量夹住：峰值算力（FLOP/s）与峰值带宽（Byte/s）。二者的比值定义了机器的**平衡点**：
+
+```text
+机器平衡点 I* = 峰值算力 / 峰值带宽            FLOP/Byte
+算子算术强度 I = 浮点运算数 / 访存字节数        FLOP/Byte
+
+I < I*  → memory-bound：上限 = 带宽 × I
+I > I*  → compute-bound：上限 = 峰值算力
+```
+
+以 decode 阶段的一次线性层为例（忽略 batch 维）：
+
+```text
+每 token 计算量 ≈ 2 × 参数量                       FLOP
+每 token 访存量 ≈ 参数量 × 权重字节 + KV 字节       Byte
+FP16 权重下，仅权重部分 I ≈ 2 FLOP/Byte
+```
+
+H100 SXM 的量级是 3.35 TB/s HBM 与 989 TFLOPS（BF16 稀疏口径；稠密 495 TFLOPS），平衡点约 150–300 FLOP/Byte。**decode 的算术强度只有个位数，比平衡点低两个数量级**——所以 decode 几乎必然是 memory-bound，优化方向是"少读字节"（量化、GQA/MLA、更大 batch 摊薄权重读取），而不是"多算"。
+
+prefill 则相反：一个 2k token 的序列做一次前向，权重读一次、计算量随 token 数增长，算术强度可以到数百，进入 compute-bound 区间。**同一台机器、同一个模型，两个阶段的瓶颈不同**，这是 PD 分离的第一性理由。
+
+## 3. 用 Little 定律判断"是否喂饱了 GPU"
+
+GPU 靠并发隐藏时延。设单次访存时延为 L、同时可发的请求数为 C、系统吞吐为 X，则：
+
+```text
+C = X × L          （Little 定律）
+```
+
+这里的并发单位是 warp（GPU 的线程调度单位，通常 32 个线程一组）；"占用率"（occupancy）指常驻 warp 数占硬件上限的比例。
+
+代入 decode：每个 SM 要同时挂足够多的 warp 才能把 HBM 时延藏住。若 `warps_active` 远低于硬件上限，而 stall 原因集中在 `long_scoreboard`（等全局内存），说明**不是带宽不够，而是并发不够**——此时提高 occupancy（更小的寄存器占用、更多 block）比换带宽更有效。
+
+反过来，若 `warps_active` 已接近上限、DRAM 吞吐也接近峰值，说明带宽真的被打满了，只能减少字节数或换硬件。
+
+## 4. 计数器怎么读：一张判读表
+
+NCU（Nsight Compute，NVIDIA 的 kernel 级分析器）的计数器有上百个，归因只需要一组：
+
+| 指标（示意名，版本可能变化） | 含义 | 判读 |
+|---|---|---|
+| `sm__throughput.avg.pct_of_peak_sustained_elapsed` | SM 管线利用率 | 接近 100% → 计算侧饱和 |
+| `gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed` | DRAM 带宽利用率 | 接近 100% → 访存侧饱和 |
+| `l1tex__throughput.avg.pct_of_peak_sustained_elapsed` | L1/共享内存吞吐 | 高 → 可能在 bank conflict 或过度 shared 访问 |
+| `smsp__warps_active.avg.pct_of_peak_sustained_active` | 实际占用率 | 低 → 并发不足，先查寄存器/共享内存限制 |
+| `smsp__warp_issue_stalled_long_scoreboard_per_warp_active` | 等全局内存 | 高 → 访存时延未被隐藏 |
+| `smsp__warp_issue_stalled_math_pipe_throttle_per_warp_active` | 数学管线排队 | 高 → 计算密集，考虑指令组合或降精度 |
+| `smsp__warp_issue_stalled_barrier_per_warp_active` | 等同步 | 高 → 规约/共享内存同步过多 |
+
+**判读顺序**：先看两个 `throughput` 谁先饱和，再看 `warps_active` 是否足够，最后看 stall 原因解释"为什么没饱和"。三步能覆盖大多数 kernel。
+
+## 5. 时间线：解释"kernel 快了，端到端没快"
+
+Nsight Systems 的时间线回答计数器回答不了的问题：**GPU 在等谁**。
+
+```text
+CPU:  [调度][launch][launch][等待][launch] ...
+GPU:       [k1][k2]      [空闲]      [k3] ...
+                          ↑
+                    这段时间在等 CPU 或同步
+```
+
+三种典型形态：
+
+| 形态 | 时间线特征 | 根因 | 手段 |
+|---|---|---|---|
+| CPU-bound | GPU 周期性空闲，CPU 段密集 | Python/调度/launch 开销 | 批处理、CUDA Graph、下沉循环 |
+| 同步-bound | 每个 step 后有明显空隙 | `.item()`、跨流同步、日志 | 去同步、异步化、合并读回 |
+| 传输-bound | 计算与拷贝串行 | 未做 overlap | 多流、逐层流水线、预取 |
+
+**一个反直觉的结论**：kernel 优化只改变"计算/访存"那一段；如果端到端里这段只占 40%，kernel 快一倍，端到端最多快 20%。这不是优化无效，而是**收益上限由 Amdahl 定律决定**：
+
+```text
+加速比上限 = 1 / ((1 - p) + p / s)
+p = 被优化部分占比，s = 该部分的加速倍数
+```
+
+所以归因报告必须给出 `p` 的估计，否则无法解释收益差距。
+
+## 6. 可复现的 A/B：把噪声挡在结论之外
+
+性能数字的敌人不是慢，是**不可复现**。最低要求：
+
+| 要求 | 做法 | 不做的后果 |
+|---|---|---|
+| 固定输入 | 同一份数据、同一 shape 与 dtype | 动态 shape 改变 kernel 选择 |
+| 预热 | 跳过首次编译、首次分配、冷缓存 | 把冷启动算进稳态 |
+| 重复 | 每侧至少 30 次，报告分位数 | 单次测量被抖动主导 |
+| 锁频 | 条件允许时固定 SM/内存频率 | 功耗墙把差异抹平 |
+| 同机同时段 | 跨机比较先证明基线一致 | 把机器差异当成优化收益 |
+| 给噪声带 | bootstrap 置信区间，跨 0 不下结论 | 把噪声当优化 |
+
+```python
+import random, statistics
+
+def bootstrap_ci(a, b, n=5000, alpha=0.05):
+    """返回 (a 的均值 - b 的均值) 的置信区间；不跨 0 才认为有差异。"""
+    diffs = []
+    for _ in range(n):
+        sa = [random.choice(a) for _ in a]
+        sb = [random.choice(b) for _ in b]
+        diffs.append(statistics.mean(sa) - statistics.mean(sb))
+    diffs.sort()
+    lo = diffs[int(n * alpha / 2)]
+    hi = diffs[int(n * (1 - alpha / 2))]
+    return lo, hi
+
+base = [101, 99, 100, 102, 98, 100, 101, 99]
+opt  = [96, 95, 97, 96, 94, 95, 96, 95]
+lo, hi = bootstrap_ci(opt, base)
+print(f"差值 95% CI = [{lo:.2f}, {hi:.2f}] → {'显著' if hi < 0 or lo > 0 else '不显著'}")
+```
+
+**应该看到什么**：差值区间不跨 0，才可以说"这次改动有效"。若区间跨 0，先增加样本或降低环境噪声，而不是换一个更漂亮的指标。
+
+## 7. 三个完整案例
+
+| 案例 | 现象 | 证据 | 归因 | 手段 |
+|---|---|---|---|---|
+| A. decode 吞吐上不去 | 并发加到 64 后 goodput 不增，TTFT P99 飙升 | 时间线无空洞；DRAM 约 90%，SM 约 35%，`warps_active` 约 60% | memory-bound，带宽接近饱和 | 权重量化、增大 batch 摊薄读取、换 GQA/MLA；不要调 tile 或换 attention kernel |
+| B. prefill 延迟高 | 长输入 TTFT 高，短输入正常 | 单个大 kernel 占满；SM 约 85%，DRAM 约 30%，stall 以 `math_pipe_throttle` 为主 | compute-bound，attention 二次项主导 | FlashAttention 分块、chunked prefill、上下文并行、稀疏/线性注意力；不要加带宽或盲目加 batch |
+| C. kernel 快了端到端没变 | 单 kernel 提速 30%，E2E 只降 4% | 每个 step 后有空隙，CPU 段密集 | 框架/同步占比高，`p` 很小 | CUDA Graph、减少每步 Python 调用、合并采样；先估 `p` 再决定是否优化 kernel |
+
+三个案例的共同点：**先定位资源类别，再选手段**。同一个"慢"字，A 要减字节，B 要换算法，C 要去掉同步——手段互不通用。
+
+## 8. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| profiling 本身改变时序 | 插桩、replay、cache 预热都会扰动 | 用不带 profiler 的 A/B 复核 |
+| MIG 或多租户共享 | 计数器只反映分片，带宽被邻居争用 | 隔离环境复测 |
+| 动态 shape | 不同 shape 走不同 kernel，平均值掩盖差异 | 按 shape 分层统计 |
+| 功耗/温度墙 | 长压测降频，短测峰值无法外推 | 记录频率与温度曲线 |
+| 只测单请求 | 忽略排队与批处理效应 | 在目标并发下测 goodput |
+| 指标名随版本变化 | 硬编码指标名会失效 | 以官方文档为准，先 `ncu --query-metrics` |
+
+## 9. 验证手段
+
+```bash
+# 1) 先确认有哪些指标可用（名称以本机 NCU 版本为准）
+ncu --query-metrics | grep -E "dram_throughput|warps_active" | head
+
+# 2) 抓一组关键指标
+ncu --metrics \
+  sm__throughput.avg.pct_of_peak_sustained_elapsed,\
+  gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,\
+  smsp__warps_active.avg.pct_of_peak_sustained_active \
+  --kernel-name regex:<kernel> --launch-count 1 python bench.py
+
+# 3) 抓时间线，看 GPU 空洞
+nsys profile -t cuda,nvtx -o timeline --force-overwrite true python bench.py
+nsys stats --report cuda_gpu_kern_sum timeline.nsys-rep
+```
+
+**应该看到什么**：第 2 步输出里两个 throughput 至少有一个接近 100%，否则说明既没打满算力也没打满带宽，瓶颈在并发、同步或调度；第 3 步的 kernel 汇总应能解释端到端时间的绝大部分，剩余部分回到时间线找空洞。
+
+## 小结
+
+- 归因先把端到端拆成排队、框架、计算/访存、同步传输四类，再谈优化。
+- 算术强度决定理论天花板；decode 的强度远低于机器平衡点，所以它几乎总是 memory-bound。
+- 计数器回答"哪类资源先饱和"，时间线回答"GPU 在等谁"，两者缺一不可。
+- kernel 收益要乘上它占端到端的比例（Amdahl），否则无法解释"快了但没感觉"。
+- 没有置信区间的性能结论不算结论；profiling 结论必须用不带 profiler 的实验复核。
+
+## 参考资料
+
+- [Roofline: An Insightful Visual Performance Model（Williams et al., CACM 2009）](https://dl.acm.org/doi/10.1145/1498765.1498785)
+- [NVIDIA Nsight Compute 文档](https://docs.nvidia.com/nsight-compute/)｜[Nsight Systems 文档](https://docs.nvidia.com/nsight-systems/)
+- [CUDA C++ Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/)
+- [深挖 · 推理定量工具箱](/part1/inference-math-toolkit)｜[深挖 · 调试与诊断工具链](/part2/debugging-toolchain)｜[实验 15 · Nsight 定位与优化](/labs/nsight-profiling-lab)

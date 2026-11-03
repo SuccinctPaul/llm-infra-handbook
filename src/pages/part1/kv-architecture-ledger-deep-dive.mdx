@@ -1,0 +1,209 @@
+---
+title: 深挖 · 架构即缓存策略：KV 账本的代际演化
+description: 从 MHA 到 GQA、MLA、线性注意力与稀疏注意力：每 token KV 字节如何被架构决定，以及架构选择如何反过来改写分层、传输与并行的前提。
+sidebar_position: 1.28
+---
+
+# 深挖：架构即缓存策略：KV 账本的代际演化
+
+> 存储系统能优化的是"同样一份 KV 放在哪、怎么搬"；架构决定的是"这份 KV 到底有多大"。后者是数量级的杠杆，前者是百分点到倍数的杠杆。本页把五代注意力放到同一张账本上算一遍。
+
+## 1. 问题定义
+
+每 token 的 KV 字节数由四个量决定：
+
+```text
+KV/token = 层数 × 2（K 与 V）× KV 头数 × 头维度 × 每元素字节
+```
+
+"架构创新"对 KV 的影响，全部体现在这四个量的变化上：
+
+| 架构 | 改的是哪个量 | KV/token 的量级 |
+|---|---|---|
+| MHA（多头注意力，每个头独立一组 K/V） | 基准：每个注意力头一组 KV | 最大 |
+| MQA（多查询注意力，所有查询头共享一组 K/V） | KV 头数降到 1 | 降为 1/H |
+| GQA（分组查询注意力，每组查询头共享一组 K/V） | KV 头数降到 G（1 < G < H） | 降为 G/H |
+| MLA（多头潜注意力，缓存低秩潜向量） | 不存完整 K/V，存低秩潜向量 | 降一个数量级 |
+| 线性注意力 | 不存历史 KV，存固定状态 | 与序列长度无关 |
+| 稀疏注意力 | 存储不变，计算按需 | 不变（除非配合驱逐） |
+
+**核心判断**：架构不是"模型细节"，而是**缓存策略的第一性决定因素**。同一套分层与传输系统，换一个架构，所有带宽与容量假设都要重算。
+
+## 2. MHA：每个头一组 KV
+
+多头注意力里，每个头有独立的 Q、K、V：
+
+```text
+KV/token = L × 2 × H × d × bytes
+```
+
+以 Llama-2-7B（32 层、32 头、头维度 128、FP16）为例：
+
+```text
+32 × 2 × 32 × 128 × 2 B = 512 KiB/token
+```
+
+32k 上下文、单请求就是 16 GiB——**MHA 的长上下文在单卡上几乎不可行**。这不是实现问题，是架构决定的账。
+
+## 3. MQA 与 GQA：用头数换容量
+
+### 3.1 MQA
+
+所有查询头共享一组 K/V：
+
+```text
+KV/token = L × 2 × 1 × d × bytes
+```
+
+同样 7B 配置下降到 16 KiB/token，是 MHA 的 1/32。代价是表达能力下降、训练稳定性变差，且**推理时所有头竞争同一份 KV**，注意力模式趋同。
+
+### 3.2 GQA
+
+折中方案：把查询头分成 G 组，每组共享一组 KV：
+
+```text
+KV/token = L × 2 × G × d × bytes
+```
+
+Llama-3.1-8B（32 层、8 个 KV 头、d=128、FP16）为 128 KiB/token；70B（80 层、8 个 KV 头）为 320 KiB/token。GQA 已成为主流开源模型的默认选择，因为它在质量与容量之间给了可调的旋钮。
+
+**工程含义**：GQA 的 KV 头数决定了 TP 的"有效切分上限"。当 TP 超过 KV 头数时，KV 开始复制（见[深挖 · KV 分片与放置](/part2/kv-sharding-and-placement-deep-dive)），显存不再线性下降。
+
+## 4. MLA：把 KV 变成潜向量
+
+MLA（Multi-head Latent Attention）不缓存完整的 K/V，而是缓存一个低维潜向量，推理时通过矩阵吸收恢复：
+
+```text
+缓存/token = L × (c_kv + d_rope) × bytes
+c_kv   ：潜向量维度（DeepSeek-V2 为 512）
+d_rope ：解耦的 RoPE 维度（64）
+```
+
+DeepSeek-V3 口径下约 68.6 KiB/token，相比同规模 MHA 降了一个数量级。代价是：
+
+| 代价 | 说明 |
+|---|---|
+| 训练复杂 | 需要联合训练投影矩阵 |
+| 矩阵吸收 | 推理时要把投影乘进权重，改变计算图 |
+| 并行特殊 | 潜向量通常复制而非按头切分，TP 账不同 |
+| 二次压缩风险 | 潜向量已低秩，再量化误差会放大 |
+
+**为什么 MLA 是"架构级压缩"**：它不是事后丢信息，而是在训练时就把"KV 只需要这些自由度"学进参数里。相对事后量化/驱逐，它的质量损失更可控。
+
+## 5. 线性注意力与混合架构：把 KV 变成状态
+
+线性注意力/状态空间模型（如 Mamba）不保留历史 token 的 KV，而是维护一个固定大小的递归状态：
+
+```text
+状态/token = 0（随序列增长不增加）
+状态/序列 = L × state_elems × bytes
+```
+
+这把"随上下文线性增长"变成了"常数"，长上下文的内存账彻底改写。代价是**召回**：固定状态无法精确记住任意远的历史，需要靠混合架构（部分层全注意力 + 部分层线性）折中。
+
+混合架构的存储含义最复杂：
+
+| 缓存类型 | 形态 | 能否分页/传输 |
+|---|---|---|
+| 全注意力层 KV | 按 token 的块 | 可以，现有 connector 支持 |
+| 线性层状态 | 每序列一个固定张量 | 不能按 token 分页，需整块序列化 |
+
+所以"混合模型能不能跨实例复用缓存"取决于状态能否序列化与传输，而不是 KV 块能否搬——这是当前的开放问题。
+
+## 6. 稀疏注意力：省计算，不一定省存储
+
+稀疏注意力（NSA、DSA 等）让每个 token 只关注部分历史块：
+
+```text
+计算量：从 O(S²) 降到 O(S × k)（k 为选中块数）
+存储量：通常仍是 O(S)——历史 KV 还在，只是不全部参与计算
+```
+
+**关键区分**：稀疏注意力优化的是 **prefill/decode 的计算**，不是 KV 容量。除非配合驱逐或分层，否则显存账不变。把"用了稀疏注意力"当成"KV 变小了"，是容量规划里最常见的误判之一。
+
+## 7. 五代架构并排算一遍
+
+```python
+def kv_kib(layers, kv_heads, head_dim, bytes_per=2, latent=None, rope_dim=0):
+    """返回每 token KV 的 KiB；latent 非空时按 MLA 口径算。"""
+    if latent is not None:
+        elems = layers * (latent + rope_dim)
+    else:
+        elems = layers * 2 * kv_heads * head_dim
+    return elems * bytes_per / 1024
+
+configs = [
+    ("MHA 7B (32L/32H/128d)", dict(layers=32, kv_heads=32, head_dim=128)),
+    ("MQA 7B (32L/1H/128d)",  dict(layers=32, kv_heads=1,  head_dim=128)),
+    ("GQA 8B (32L/8H/128d)",  dict(layers=32, kv_heads=8,  head_dim=128)),
+    ("GQA 70B (80L/8H/128d)", dict(layers=80, kv_heads=8,  head_dim=128)),
+    ("MLA V3 (61L/512+64)",   dict(layers=61, kv_heads=0, head_dim=0, latent=512, rope_dim=64)),
+]
+for name, cfg in configs:
+    print(f"{name:28s} {kv_kib(**cfg):8.1f} KiB/token")
+```
+
+**应该看到什么**：MHA 约 512 KiB、MQA 约 16 KiB、GQA 8B 约 128 KiB、GQA 70B 约 320 KiB、MLA 约 67 KiB。数量级差异直接决定：哪些模型能单卡长上下文、哪些必须分层缓存、哪些的跨实例传输划算。
+
+## 8. 架构如何改写存储系统的前提
+
+| 存储决策 | 依赖的架构量 | 架构变化后的影响 |
+|---|---|---|
+| 分层交叉点 | 每 token KV 字节 | KV 越小，交叉点带宽越低，越容易"读比算便宜" |
+| chunk 大小 | 每 token KV × chunk token 数 | MLA 的 chunk 可能只有几百 KB，RDMA 效率下降 |
+| 传输时间 | KV 字节 / 带宽 | KV 小一个数量级，传输从主导变成可忽略 |
+| TP 切分 | KV 头数 | MLA 潜向量复制，TP 不减少 KV |
+| 驱逐策略 | KV 的语义结构 | 混合架构的状态不能按 token 驱逐 |
+| 缓存键 | 布局与精度 | MLA/线性层需要额外的格式版本 |
+
+**一句话**：架构决定"缓存的对象是什么形状"，存储系统只能在这个形状上做放置与搬运。做容量规划时，先问模型用的是什么注意力，再谈分层与传输。
+
+## 9. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| MLA 再叠加低比特量化 | 潜向量已低秩，二次压缩误差放大 | 分层质量对比 |
+| 线性注意力做长文精确召回 | 固定状态容量有限 | 召回类任务评测 |
+| 稀疏注意力当作省显存 | 存储通常不变 | 实际 KV 占用 |
+| 混合架构跨实例复用 | 状态不可分页/序列化 | connector 是否支持状态 |
+| GQA 的 KV 头数少于 TP | KV 复制，显存不降 | 每 rank 头数 |
+| 用参数量推断 KV | KV 由层数、头数、头维度决定 | 模型 config 字段 |
+| 架构升级不换缓存键 | 布局/精度变化导致读错 | 格式版本是否进键 |
+
+## 10. 验证手段
+
+```bash
+# 1) 从模型 config 直接算每 token KV（需 transformers；字段以官方文档为准）
+python3 - <<'PY'
+from transformers import AutoConfig
+for name in ["meta-llama/Llama-3.1-8B", "Qwen/Qwen2.5-7B"]:
+    c = AutoConfig.from_pretrained(name)
+    heads = getattr(c, "num_key_value_heads", c.num_attention_heads)
+    d = getattr(c, "head_dim", c.hidden_size // c.num_attention_heads)
+    kib = c.num_hidden_layers * 2 * heads * d * 2 / 1024
+    print(f"{name}: {kib:.1f} KiB/token")
+PY
+
+# 2) 与引擎日志对照：启动后看 KV block 数与每 block token 数
+vllm serve <model> --max-model-len 8192
+# 日志中的 "KV cache size" 与 block 数应能反推出每 token 字节
+```
+
+**应该看到什么**：脚本算出的值与引擎日志反推值在同一量级；若差一个倍数，先查是否把 K/V 算了两次、是否用了 FP8、是否把 KV 头数当成了查询头数。
+
+## 小结
+
+- 每 token KV 由层数、KV 头数、头维度、精度决定；架构创新改的是其中一项或多项。
+- MHA → MQA → GQA 是"减少 KV 头数"的连续谱；MLA 是"改存低秩潜向量"的范式变化；线性注意力是"改存固定状态"。
+- 稀疏注意力主要省计算，不自动省存储；把它当容量方案是常见误判。
+- 架构决定 KV 的形状与大小，进而改写分层交叉点、chunk 大小、传输时间与 TP 切分方式。
+- 做容量规划的顺序是：先看架构，再算每 token 字节，最后才谈分层与并行。
+
+## 参考资料
+
+- [Fast Transformer Decoding: One Write-Head is All You Need（MQA）](https://arxiv.org/abs/1911.02150)
+- [GQA: Training Generalized Multi-Query Transformer Models（EMNLP 2023）](https://arxiv.org/abs/2305.13245)
+- [DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model（MLA）](https://arxiv.org/abs/2405.04434)
+- [Mamba: Linear-Time Sequence Modeling with Selective State Spaces](https://arxiv.org/abs/2312.00752)
+- [Native Sparse Attention（NSA）](https://arxiv.org/abs/2502.11089)｜[DeepSeek Sparse Attention 说明](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp)
+- [深挖 · MLA 与矩阵吸收](/part1/mla-deep-dive)｜[深挖 · 混合线性注意力与状态缓存](/part1/hybrid-linear-attention)｜[深挖 · 稀疏注意力](/part1/sparse-attention-deep-dive)
