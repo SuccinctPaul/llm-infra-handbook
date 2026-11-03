@@ -342,6 +342,16 @@ vllm serve <model> --api-server-count 4 -dp 2
   - 仅在线推理可用
 ```
 
+## 7.1 NUMA 对 CPU-GPU 拷贝、PCIe 带宽与功耗墙
+
+第 7 节的 NUMA 绑定解决的是「进程该绑到哪个 NUMA 域」，本小节补三个与之相关、但常被单独忽略的硬件瓶颈（朋友路线图第 4 点的后半段）：
+
+**① NUMA 跨节点拷贝掉带宽**。CPU 与 GPU 之间（host DRAM ↔ HBM）的数据搬运走 PCIe，而 PCIe 控制器挂在某个 NUMA 节点上。当「发起搬运的 CPU 核」与「PCIe 控制器」不在同一 NUMA 节点时，数据要先跨 NUMA 互连（QPI/UPI）绕一趟，有效带宽显著下降。判据：**跨 NUMA 的 host↔device 拷贝带宽可掉到本节点的一半以下**（量级口径，取决于互连代际）。这就是「KV 卸载到 host DRAM」或「权重从 host 加载」这类路径必须绑 NUMA 的根因——不绑，host 侧的带宽账全错。
+
+**② PCIe 带宽是 host 路径的硬顶**。PCIe Gen4 x16 约 32 GB/s、Gen5 x16 约 64 GB/s（单向，标称口径），而 NVLink/HBM 是 TB/s 级。任何「数据要经过 host DRAM」的优化（KV 卸载、CPU offload、host 侧缓存）的吞吐上限都是 PCIe 带宽，不是 host 内存带宽。这与[KV 存储介质分层](/part3/kv-storage-media-deep-dive)的 L1 层判断同源：host DRAM 的「划算性」受 PCIe 瓶颈约束，不是「内存便宜」就值得用。
+
+**③ 功耗墙与散热降频**。GPU 的峰值算力是「散热预算内」的峰值：一旦撞功耗墙（power limit）或温度墙，核心会降频，算力/带宽成比例缩水。推理里最容易触发的是**持续高负载下的频率抖动**——decode 的 memory-bound 特性让 SM 利用率低，但 HBM 持续打满会拉高整卡功耗，触发热管理降频。判据：用 `nvidia-smi` 看 `GPU Current Temp` 与 `Power Draw` 是否触顶，触顶时「有效带宽」低于标称，一切 roofline 账都要按降频后的实际带宽重算。
+
 ## 8. 排错决策树
 
 ```text

@@ -127,6 +127,16 @@ sidebar_position: 4.3
 2. **真正的约束是聚合带宽**：`QPS × 单请求 KV 字节 ≤ 传输网络总带宽`。2k prefill × 640 MiB 在 4×100G（50 GB/s）下上限 **QPS ≈ 74**——超出这个数字，PD 分离的吞吐天花板由网卡决定，不是 GPU 决定。容量规划先算这条。
 3. **前缀共享把这一账翻倍利用**：Store 语义下同一前缀传输一次、消费多次，等效放大系数降到 1 以下——这是 Store 中转比 P2P 贵一跳却仍值得的算术基础（与第 14 篇命中率模型联动）。
 
+### 20.5.1 KV 传输的三件细节（prefetch / 小页打包 / decode 侧预取）
+
+上面的时延分解假设「KV 已经就位，只算搬运」，实际传输还有三个决定吞吐的细节，朋友路线图里点了两个：
+
+**① prefetch 的两段路径**。开源 Mooncake 用 Transfer Engine（TE）或 NVMe-oF，先把 KV 从远端内存/SSD 传到推理侧的 **CPU host memory**；如果 L1/L2 分层不必要（远端就是最终归宿），再走 GDS/GDR 直接进显存。两段的取舍见[深挖 · KV 存储介质分层](/part3/kv-storage-media-deep-dive)：GDS 省的是「绕 CPU」这段，但 KV 的 page 级小对象会削弱它的收益。
+
+**② 小 size KV 对 RDMA 不友好**。RDMA 的收益在大块连续传输，而 PD 间的 KV 常是「小 size」——单 page 只有 MB 级，逐 page 发 RDMA 的握手与 DMA 启动开销摊不薄。所以工程上要「打包」：把多个小 page 聚合成一个 RDMA 消息，或结合 TCP 走小对象路径（TCP 对小对象的连接复用更成熟）。这是「KV 传输 = 大块 RDMA」直觉最容易踩的坑。
+
+**③ decode 侧在 prefill 期间预取（overlap）**。decode 实例不必等 prefill 全部算完才开始收 KV——可以在 prefill 进行期间就预取前面的层/块，实现传输与计算重叠（dual-path）。这与 20.5 的逐层流水线是同一思想的两级：逐层是「prefill 侧边算边发」，decode 侧预取是「decode 侧边收边等」，两级叠加能把 wire 时延进一步藏进 prefill 计算。
+
 ### 20.6 Redis/Valkey 生态与大 value 优化
 
 - 定位：L3 外部存储的"到处可运行"选项；

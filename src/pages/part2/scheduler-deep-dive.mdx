@@ -88,6 +88,29 @@ ITL P99 ≈ t(T) = max( 2·P_active·T/F_eff , W_bytes/Bw_eff )
 
 调优方法：**先固定 SLO（如 ITL ≤ 30ms），用第二式反解预算上限，再用第一式确认 TTFT 没被切得过碎**——这就是"在约束下求最大吞吐"的工程版本。
 
+### 4.1 TBO（token budget overlap）：预算重叠
+
+第 4 节把 prefill 与 decode 的 token 放在**同一个预算**里竞争（`C = T − B`）。TBO（token budget overlap）是另一个思路：**给 prefill 和 decode 各留一段预算，让两者的计算在时间上重叠**，而不是让 prefill 在 decode 之后排队。
+
+```text
+不分预算（默认）：decode 先吃 B，prefill 吃剩下的 C = T − B
+                  → 高并发下 prefill 被挤到很小，TTFT 恶化
+
+TBO（重叠）：     decode 预算 B 与 prefill 预算 C 分离，
+                  长 prefill 的 chunk 可以在 decode 的空隙里「插空」执行
+                  → 掩盖 prefill 的尾延迟，TTFT 不被 decode 挤压
+```
+
+**机制**：TBO 解决的是「prefill 尾延迟暴露」——一个大 prefill 如果完全串行排在 decode 之后，它的完整耗时直接加到 TTFT 上；如果允许 prefill 的 chunk 与 decode 的 step 交错执行（overlap），prefill 的尾延迟被「藏进」decode 的多个 step 之间，首 token 更早出来。
+
+**失效条件**：
+
+1. **compute-bound 下无收益**：decode 已经把 SM 打满时，prefill 没有「空隙」可插，overlap 变成纯排队——TBO 只在 decode 的 memory-bound（SM 有空闲）区间有效；
+2. **ITL 的代价**：prefill chunk 插进 decode step，会让该 step 变长，ITL 被抬高——TBO 用 ITL 换 TTFT，与第 4 节的「小预算换好 ITL」是相反方向；
+3. **与投机解码的交互**：decode 一次产出多 token 时，「step 边界」不再清晰，overlap 的调度点变复杂。
+
+> 与第 4 节的预算上界 `ITL P99 ≈ t(T)` 的关系：TBO 把「这一步塞多少 token」从「一个预算」拆成「prefill 与 decode 两段」，ITL 上界要按「decode 段 + 插入的 prefill chunk」重算，不能直接用单预算公式。
+
 ## 5. 公平性与饥饿
 
 - 多租户下纯 FIFO 会让大租户饿死小租户；`lpm`（最长前缀优先）会让"无缓存命中"的请求长期排队；
@@ -155,6 +178,19 @@ CPU 侧调度开销过高的迹象：
 ```
 
 两级的优化目标不同：全局追求**缓存命中与池配比**，实例追求**单步预算与延迟**。
+
+第三层常被漏掉：**instance/DP 内的 request load balancer**。当同一池内跑多个 DP rank（或多个同构实例）时，请求在「网关 → 全局调度」之后，还要在「DP rank 之间」做一次均衡。它与网关层的负载均衡是两回事——网关按「实例」路由，DP 内按「rank」均衡：
+
+```text
+网关层：      请求 → 哪个实例（KV 感知 + 负载感知，第 13 章）
+全局调度：    实例内 → 哪个池（prefill / decode）
+DP 内均衡：   池内 → 哪个 DP rank（本小节）
+
+失衡的代价：  一个 rank 的 KV 池先满、触发抢占，而相邻 rank 还空着
+              → 「池内不均」造成的抢占与「容量不足」的抢占，症状一样，根因不同
+```
+
+判据：DP 内各 rank 的 KV 占用率、in-flight 请求数应大致均衡；若一个 rank 的抢占率明显高于其他 rank，是「负载没均衡」，不是「容量不够」，先修均衡再扩容量。
 
 ## 边界与失效条件
 

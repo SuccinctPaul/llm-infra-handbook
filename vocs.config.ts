@@ -57,6 +57,7 @@ export default defineConfig({
             { text: '深挖 · MLA 与矩阵吸收', link: '/part1/mla-deep-dive' },
             { text: '深挖 · 稀疏注意力：NSA 与 DSA', link: '/part1/sparse-attention-deep-dive' },
             { text: '深挖 · KV 压缩与驱逐', link: '/part1/kv-compression-and-eviction' },
+            { text: '深挖 · KV 链式哈希与命中率依赖', link: '/part1/kv-chain-hash-deep-dive' },
             { text: '深挖 · 混合线性注意力与状态缓存', link: '/part1/hybrid-linear-attention' },
             { text: '深挖 · PagedAttention 源码走读', link: '/part1/paged-attention-source-tour' },
           ],
@@ -78,6 +79,7 @@ export default defineConfig({
             { text: '深挖 · 采样策略家族', link: '/part1/sampling-strategies-deep-dive' },
             { text: '深挖 · 约束解码（结构化输出）', link: '/part1/constrained-decoding-deep-dive' },
             { text: '深挖 · 投机解码的数学', link: '/part1/spec-decoding-math' },
+            { text: '深挖 · 半自回归投机解码：DFlash 与 DSpark', link: '/part1/half-autoregressive-spec-decoding-deep-dive' },
             { text: '深挖 · 扩散语言模型（dLLM）推理', link: '/part1/diffusion-llm-inference' },
           ],
         },
@@ -129,6 +131,8 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: '深挖 · Kernel 编程入门：从 GEMM 到流水线', link: '/part2/kernel-programming-deep-dive' },
+            { text: '深挖 · PyTorch 到 ATen 的 dispatch 链路', link: '/part2/aten-dispatch-deep-dive' },
+            { text: '深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton', link: '/part2/rmsnorm-kernel-ladder-deep-dive' },
             { text: '深挖 · CUTLASS / CuTe / Triton 底层', link: '/part2/cutlass-cute-triton-deep-dive' },
             { text: '深挖 · FlashAttention 实现与调优', link: '/part2/flash-attention-implementation-deep-dive' },
             { text: '深挖 · 计算图优化与编译栈', link: '/part2/graph-compiler-stack-deep-dive' },
@@ -187,6 +191,8 @@ export default defineConfig({
           items: [
             { text: '延伸 · Prompt 缓存语义与计费', link: '/part3/prompt-cache-semantics' },
             { text: '延伸 · 语义缓存：理论、攻击与工程', link: '/part3/semantic-caching' },
+            { text: '深挖 · KV 存储介质分层与 GDS/GDR 直通', link: '/part3/kv-storage-media-deep-dive' },
+            { text: '深挖 · cache edits：从精确前缀匹配到部分匹配', link: '/part3/cache-edits-deep-dive' },
             { text: '延伸 · 多模态推理服务', link: '/part3/multimodal-serving' },
             { text: '延伸 · 语音推理服务：ASR、TTS 与实时双流', link: '/part3/speech-serving' },
             { text: '延伸 · 多 LoRA 与适配器服务', link: '/part3/lora-adapter-serving' },
@@ -252,6 +258,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: '延伸 · Agentic 与 RL Rollout 推理', link: '/part4/agentic-rl-inference' },
+            { text: '深挖 · KV 存储系统：3FS 与 Mooncake 架构对比', link: '/part4/kv-store-system-deep-dive' },
             { text: '实战 · 端到端性能调优手册', link: '/part4/performance-playbook' },
             { text: '延伸 · 推理评测与质量闭环', link: '/part4/eval-quality-loop' },
             { text: '延伸 · 模型发布、灰度与回滚', link: '/part4/model-release-canary' },

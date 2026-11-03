@@ -112,6 +112,12 @@ sidebar_position: 10.1
 | Eviction / Snapshot | KV 驱逐（StreamingLLM/H2O/SnapKV）/ 保留子集；驱逐过的 KV 不得穿过 PD 链路与缓存层 |
 | KIVI | Key 按通道、Value 按 token 的 KV 量化方法 |
 | Eviction Metadata | KV 传输需携带的驱逐策略/版本元数据；缺失即静默质量事故 |
+| 链式哈希（Chained Hash） | 块哈希链接上一块哈希（`hash(i)=H(hash(i−1)‖token(i))`）；保证"内容相同才复用"，代价是"中途一页不同→之后全失效" |
+| cache edits | 推理引擎对已缓存 KV 做局部改写以实现"部分匹配"命中；与链式哈希互斥，静默错误风险更高，见 [cache edits](/part3/cache-edits-deep-dive) |
+| HBF（High Bandwidth Flash） | SSD 闪存介质 + HBM 封装的"近端大容量"介质；容量工具而非带宽工具，适合"量大不热"的 MoE 专家/冷 KV，见 [KV 存储介质分层](/part3/kv-storage-media-deep-dive) |
+| USRBIO | 3FS 的用户态零拷贝 I/O 接口（io_uring 式共享内存 ring + RDMA），绕过 FUSE 的内核拷贝 |
+| GDS / GDR | GPUDirect Storage / RDMA：让 NVMe/网卡直连显存、绕 CPU bounce buffer；权重场景 4×，KV 的 page 级小对象会削弱收益 |
+
 
 ## 模型架构
 
@@ -183,6 +189,10 @@ sidebar_position: 10.1
 | TMA / Tensor Core | Hopper 的张量内存加速器（异步整块拷贝，省寄存器与指令）/ 矩阵乘专用单元 |
 | `cp.async` | Ampere 引入的异步全局→共享内存拷贝指令；双缓冲流水线的基础 |
 | Split-KV / FlashDecoding | 把一个请求的 KV 沿序列维切给多个 SM 并行，再做两阶段归约；小 batch decode 的并行度来源 |
+| ATen | PyTorch 的 C++ 算子库；Python 每个 op 对应一个 `at::` 函数，经 dispatch 层按 dispatch key 分派到各后端 |
+| TensorIterator | PyTorch 统一逐元素算子「广播 + 循环」的机制；广播/reshape 的代价在这一层，不在 kernel |
+| RMSNorm | 均方根归一化（`x/sqrt(mean(x²)+ε)·γ`）；memory-bound 算子的代表，优化方向与 GEMM（compute-bound）相反 |
+
 
 ## 量化
 
@@ -317,6 +327,11 @@ sidebar_position: 10.1
 | logits_processor | 采样前的分布修正链（重复惩罚、约束 mask 等），顺序在 temperature 之前 |
 | Batch Invariance | 结果不随 batch 组成变化的理想属性；推理系统默认不满足，需专门工程 |
 | 确定性模式 | 引擎提供的可复现推理选项（牺牲少量吞吐）；评测/审计必备 |
+| 半自回归（Semi-autoregressive） | draft 一次前向并行产出多个 token 的投机解码范式；与逐 token draft（EAGLE/Medusa/MTP）相对 |
+| DFlash | UCSD z-lab 的并行草稿：一次前向猜一整块 token；代价是 suffix decay（越靠后的位置越不准） |
+| DSpark | DeepSeek×北大 2026-06 的半自回归投机解码：DFlash 并行主干 + 低秩 Markov 顺序修正头 + confidence 头动态验证调度，见 [DFlash 与 DSpark](/part1/half-autoregressive-spec-decoding-deep-dive) |
+| TBO（Token Budget Overlap） | 把 prefill 与 decode 的 token 预算分离并重叠调度，用 ITL 换 TTFT；仅在 decode 的 memory-bound 区间有效 |
+
 
 ## 强化学习与 Rollout
 

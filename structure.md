@@ -407,6 +407,13 @@
 | 深挖 · MoE GroupGEMM 与专家路由算子 | 第二部分 | permute→grouped GEMM→scatter、分组 GEMM 负载均衡、DeepEP 两种 mode |
 | 深挖 · 图像与视频扩散模型推理 | 第二部分 | DiT 去噪成本账、CFG 2× 推导、VAE 两端开销、步蒸馏收益上界 |
 | 深挖 · 新一代加速器与机架级系统 | 第二部分 | NVFP4/BlockScale、机架级 NVLink 对并行下界改写、PD 分离硬件化 |
+| 深挖 · KV 链式哈希与命中率依赖 | 第一部分 | 块哈希必须链接上一块的因果链、级联失效、存储层 page 级 evict 与链式依赖的冲突 |
+| 深挖 · 半自回归投机解码：DFlash 与 DSpark | 第一部分 | 并行草稿的 suffix decay、DSpark 的顺序修正头 + 置信度调度、与 α/k/c 框架的衔接 |
+| 深挖 · PyTorch 到 ATen 的 dispatch 链路 | 第二部分 | dispatch key 运行时多态、inference_mode 绕过 autograd、TensorIterator 广播、框架开销 vs kernel 开销 |
+| 深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton | 第二部分 | memory-bound 算子的逐级阶梯（读一次写一次）、与 GEMM compute-bound 的相反优化方向、profile 对比 |
+| 深挖 · KV 存储介质分层与 GDS/GDR 直通 | 第三部分 | 分层的「读一次 vs 算一次」因果链、HBF 第四介质、GDS/GDR 在 KV 场景 vs 权重场景的收益差异 |
+| 深挖 · cache edits：从精确前缀匹配到部分匹配 | 第三部分 | 局部改写实现部分匹配命中、收益上界、与链式哈希的冲突、静默错误风险 |
+| 深挖 · KV 存储系统：3FS 与 Mooncake 架构对比 | 第四部分 | 3FS 存算分离 + CRAQ + USRBIO、Mooncake Store 的 SDK 型 KV 池、kvcache 适配 KV 存储 |
 
 ### 5.2 延伸篇（平台必备子系统与新形态负载）
 
@@ -1011,6 +1018,44 @@ goodput 81 / SLO 109 / 租户 91 / PD 分离 82 / 量化 105），但有四处�
 
 验证：npm run check exit 0（error 0 / warn 0 / info 0 / known 0），npm run build exit 0，210 页；
       全书 40,403 → 40,674 行（+271 行），本轮未新增任何页面。
+```
+
+### 5.19 v6 增补：细节深挖（第十九轮）
+
+```text
+动因：朋友给的三张 AI 推理路线图（①算子逐级实现学习路径 ②KV 存储系统 8 个前沿方向
+③推理系统工程全景黑话清单），核心诉求是「AI 很强，但我们需要自己对细节有更多把控」。
+按「空白度」排序，把书中目前「只被提及」或「零覆盖」的细节挖到机制级（因果链/边界/失效条件），
+延续现有深挖页风格，不强制要可运行代码。
+
+一、新增 7 个深挖页（全部 npm run new + sidebar 登记 + part index 导航表登记）：
+  - part3/kv-storage-media-deep-dive：分层「读一次 vs 算一次」因果链、HBF 第四介质、
+    GDS/GDR 在 KV 场景 vs 权重场景的收益差异、无状态化边界
+  - part4/kv-store-system-deep-dive：3FS 存算分离 + 无状态元数据（FoundationDB）+ CRAQ +
+    USRBIO，对比 Mooncake Store 的 SDK 型 KV 池；kvcache 为何适配 KV 存储
+  - part1/kv-chain-hash-deep-dive：链式哈希因果链、级联失效、page 级 evict 冲突
+  - part3/cache-edits-deep-dive：部分匹配命中、与链式哈希互斥、静默错误风险
+  - part2/aten-dispatch-deep-dive：dispatch key 运行时多态、inference_mode、TensorIterator
+  - part2/rmsnorm-kernel-ladder-deep-dive：memory-bound 算子逐级阶梯（与 GEMM 相反方向）
+  - part1/half-autoregressive-spec-decoding-deep-dive：DFlash/DSpark 半自回归、suffix decay、
+    与 α/k/c 框架衔接
+
+二、加厚 9 处既有页（机制级，不重复已有页）：
+  - kv-cache-infra §14.7.2（cache edits 观点修正）、kv-transfer-ecosystem §20.5.1（prefetch/小页打包/decode 预取）
+  - kv-cache-management §3.3（链式哈希机制段）、kv-compression-and-eviction §1（两层驱逐分工）
+  - backend-compatibility §7.1（NUMA/PCIe/功耗墙）、rdma-collective-programming §4.1（RoCE 整栈系统性）
+  - scheduler-deep-dive §4.1（TBO）+ §9（DP 内 request load balancer）、checkpoint-and-weight-loading §8.1（model offloading）
+
+三、术语与附录同步：glossary 增 12 词（链式哈希/cache edits/HBF/USRBIO/GDS-GDR/ATen/TensorIterator/
+  RMSNorm/半自回归/DFlash/DSpark/TBO）；opensource-list 3FS 升级为正式条目；references 增 DFlash/DSpark。
+
+四、关键澄清（事实修正，非照抄截图）：
+  - 3FS 的 meta server 是「无状态 + FoundationDB 持久化」，不是「树形结构」——树形结构指文件系统目录树；
+  - GDS/GDR 的 4× 是权重场景（大块顺序读）结论，KV 的 page 级小对象 + 写放大会削弱收益，不能照搬；
+  - expert load balancer 已由 moe-serving-deep-dive §3 完整覆盖，不新开页，仅交叉引用。
+
+验证：npm run check exit 0（error 0 / warn 0 / info 0 / known 0）、npm run build 成功；
+      页面 210 → 217，全书 40,674 → 42,479 行。
 ```
 
 ---
