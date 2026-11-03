@@ -1,0 +1,125 @@
+---
+title: 深挖 · 半自回归投机解码：DFlash 与 DSpark
+description: 并行草稿 DFlash 与半自回归 DSpark 的机制、与 EAGLE/MTP 的本质差异、与 α/k/c 框架的衔接，以及高 batch 下的失效条件。
+sidebar_position: 1.26
+---
+
+# 深挖：半自回归投机解码——DFlash 与 DSpark
+
+> [投机解码的数学](/part1/spec-decoding-math)只讲到 EAGLE / Medusa / MTP——它们的 draft 都是**逐 token**的。本页补 2026 年出现的新分支：**半自回归（semi-autoregressive）**，draft 一次前向同时产出多个 token，用「并行猜 + 轻量修正」打破「猜得准的太慢、猜得快的不准」这对矛盾。
+>
+> **口径**：DFlash/DSpark 是 2026 年的前沿工作，算法细节、接口与生产数据随版本快速演进，以官方文档为准；本页记录的是机制与截至 2026-06 的公开数据，未在本机复现。
+
+## 1. 问题定义
+
+投机解码一直卡在一对矛盾里：
+
+```text
+逐 token draft（EAGLE / Medusa）：猜得准，但 draft 自己也是串行生成，慢
+并行 draft（一次猜一批）：快，但「猜第 5 个 token 时不知道前 4 个猜了什么」
+                        → 越靠后的位置越不准（suffix decay）
+```
+
+朋友路线图图三里写的 `sd⁺（dflash、dspark）`，就是 2026 年针对这个矛盾的解法：**DFlash 是「并行草稿」，DSpark 是「并行草稿 + 轻量顺序修正 + 置信度调度」**。核心洞察是——并行草稿的瓶颈不是「猜不准」，而是「猜第 N 个时看不到前 N−1 个」，DSpark 用一个几乎免费的顺序修正头把这个依赖补回来。
+
+## 2. DFlash：并行草稿
+
+DFlash（UCSD z-lab）把「逐 token 猜」换成「一次前向猜一整块」：
+
+```text
+逐 token draft：  t0 → t1 → t2 → ... → t7   （串行，8 次前向）
+并行 draft：       [t0 t1 t2 ... t7]         （一次前向，块扩散式同时出）
+```
+
+收益是速度（draft 阶段从 8 步变 1 步），代价是 **suffix decay**：块内第 1 个位置的猜对率远高于第 7 个位置（公开数据：对话任务上第 1 位约 72%、第 7 位约 63%），因为后面的位置完全看不到前面的草稿结果。
+
+**这个 suffix decay 直接打在 α/k/c 框架的要害上**：[spec-decoding-math](/part1/spec-decoding-math) 的公式假设 α 是常数，但并行草稿下 α 是**逐位置衰减**的——用平均 α 会系统性高估长块的收益（该页 §9.2 已预警这一点，本页是它在新架构下的具体化）。
+
+## 3. DSpark：半自回归 = 并行主干 + 顺序修正 + 置信度调度
+
+DSpark（DeepSeek × 北大，2026-06）不推翻 DFlash，而是给它加两个「几乎免费」的修正：
+
+```text
+① 并行主干（DFlash 式）：一次前向产出整块的基础 logits
+② 顺序修正头（Markov head）：轻量低秩头，只看「前一个 token 猜了什么」，
+                              给每个位置加一个前缀依赖修正
+③ 置信度头（confidence head）：估算每个草稿 token 存活到验证的概率
+```
+
+**为什么修正头「几乎免费」**：它不需要看完整前缀（那就退回 EAGLE 了），只看前一个 token，用低秩马尔可夫结构建模块内依赖。论文实测整体延迟只增加约 0.6%–1.3%，但 suffix decay 基本消失——「2 层 DSpark 打赢 5 层 DFlash」的对照，说明「加一个轻量修正」比「把并行模型堆厚」更有效。
+
+**置信度调度解决的是验证侧的浪费**：并行草稿下，如果某个位置置信度低，把整块送去验证会浪费 target 的算力（验证后一旦中途拒绝，后面的 token 全作废，还要 KV 回退）。DSpark 的 confidence head 让调度器**在送去验证前就砍掉没把握的后段**：
+
+```text
+轻负载：多验证几个 token（反正 GPU 闲着）
+重负载：只验证最有把握的前几个（省下算力给别的请求）
+```
+
+这是「投机解码从静态开关变成动态调度」的关键一步——它把 α/k/c 框架里的 **k 从「固定值」变成「随负载动态调整」**。
+
+## 4. 与 α/k/c 框架的衔接
+
+本页是 [spec-decoding-math](/part1/spec-decoding-math) 的延伸，不是替代：
+
+| 维度 | 逐 token draft（EAGLE/MTP） | 半自回归（DFlash/DSpark） |
+|---|---|---|
+| α 的性质 | 近似常数（draft 与 target 对齐） | **逐位置衰减**，需逐位置统计而非取平均 |
+| k 的选择 | 固定最优 k\* | **动态 k**（confidence 调度按负载截断） |
+| c（draft 成本） | draft 前向次数 = k | **draft 前向次数 = 1**（整块并行），c 大幅下降 |
+| 加速比形态 | S(k) 随 α、c 平滑变化 | draft 成本近乎固定，收益主要看「块内接受串有多长」 |
+
+**核心机制差异**：并行草稿把「draft 成本 c」从「k 次前向」压到「1 次前向」，这改变了 S(k) 的形态——原来 c 大是致命伤（该页 §3 的 c=0.5 例），并行草稿下 c 天然很小，瓶颈从「draft 贵」转向「suffix decay 导致有效 k 短」。
+
+## 5. 生产数据（口径：DeepSeek 官方发布，未经本机复现）
+
+DeepSeek-V4 Flash 上，DSpark 相对 MTP-1 基线，单用户生成快 60%–85%；V4 Pro 快 57%–78%。全集群吞吐提升 51%–400%，宽区间来自调度器——**收益不是常数，随并发自适应**（重载集群与轻载集群的倍数完全不同）。V4 Flash 在 80 token/s 单用户 SLO 下吞吐提升 51%，120 token/s 下达 661%——SLO 越紧，置信度调度的「砍掉没把握的后段」越值钱。
+
+> 这些数字的宽区间本身就是结论：**半自回归的收益是「负载感知」的，不能用单一加速比概括**。这也是它与逐 token draft 最大的工程差异。
+
+## 6. 边界与失效条件
+
+| 情形 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 高 batch / compute-bound | 验证的额外 token 直接增加 FLOPs（同[spec-decoding-math](/part1/spec-decoding-math) §6），并行草稿的「一次前向」优势在高 batch 下被摊薄 | 目标并发区间的 goodput，而非单请求加速比 |
+| 高温 / 约束解码 | 温度升高或结构化约束下，草稿分布与 target 分叉，suffix decay 加剧 | 与采样/约束解码的交互（见[采样策略](/part1/sampling-strategies-deep-dive)） |
+| 草稿模型显存成本 | 并行草稿 + 修正头 + 置信度头仍是额外参数，draft 显存与 KV 开销不消失 | 相对 MTP 的显存增量 |
+| 自训 draft 的训练成本 | DeepSpec 默认 Qwen3-4B 的草稿缓存约 38 TB，自训 draft 需要真实基础设施 | 是否值得为领域分布自训草稿 |
+
+## 7. 验证手段
+
+```bash
+# 复算「suffix decay 如何侵蚀长块收益」：α 逐位置衰减 vs 常数 α（纯标准库）
+python3 - <<'PY'
+def e_n_const(alpha, k):
+    return (1 - alpha ** (k + 1)) / (1 - alpha)
+
+def e_n_decay(alphas, k):
+    """逐位置接受率 alphas[1..k]，第 0 位恒接受"""
+    e, prod = 1.0, 1.0
+    for i in range(1, k + 1):
+        prod *= alphas[i - 1]
+        e += prod
+    return e
+
+k = 7
+alphas = [0.72 - 0.015 * i for i in range(k)]      # 第1位0.72 衰减到第7位0.63
+alpha_avg = sum(alphas) / k
+print(f"常数 α={alpha_avg:.3f} → E[N]={e_n_const(alpha_avg, k):.2f}")
+print(f"逐位置衰减      → E[N]={e_n_decay(alphas, k):.2f}")
+PY
+```
+
+应看到「逐位置衰减」的 E[N] 明显低于「常数 α」的 E[N]——这就是「用平均 α 系统性高估并行草稿收益」的机制实证。DSpark 的顺序修正头正是通过拉平逐位置 α（减少 suffix decay）来逼近常数 α 的上界。若两者接近，说明你的衰减假设太小（suffix decay 不明显），此时 DSpark 的修正头收益有限。
+
+## 小结
+
+- 半自回归（DFlash/DSpark）把 draft 从「逐 token 串行」变成「一次前向并行整块」，draft 成本 c 从 k 次前向压到 1 次。
+- 并行草稿的代价是 suffix decay（α 逐位置衰减），用平均 α 会高估收益——这是 spec-decoding-math §9.2 在架构上的具体化。
+- DSpark 用「低秩 Markov 头 + 置信度头」以约 1% 的延迟代价消除 suffix decay，并把 k 从固定值变成负载感知的动态值。
+- 收益是负载感知的（51%–400% 宽区间），不能拿单一加速比概括；高 batch 下与逐 token draft 同样失效。
+
+## 参考资料
+
+- [DeepSeek Ships Speculative Decoding to Production and Open-Sources the Whole Stack（AI Beat，2026-06）](https://ai-beat.github.io/news/2026/06/dspark-deepspec-speculative-decoding)
+- [深挖 · 投机解码的数学](/part1/spec-decoding-math)
+- [深挖 · 采样策略家族](/part1/sampling-strategies-deep-dive)

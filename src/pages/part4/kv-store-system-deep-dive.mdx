@@ -1,0 +1,121 @@
+---
+title: 深挖 · KV 存储系统：3FS 与 Mooncake 架构对比
+description: 3FS 的存算分离、无状态元数据、CRAQ 一致性与 USRBIO 零拷贝，对比 Mooncake Store 的 SDK 型 KV 池，以及为什么 KV Cache 天然适合 KV 存储而非文件系统。
+sidebar_position: 4.32
+---
+
+# 深挖：KV 存储系统：3FS 与 Mooncake 架构对比
+
+> 第 20 章 20.1 只把 3FS / Mooncake 排在一张对比表里，本页回答「它们底层为什么长这样、各自在什么条件下成立、什么时候会失效」。核心判断：3FS 是「中心化文件系统 + 强一致」，Mooncake Store 是「SDK 型 KV 池 + 弱一致强性能」——两条路线，不是同一件事的两种实现。
+
+## 1. 问题定义
+
+KV Cache 跨实例复用需要一块「远端存储」。业界给了两个答案：DeepSeek 用 3FS（Fire-Flyer File System）这类**中心化文件系统**，开源生态用 Mooncake Store 这类**KV 存储池**。朋友路线图第 2 点的判断是：「从数据结构来讲，kvcache 本身更适合 kv 存储」——本页把这个判断拆开：KV Cache 的数据结构到底「适配」哪种存储抽象，以及两种系统各自的代价。
+
+## 2. 3FS：中心化文件系统的解剖
+
+### 2.1 四组件存算分离
+
+3FS 采用**存算分离**架构，把计算、元数据、存储拆成独立伸缩的三层：
+
+| 组件 | 职责 | 关键设计 |
+|---|---|---|
+| Cluster Manager（mgmtd） | 成员变更、租约选举、集群配置分发 | 主备热切换 |
+| Metadata Service（meta） | 文件系统语义（open/create/rename） | **无状态**，元数据持久化到 FoundationDB |
+| Storage Service（storage） | 管理本地 NVMe SSD，提供 chunk store 接口 | RocksDB 索引 chunk ID + 裸 NVMe 存数据 |
+| Client | FUSE 守护进程 + 原生客户端 | USRBIO 异步零拷贝 API |
+
+**关键澄清**：朋友路线图说「meta server 有树形结构」——准确说，**「树形结构」是文件系统的目录树，不是 meta server 的部署结构**。3FS 的 meta server 恰恰是**无状态**的（这是它与传统中心化文件系统最大的差异），元数据全靠 FoundationDB 这个事务性 KV 持久化，meta 服务本身可横向扩展、无单点。
+
+### 2.2 CRAQ：一致性模型
+
+3FS 数据走 **CRAQ（Chain Replication with Apportioned Queries）**：
+
+```text
+写：客户端 → 链头 → 逐节点传播（标 dirty）→ 链尾提交 → 沿链回传 ack
+读：可从链上任一「clean」节点直接读
+```
+
+这给了 3FS **线性一致性（强一致）**：写一旦 ack，读任意副本都能读到。代价是写要沿链传播，写放大高于「只写主副本」的方案。
+
+### 2.3 FUSE 与 USRBIO 两条访问路径
+
+| 路径 | 语义 | 性能 | 适用 |
+|---|---|---|---|
+| FUSE | POSIX 接口，像本地目录 | 受内核态↔用户态拷贝、锁竞争限制 | 通用应用、快速集成 |
+| USRBIO | 用户态、异步、零拷贝（共享内存 ring + RDMA） | 绕过内核 VFS 与 FUSE 模块，微秒级延迟 | 性能关键路径（KV 传输） |
+
+USRBIO 是 3FS 对「FUSE 太慢」的回答：数据 buffer 直接注册成 RDMA 内存，读写在用户进程与存储节点间零拷贝直搬，不经内核。180 节点集群的 6.6 TiB/s 聚合读吞吐，是走 USRBIO 才有的口径（FUSE 路径到不了这个量级）。
+
+## 3. Mooncake Store：SDK 型 KV 池
+
+Mooncake Store 建在 Transfer Engine 之上，把集群里各节点闲置的 CPU DRAM / SSD 聚成一个**分布式 KV pool**：
+
+| 维度 | 3FS | Mooncake Store |
+|---|---|---|
+| 抽象 | 文件系统（inode + extent） | KV 池（key → value） |
+| 一致性 | 强一致（CRAQ 线性一致） | 弱一致（面向复用，容忍短暂不一致） |
+| 访问方式 | FUSE（POSIX）+ USRBIO（SDK） | SDK（Transfer Engine API） |
+| 元数据 | 无状态 + FoundationDB | 内嵌（分布式哈希 / 目录） |
+| 定位 | 通用存储（权重、checkpoint、KV 都可） | 专为 KV Cache 复用 |
+
+**「提供 SDK」的含义**：Mooncake 不承诺 POSIX 文件语义，而是暴露一套 KV 读写原语。这带来两个后果——**弱一致性语义**（读自己的刚写可能读到旧值，但对「前缀复用」这种场景可容忍）与**强性能语义**（省掉文件系统的 inode/目录树开销，直达大对象搬运）。这是它与 3FS「中心化文件系统」的本质分野。
+
+## 4. KV Cache 为什么「天然适合 KV 存储」
+
+朋友路线图第 2 点的判断可以精确化。KV Cache 的数据对象长这样：
+
+```text
+key   = 以 page 为单位的 token 列表的哈希值（链式哈希，见[链式哈希页](/part1/kv-chain-hash-deep-dive)）
+value = 该 page 的 KV 特征张量（MB 量级）
+```
+
+对照两种存储抽象的匹配度：
+
+| 维度 | KV Cache 的需求 | 文件系统（3FS） | KV 存储（Mooncake） |
+|---|---|---|---|
+| 对象粒度 | MB 级大对象、无「巨量小文件」 | 大对象友好，inode 开销可摊薄 | 天然按 key-value 组织 |
+| 访问模式 | 按哈希查、随机读 | 需映射成路径/inode 查询 | key 直查 |
+| 生命周期 | 高频写入 + 短 TTL + evict | 文件删除/覆写，语义重 | 天然支持 PUT/GET/EXPIRE |
+| 一致性需求 | 容忍弱一致（复用场景） | 强一致是「过度保证」 | 弱一致即够，性能更优 |
+
+**结论**：KV Cache 的「key 是 token 哈希、value 是 MB 级张量、容忍弱一致、需高频 evict」这个组合，与 KV 存储的抽象**同构**，而文件系统为它付出的「目录树 + 强一致 + inode 语义」是**过度工程**。这正是「kvcache 更适合 kv 存储」的机制依据。
+
+但这不意味着 3FS 是错的：3FS 是**通用存储**，它同时服务权重仓库、checkpoint、数据加载（DataLoader 随机读）等多类负载，KV Cache 只是它众多负载之一。**用 3FS 存 KV 是「复用已有基建」，用 Mooncake Store 是「专为 KV 定制」**——两者的选择取决于「你是否已经有 3FS 这类基建，还是只为 KV 建一个池」。
+
+## 5. 边界与失效条件
+
+| 情形 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 3FS 用于「巨量小文件」负载 | 中心化元数据 + 目录树在「文件多但小」时管理复杂度爆炸 | 平均对象大小 vs KV Cache 的 MB 级假设 |
+| 3FS 强一致用于「读自己的刚写」 | CRAQ 是线性一致，但 FUSE 缓存/TTL 可能读到旧值 | 是否需要读己之写语义 |
+| FUSE 路径扛 KV 传输 | 内核拷贝 + 锁竞争，吞吐上不去 | 是否走 USRBIO，而非默认 FUSE |
+| Mooncake Store 用于强一致需求 | 弱一致语义不保证读己之写 | 复用场景是否容忍短暂不一致 |
+| 只用 SDK 的 Mooncake 做通用存储 | 无 POSIX 语义，通用工具（ls/cp）不可用 | 是否有非 KV 负载要共存 |
+
+## 6. 验证手段
+
+```bash
+# 3FS 走 USRBIO 的吞吐验证（需已部署 3FS 集群，命令以官方文档为准）
+# 概念验证：对比 FUSE 路径与 USRBIO 路径的单流读带宽
+hf3fs_fuse /mnt/3fs          # 挂载 FUSE 路径（POSIX）
+# 用 3FS 自带 fio 插件对比：
+fio --ioengine=usrbio --name=seqread --rw=read --bs=1M --iodepth=32 --size=8G
+fio --ioengine=libaio  --name=seqread --rw=read --bs=1M --iodepth=32 --size=8G --directory=/mnt/3fs
+```
+
+应看到 USRBIO 路径的单流带宽明显高于 FUSE 路径（大块顺序读下，USRBIO 接近 RDMA 直通，FUSE 受内核拷贝限制）。若两者接近，先确认 USRBIO 的共享内存 buffer 是否已注册为 RDMA 内存（未注册则退化为普通用户态拷贝）。
+
+## 小结
+
+- 3FS 是「中心化文件系统 + 无状态元数据 + CRAQ 强一致」，meta server 本身无状态（元数据在 FoundationDB），「树形结构」是文件系统目录树而非部署结构。
+- 3FS 的 FUSE 提供 POSIX 易用性，USRBIO 提供零拷贝高性能——KV 传输必须走后者，前者扛不住。
+- Mooncake Store 是「SDK 型 KV 池 + 弱一致强性能」，不做 POSIX 语义，换来直达大对象搬运的性能。
+- KV Cache 的「token 哈希 key + MB 级 value + 容忍弱一致 + 高频 evict」与 KV 存储同构，与文件系统是「过度工程」——但 3FS 是通用基建，选择取决于「复用已有」还是「专为 KV 定制」。
+
+## 参考资料
+
+- [DeepSeek 3FS（Fire-Flyer File System）](https://github.com/deepseek-ai/3FS)
+- [3FS 系统架构（DeepWiki）](https://deepwiki.com/deepseek-ai/3FS/1.1-system-architecture)
+- [Mooncake](https://github.com/kvcache-ai/Mooncake)
+- [第 20 章 KV Cache 与数据传输生态](/part4/kv-transfer-ecosystem)｜[深挖 · KV 链式哈希与命中率依赖](/part1/kv-chain-hash-deep-dive)

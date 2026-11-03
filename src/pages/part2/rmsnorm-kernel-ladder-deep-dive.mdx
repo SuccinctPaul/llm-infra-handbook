@@ -1,0 +1,182 @@
+---
+title: 深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton
+description: 以 RMSNorm 这个内存受限算子为主线，走一遍 C++ 单线程 → CUDA 基础版 → 共享内存/寄存器优化版 → Triton 版的逐级实现，并用 profile 对比各版本。
+sidebar_position: 2.41
+---
+
+# 深挖：简单算子逐级实现——RMSNorm 的 C++→CUDA→Triton
+
+> 朋友路线图第二句话：「找一个具体算子，比如 RMSNorm，先用 C++ 写单线程版本，再用 CUDA 写基础版，再利用共享内存和寄存器写优化版，最后用 Triton 写一版，把不同版本 profile 出来做对比。」本页把它落成一条可照着走的阶梯。**选 RMSNorm 不是随便选的：它是 memory-bound 算子，优化逻辑与本书 GEMM 主线的 compute-bound 完全相反**——这正是本页要补的叙事盲区。
+>
+> **口径**：本页的「提速上界」「访存减少比例」等数字是**按访存模型做的算术推演**（读/写字节数 × 元素位宽），不是实测值；实际加速比取决于具体卡型、向量长度与编译优化，需按 §7 的 profile 方法在本机实测。CUDA/Triton 代码片段为示意，接口与 flag 随版本变化，以官方文档为准。
+
+## 1. 为什么是 RMSNorm：memory-bound 的另一面
+
+本书的 kernel 主线（[Kernel 编程入门](/part2/kernel-programming-deep-dive)、[CUTLASS/CuTe/Triton](/part2/cutlass-cute-triton-deep-dive)）以 **GEMM** 为例，因为它是 compute-bound 的代表——优化方向是「多算 FLOPs、少读字节」。RMSNorm 恰恰相反：
+
+```text
+RMSNorm(x) = x / sqrt(mean(x²) + ε) · γ
+
+每个元素：读 1 次、写 1 次，只做 2 次乘加（平方 + 归一化）
+算术强度 ≈ 2 FLOP / 4 byte = 0.5 FLOP/byte  ← 极低，纯带宽受限
+```
+
+**关键差异**：GEMM 的 tile 化收益来自「复用计算」（一个 tile 被多次 MMA 复用），RMSNorm 的 tile 化收益来自「读一次写一次」（避免二次遍历）。**同样是「分块」，两者的动机完全相反**——这是只看 GEMM 会形成的盲区。
+
+## 2. RMSNorm 的数学与数值稳定
+
+```text
+给定输入 x ∈ R^d，权重 γ ∈ R^d，RMSNorm 输出：
+  rms(x) = sqrt( (1/d) · Σ xᵢ² )
+  yᵢ     = (xᵢ / rms(x)) · γᵢ
+```
+
+两个数值细节（决定实现正确性）：
+
+1. **方差要用 FP32 累加**：即使输入是 FP16/BF16，`Σ xᵢ²` 的累加也要在 FP32 做，否则长向量下精度崩塌；
+2. **eps 的加入时机**：`rms = sqrt(mean(x²) + ε)`，eps 防止除零，但要加在开根号**之前**，不是之后。
+
+## 3. 阶梯一：C++ 单线程版本
+
+先写「正确但慢」的地板，建立数值基线（后续所有版本要跟它对数值）：
+
+```cpp
+// 单线程、朴素实现：只为建立正确性基线
+void rmsnorm_cpu(const float* x, const float* gamma, float* y, int d, float eps) {
+    float sum = 0.0f;
+    for (int i = 0; i < d; i++) sum += x[i] * x[i];     // 平方和
+    float rms = std::sqrt(sum / d + eps);                // 均方根 + eps
+    for (int i = 0; i < d; i++) y[i] = x[i] / rms * gamma[i];
+}
+```
+
+这一步的价值不在性能，在**建立数值 golden**——后续 CUDA/Triton 版本的输出要跟它比对到可接受的误差内，否则优化就是在错误的数值上跑快。
+
+## 4. 阶梯二：CUDA 基础版
+
+把平方和这一步并行化（归约），归一化这一步每线程一个元素：
+
+```cpp
+// 基础版：一个 block 处理一行，用共享内存做块内归约
+__global__ void rmsnorm_cuda(const float* x, const float* g,
+                             float* y, int d, float eps) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float s_sum;
+    // 第一阶段：每线程算部分平方和，归约到共享内存
+    float local = (i < d) ? x[i] * x[i] : 0.0f;
+    // ... 块内归约（省略），得到 s_sum
+    float rms = sqrtf(s_sum / d + eps);
+    if (i < d) y[i] = x[i] / rms * g[i];
+}
+```
+
+这一版的瓶颈已经浮现：**它读了 x 两次**（一次算平方和，一次归一化），对 memory-bound 算子，多读一遍就是多一倍的带宽开销。
+
+## 5. 阶梯三：共享内存 + 寄存器优化版
+
+优化的目标只有一个：**读一次、写一次**。把 x 读进共享内存/寄存器，平方和与归一化共用同一份数据：
+
+```cpp
+// 优化版：x 读进共享内存一次，平方和与归一化都从 SMEM 取
+__global__ void rmsnorm_opt(const float* x, const float* g,
+                            float* y, int d, float eps) {
+    __shared__ float s_x[BLOCK];
+    __shared__ float s_sum;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    // 读一次：全局 → 共享内存
+    if (i < d) s_x[threadIdx.x] = x[i];
+    __syncthreads();
+    // 算平方和（从 SMEM 读，不再从 HBM 读）
+    float local = (i < d) ? s_x[threadIdx.x] * s_x[threadIdx.x] : 0.0f;
+    // ... 归约到 s_sum，__syncthreads()
+    float rms = sqrtf(s_sum / d + eps);
+    // 写一次：从 SMEM 取 x，归一化后写回 HBM
+    if (i < d) y[i] = s_x[threadIdx.x] / rms * g[i];
+}
+```
+
+**这一版的收益来源**：把「从 HBM 读两次 x」变成「从 HBM 读一次 + 从 SMEM 读两次」。SMEM 带宽是 HBM 的十几倍，多读一次 SMEM 几乎免费，省下的是那一次 HBM 往返。这是 memory-bound 算子优化的核心动作——**不是算得更快，是读得更少**。
+
+## 6. 阶梯四：Triton 版
+
+Triton 用「块」抽象替代「线程」抽象，同样的「读一次写一次」写起来更简洁：
+
+```python
+import triton
+import triton.language as tl
+
+@triton.jit
+def rmsnorm_triton(x_ptr, g_ptr, y_ptr, d, eps, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs, mask=offs < d).to(tl.float32)   # 读一次
+    rms = tl.sqrt(tl.sum(x * x) / d + eps)
+    x_norm = x / rms
+    g = tl.load(g_ptr + offs, mask=offs < d)
+    tl.store(y_ptr + offs, (x_norm * g).to(x.dtype), mask=offs < d)  # 写一次
+```
+
+Triton 版的优势：**自动处理广播/掩码/向量化**，不用手写归约；`tl.constexpr` 的 `BLOCK` 还能配合 autotune 自动搜最优块大小。但 autotune 也带来**抖动**——同一形状不同次运行可能选不同配置，profile 时要固定 seed 与配置。
+
+## 7. 用 profile 做对比报告
+
+朋友路线图要求的最后一步：把四版的「内存访问效率、计算耗时、指令吞吐」profile 出来对比。用 Nsight Compute（ncu）看三个指标：
+
+```bash
+# 概念命令，实际以官方文档为准
+ncu --metrics gpu__time_duration.sum, \
+              l1tex__t_bytes_pipe_lsu_mem_global_op_ld.sum, \
+              sm__throughput.avg.pct_of_peak_sustained_elapsed \
+    ./rmsnorm_bench
+```
+
+| 指标 | 看什么 | memory-bound 算子应有的特征 |
+|---|---|---|
+| 内存访问效率（L1 命中率、global load 字节数） | 有没有读两次 x | 优化版 global load 字节数应接近「读一次」 |
+| 计算耗时（kernel duration） | 纯耗时 | 优化版耗时下降来自少读，不是算得快 |
+| 指令吞吐（SM 利用率） | 是不是带宽打满 | memory-bound 算子 SM 利用率天然低（等访存） |
+
+**对比报告的结论应该是定量的**：从基础版到优化版，global load 字节数减半、kernel 时长下降约 X%（取决于带宽 vs 计算比），而不是「优化版更快」这种空话。
+
+## 8. 边界与失效条件
+
+| 情形 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 向量长度 d 很小 | kernel launch + 归约开销 > 计算本身，CPU 版反而更快 | d 的临界值（通常几十到几百） |
+| 向量化加载的对齐 | 16B 对齐是向量化前提，未对齐退化为标量加载 | 指针是否对齐、BLOCK 是否对齐 |
+| Triton autotune 抖动 | 不同运行选不同配置，性能数字不可比 | 固定 BLOCK 与 seed 再对比 |
+| 数值不稳定 | FP16 输入 + FP16 累加 → 长向量精度崩塌 | 平方和累加是否在 FP32 |
+| 小 batch 下 launch 开销吃掉收益 | 逐元素 kernel 的 CPU 侧 dispatch 开销占比高 | 是否该融合进上层算子（见[ATen dispatch](/part2/aten-dispatch-deep-dive)） |
+
+## 9. 验证手段
+
+```bash
+# 纯标准库复现「读两次 vs 读一次」的带宽账：memory-bound 的收益来自少读
+python3 - <<'PY'
+# 简化模型：一次 RMSNorm 的总访存 = 读 x（一次 or 两次）+ 写 y + 读 gamma
+def total_bytes(d, read_x_twice):
+    reads = 2 * d if read_x_twice else d      # 基础版读两次 x，优化版读一次
+    return reads * 4 + d * 4 + d * 4          # x + y + gamma，各 4 byte
+
+d = 4096
+print("基础版总访存:", total_bytes(d, True),  "byte")
+print("优化版总访存:", total_bytes(d, False), "byte")
+print("访存减少比例:", 1 - total_bytes(d, False) / total_bytes(d, True))
+PY
+```
+
+应看到访存减少约 25%（从读两次到读一次，省掉一次 x 的读）。这就是优化版 kernel 变快的**上界**——memory-bound 算子的提速不可能超过「少读的字节比例」，除非带宽本身变了。若你的 profile 显示提速远超 25%，说明瓶颈不在访存（可能在归约或 launch 开销），要回查 §7 的指标。
+
+## 小结
+
+- RMSNorm 是 memory-bound 算子，优化逻辑与 GEMM（compute-bound）相反：tile 收益来自「读一次写一次」，不是「复用计算」。
+- 逐级阶梯的每一步都有明确的「下一步为什么更快」：基础版读两次 → 优化版读一次（省 HBM 往返）→ Triton 版自动化广播/掩码/autotune。
+- 数值基线（C++ 单线程 FP32）是正确性锚点，后续所有优化版要跟它对数值，否则是在错误数值上跑快。
+- profile 对比要看「内存访问效率、计算耗时、指令吞吐」三个指标，且报告要定量，不是「更快」这种空话。
+- memory-bound 提速上界 = 少读的字节比例，超过它说明瓶颈不在访存。
+
+## 参考资料
+
+- [深挖 · Kernel 编程入门：从 GEMM 到流水线](/part2/kernel-programming-deep-dive)
+- [深挖 · PyTorch 到 ATen 的 dispatch 链路](/part2/aten-dispatch-deep-dive)
+- [RMSNorm（Root Mean Square Layer Normalization）](https://arxiv.org/abs/1910.07467)
