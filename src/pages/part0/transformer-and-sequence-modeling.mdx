@@ -1,0 +1,363 @@
+---
+title: 0.1 Transformer 与序列建模
+description: 从 token、embedding、attention 到 Transformer block 与三种结构，配图推导形状、参数量、FLOPs 与 O(n²d) 复杂度。
+sidebar_position: 0.1
+---
+
+# 0.1 Transformer 与序列建模
+
+> 这一章把 Transformer 拆成可以手算的七步：分词、查表、投影、注意力、多头、残差与前馈、堆叠。读完你应该能只看超参数，就估出一层有多少参数、一次前向要多少计算、长上下文为什么贵。
+
+**口径**：本页 FLOPs 按稠密矩阵乘 `2mnk` 估算，忽略激活、归一化、偏置与通信；KV 字节按 FP16 计算。数字用于数量级判断，不是某张卡上的实测值。
+
+## 功能概述
+
+解决什么问题：补上大模型算法的第一块地基——序列如何变成向量、注意力如何搬运信息、Transformer 的计算量从哪来。目标读者：有基本线性代数与 Python 经验，但没有系统学过 Transformer 的工程师。
+
+| 读完能做什么 | 具体判据 |
+|---|---|
+| 写公式 | 写出 scaled dot-product attention 与多头注意力的完整形状 |
+| 算成本 | 由 `d_model`、层数、序列长度估算参数量与 FLOPs |
+| 看结构 | 区分 encoder-only、decoder-only、encoder-decoder 的可见范围 |
+| 判瓶颈 | 解释 prefill 与 decode 的差异，以及 KV Cache 为什么存在 |
+
+本页只讲“定义与推导”。架构取舍见[0.2 大模型架构、三要素与解码](/part0/llm-architecture-scaling-and-decoding)，推理系统见[0.5 LLM 系统](/part0/llm-systems-training-and-inference)，注意力成本模型见[深挖 · 注意力家族推理成本模型](/part1/attention-family-cost-model)。
+
+## 本章地图
+
+```text
+文本 → token → embedding → Q/K/V → 注意力 → 多头 → 残差 + FFN → 堆叠 L 层
+                                      │
+                          ┌───────────┴───────────┐
+                      encoder-only             decoder-only
+                      （双向，出表示）          （因果，逐 token 生成）
+```
+
+这张图是后面所有章节的骨架：第一部分讲“这套结构在推理时怎么变慢”，第二部分讲“怎么在硬件上把它跑快”。
+
+## 核心内容
+
+### 1. 文本先变成 token：tokenization 与 tokenizer
+
+神经网络只接受张量，不接受字符串。把文本切成离散单元、再映射成整数 ID 的过程叫**分词（tokenization）**；执行它的组件叫**分词器（tokenizer）**。分词器不是模型的一部分，而是模型与文本之间的**契约**：词表、切分规则、特殊 token、chat template 一旦确定，训练与推理必须使用同一份。换模型时如果只换权重、不换 tokenizer，token 的含义就变了，输出会直接坏掉。
+
+![Tokenization 管道：原始文本经规范化、预切分、BPE 合并、词表映射，最后变成 token ID](../../../diagrams/tokenization-pipeline.svg)
+
+*图 0.1-1：分词器把字符串变成整数序列；`merges.txt`/词表决定“怎么切”，embedding 表决定“切成什么向量”。*
+
+#### 1.1 为什么需要子词
+
+最直接的做法是词级分词：一个词一个 ID。它的问题是词表爆炸与未登录词（OOV）——英语动词的形态变化、专有名词、拼写错误、代码标识符，都会让词表无限膨胀；遇到没见过的词只能退回 `[UNK]`，信息直接丢失。
+
+另一个极端是字符级或字节级：词表很小、任何文本都能编码，但序列会变得很长。设一段文本有 `L` 个字符、平均每个 token 含 `c` 个字符，则 token 数约为：
+
+```text
+n ≈ L / c
+```
+
+`c` 越小，`n` 越大。注意力计算是 `O(n²d)`、KV Cache 是 `O(n)`，所以“切得太碎”会把计算与显存成本成倍放大。子词（subword）是折中：高频词保留为整词，低频词拆成有意义的片段，既控制词表，又缩短序列。
+
+| 粒度 | 词表 | 序列长度 | OOV | 典型问题 |
+|---|---|---|---|---|
+| 词级 | 大 | 短 | 有 | 形态变化、专有名词 |
+| 子词 | 中 | 中 | 字节级无；WordPiece 仍有 `[UNK]` | 切分依赖语料与词表 |
+| 字符/字节 | 小 | 长 | 无 | 计算与显存成本高 |
+
+这张表只给结论；真正的选择取决于语料、语言与成本目标。中文、日文、代码、数学符号的“每字符信息量”不同，同一个词表在不同语言上的 token 效率可能差几倍。
+
+#### 1.2 BPE：从字符开始合并
+
+BPE（Byte Pair Encoding）是最常见的子词算法。它不从语言学规则出发，而是从语料统计出发，反复合并最高频的相邻符号对：
+
+```text
+1. 初始化：把语料拆成字符或字节，统计相邻 pair 的频次
+2. 选频次最高的 pair，合并成一个新符号，加入词表
+3. 重复，直到词表达到目标大小
+4. 编码新文本时，按学习到的合并顺序贪心应用
+```
+
+一个简化的例子。语料是 `low` 出现 3 次、`lower` 出现 1 次、`lowest` 出现 1 次：
+
+```text
+初始符号：l o w / l o w e r / l o w e s t
+高频 pair：(l,o) 出现 5 次，(o,w) 出现 5 次
+第 1 次合并：l + o → lo
+第 2 次合并：lo + w → low
+```
+
+如果词表预算到此为止，`lower` 和 `lowest` 会继续被切成更小的片段；如果预算更大，BPE 会继续合并 `e+r`、`e+s`、`s+t` 等片段，最终可能把整词也收进词表。**BPE 的结果不是唯一的**：词表大小、语料配比、是否字节级、是否做规范化，都会改变切分。GPT-2 的 byte-level BPE 先把文本转成字节，因此没有 OOV；代价是同一个字符在不同语言/符号上可能占多个 token。
+
+BPE 的编码是“按 merge rank 贪心”：先应用最早学到的合并，再应用后面的。这个顺序不能乱，否则同一个字符串会得到不同的 token 序列。解码则把 token 拼回字符串，再做反向规范化；因此分词器应尽量**可逆**；NFKC 等规范化可能丢失原始字符，工程上要保留原文或记录规范化规则，否则模型输出无法逐字节还原。
+
+#### 1.3 工具链：谁实现了 tokenizer
+
+算法是 BPE，落地却有一组不同工具。它们不是“同一个东西的不同名字”，而是不同层次的实现：
+
+| 工具 | 算法/定位 | 常见使用者 | 工程注意 |
+|---|---|---|---|
+| SentencePiece | 库；支持 BPE 与 Unigram，直接在原始文本上训练 | Llama、T5、多语言模型 | 用 `▁` 表示空格；自带规范化；语言无关 |
+| Hugging Face `tokenizers` | Rust 实现；支持 BPE/WordPiece/Unigram | BERT/GPT 类模型的 Python 生态 | 产出 `tokenizer.json`；批量编码快 |
+| tiktoken | BPE 的高效实现（Rust/Python） | OpenAI GPT 系列 | 词表随模型绑定，不是通用标准 |
+| WordPiece | 似然驱动的子词算法 | BERT 系列 | 用 `##` 表示词中片段；贪心最长匹配 |
+| Unigram | 概率模型，按似然裁剪词表 | T5、部分多语言模型 | 训练/推理的切分可能不同，需固定版本 |
+
+选型时看三件事：**是否可逆**（特殊 token、空白、Unicode 规范化）、**是否与模型权重绑定**（换 tokenizer 等于换输入分布）、**是否支持目标语言/代码**。`tiktoken` 快，但只适合对应模型的词表；SentencePiece 语言无关，但规范化策略会影响结果；HF `tokenizers` 生态好，但要固定 `tokenizer.json` 版本。
+
+#### 1.4 后果：token 数就是成本
+
+分词不是“预处理小节”，它直接进入成本模型：
+
+- **上下文长度**：同样 8K token，不同分词器对应的字符数不同；切得碎，能放的文章更短。
+- **计费与延迟**：API 按 token 计费，`n` 又决定 attention 的 `O(n²)` 与 KV 的 `O(n)`。
+- **词表与参数**：embedding 与输出层约有 `2Vd` 个参数；`V` 越大，模型越大，但序列可能更短。
+- **缓存键**：前缀缓存按 token 序列做键；tokenizer 版本变了，缓存全部失效。
+- **多语言/代码**：同一个词表在英文、中文、代码上的 token 效率不同，不能只用英文样本估成本。
+
+所以“这个模型支持多长上下文”必须和 tokenizer 一起看：模型卡上的 128K 是 token 数，不是字符数；同一篇文档在不同模型上可能差出数万 token。
+
+### 2. Embedding：把 ID 变成向量
+
+embedding 是一张查找表 `E ∈ R^(V×d)`：第 `i` 行就是 token `i` 的向量。查表得到 `X ∈ R^(n×d)`，每一行是一个 token 的表示。
+
+两个 token 的语义接近程度常用余弦相似度：
+
+```text
+cos(x, y) = (x · y) / (||x|| · ||y||)
+```
+
+它的取值范围是 `[-1, 1]`：1 表示同向，0 表示无关，-1 表示反向。余弦相似度只看方向、不看长度，因此适合比较 embedding；它不是概率，不能直接当分类置信度。
+
+从词向量到上下文表示，经过了四代结构：
+
+| 结构 | 核心机制 | 能看什么 | 主要局限 |
+|---|---|---|---|
+| word2vec | 用邻居预测中心词或反之 | 固定窗口 | 一词多义、无上下文交互 |
+| RNN | 隐状态沿时间递推 | 前文 | 串行训练、长程梯度消失 |
+| LSTM | 门控记忆单元 | 较长前文 | 仍是串行，长序列仍会衰减 |
+| Transformer | 注意力一次看全序列 | 任意位置 | 计算随 `n²` 增长 |
+
+word2vec 的 skip-gram 用中心词 `c` 预测上下文词 `o`，并用负采样降低 softmax 成本，目标是：
+
+```text
+max Σ log σ(u_o^T v_c) + k · E_{j ~ P_n}[ log σ(-u_j^T v_c) ]
+```
+
+其中 `v_c` 是中心词向量，`u_o` 是上下文词向量，`P_n` 是噪声分布，`k` 是负样本数。这个目标只要求“真实邻居的得分高于随机词”，并不建模词序，所以同一个词仍然只有一个向量。
+
+RNN 把上下文压进隐状态：
+
+```text
+h_t = tanh(W_x x_t + W_h h_{t-1} + b)
+```
+
+`h_t` 必须同时承载“当前输入”和“全部历史”，信息瓶颈是固定维度；反向传播沿时间展开，长序列会出现梯度消失或爆炸。LSTM 用门控缓解这个问题：
+
+```text
+f_t = σ(W_f [h_{t-1}, x_t] + b_f)      # 遗忘门
+i_t = σ(W_i [h_{t-1}, x_t] + b_i)      # 输入门
+o_t = σ(W_o [h_{t-1}, x_t] + b_o)      # 输出门
+c_t = f_t ⊙ c_{t-1} + i_t ⊙ g_t        # 细胞状态
+h_t = o_t ⊙ tanh(c_t)
+```
+
+细胞状态 `c_t` 提供了一条更直接的梯度路径，门控决定“忘多少、写多少、读多少”。它让 LSTM 能记住更长前文，但**递推仍然按时间步串行**：第 `t` 步必须等第 `t-1` 步算完，训练无法像矩阵乘那样铺满 GPU。
+
+word2vec 证明了稠密向量能承载语义，但同一个词只有一个向量；RNN/LSTM 用循环把上下文压进隐状态，解决了“看前文”，但训练必须按时间步串行。Transformer 的关键改动是：**用一次矩阵乘让所有位置互相看见**，把串行依赖换成并行计算。
+
+### 3. Attention：按相关性加权搬运
+
+注意力把每个位置拆成三个角色：
+
+- Query（Q）：我现在要找什么。
+- Key（K）：我这边有什么可以被匹配。
+- Value（V）：如果被匹配上，我实际提供什么内容。
+
+可以把它想成一次**软检索**：Q 是查询，K 是索引，V 是内容；区别是匹配不是 0/1，而是 softmax 出来的连续权重。每个输出位置都是所有 V 的加权和。
+
+给定输入 `X ∈ R^(n×d)`，用三个可学习矩阵投影：
+
+```text
+Q = X W_Q,  W_Q ∈ R^(d×d_k)
+K = X W_K,  W_K ∈ R^(d×d_k)
+V = X W_V,  W_V ∈ R^(d×d_v)
+```
+
+缩放点积注意力：
+
+```text
+Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V
+```
+
+![注意力的一次前向：X 投影为 Q/K/V，打分后 softmax，再对 V 加权求和](../../../diagrams/attention-flow.svg)
+
+*图 0.1-2：注意力的形状链。Q/K 决定“看哪里”，V 决定“搬什么”，输出仍是每个位置一个向量。*
+
+为什么用点积而不是加性打分？点积 `q·k` 可以写成一次矩阵乘 `QK^T`，在 GPU 上直接映射到 GEMM/Tensor Core；加性注意力（Bahdanau）用一个小 MLP 打分，表达更灵活，但多一层非线性与访存。现代 LLM 基本都用点积，因为规模越大，矩阵乘的效率优势越明显。
+
+softmax 把每行分数变成非负、和为 1 的权重，输出是 V 的凸组合。这个性质带来两个后果：权重可以被解释为“相对分配”，但不是因果解释；输出不会跑到 V 的凸包之外，信息仍然来自被加权的那些位置。
+
+形状变化是理解注意力的关键：
+
+| 步骤 | 形状 | 含义 |
+|---|---|---|
+| `X` | `n × d` | n 个 token，每个 d 维 |
+| `Q`、`K` | `n × d_k` | 每个 token 的查询/键 |
+| `Q K^T` | `n × n` | 每对位置的匹配分数 |
+| `softmax` | `n × n` | 每行归一化成权重 |
+| `softmax · V` | `n × d_v` | 每个位置聚合后的输出 |
+
+除以 `sqrt(d_k)` 是数值稳定措施：若 `q`、`k` 的各维独立、均值 0、方差 1，点积 `q·k` 的方差约为 `d_k`，标准差约 `sqrt(d_k)`。不缩放会让 softmax 的输入过大、进入饱和区，梯度接近 0；除以 `sqrt(d_k)` 把方差拉回 1 附近。
+
+**因果掩码**：自回归语言模型不能让位置 `i` 看到 `j > i` 的未来 token。做法是在 softmax 前把上三角的分数设为负无穷，归一化后这些位置的权重为 0。
+
+![因果掩码：下三角可见，上三角被 mask](../../../diagrams/causal-mask.svg)
+
+*图 0.1-3：位置 i 的注意力只落在 j ≤ i 上。掩码保证训练时每个位置只用自己的前缀，推理时才能逐 token 生成。*
+
+**复杂度**：`QK^T` 是 `n×n×d_k`，`softmax` 是 `n²`，`AV` 是 `n×n×d_v`；时间 `O(n²d)`，分数矩阵显存 `O(n²)`（按头数还要乘 `h`）。这是长上下文的第一道成本墙，也是 FlashAttention 用分块避免物化 `n×n` 矩阵的原因。
+
+### 4. 多头注意力：并行看不同的关系
+
+把 `d` 维拆成 `h` 个头，每个头独立做一次注意力，再拼接并投影回 `d` 维：
+
+```text
+head_i = Attention(X W_Q^i, X W_K^i, X W_V^i)
+MultiHead(X) = Concat(head_1, ..., head_h) W_O
+```
+
+![多头注意力：每个头独立做 attention，再拼接并投影](../../../diagrams/multi-head.svg)
+
+*图 0.1-4：每个头有自己的 Q/K/V 投影，`d_head = d / h`；拼接后用 `W_O` 融合。*
+
+每个头的维度通常是 `d_head = d / h`。多头的意义不是“算 h 次更准”，而是让不同的头在同一层里学习不同的关系模式：有的头看局部搭配，有的头看指代，有的头看句法。多头不增加总计算量太多，但会增加 KV Cache（每个头都有自己的 K/V），这也是 MQA/GQA/MLA 要压缩 KV 头数的原因。
+
+### 5. Transformer block：注意力 + 前馈
+
+一个 decoder-only 的 Transformer 层由两个子层组成：
+
+```text
+x = x + Attention(Norm(x))      # 注意力子层，残差连接
+x = x + FFN(Norm(x))            # 前馈子层，残差连接
+```
+
+![一个 decoder-only Transformer 层：Pre-Norm、注意力、残差、FFN](../../../diagrams/transformer-block.svg)
+
+*图 0.1-5：Pre-Norm 把归一化放在子层之前；残差把输入直接加到子层输出上。整块重复 L 次。*
+
+三个部件各有作用：
+
+- **残差连接**：给梯度一条直通路径，让深层网络可训练。
+- **Pre-Norm 与 Post-Norm**：原始 Transformer 用 Post-Norm（子层输出后归一化），需要 warmup 才能稳；现代 LLM 多用 Pre-Norm（子层输入前归一化），残差路径不被归一化打断，深层梯度更稳。代价是表达力略有变化，通常用 RMSNorm 与更深的堆叠补偿。
+
+- **归一化**：LayerNorm 对每个 token 的 `d` 维做归一化；RMSNorm 省掉均值中心化，只按均方根缩放，计算更省。现代大模型多用 Pre-Norm（先归一化再进子层），训练更稳定。
+- **前馈网络（FFN）**：逐 token 的两层 MLP，通常先把 `d` 扩到 `4d`，激活后再投回 `d`。它是参数量的主体，也是 MoE 替换的对象。
+
+**位置编码**：注意力本身对顺序不敏感——把 token 打乱，`softmax(QK^T)V` 的结果只跟着内容走。因此必须在输入或 Q/K 上注入位置信息：早期用正弦/可学习绝对位置编码，现代 decoder-only 模型普遍用旋转位置编码（RoPE），把位置变成 Q/K 的旋转角度，使点积只依赖相对位置。RoPE 的公式与长度外推见[0.2 的 §5](/part0/llm-architecture-scaling-and-decoding)。
+
+### 6. 三种结构：可见范围决定训练目标
+
+![三种 Transformer 结构：encoder-only、decoder-only、encoder-decoder](../../../diagrams/model-families.svg)
+
+*图 0.1-6：编码器双向、解码器因果、编码器-解码器多一层交叉注意力；可见范围决定了能做什么任务。*
+
+- **Encoder-only**（BERT）：双向自注意力，每个位置能看全句；输出一组上下文表示，接分类/检索头。适合理解类任务，没有自回归解码。
+- **Decoder-only**（GPT/Llama）：因果自注意力，只能看左侧；输出下一个 token 分布，逐 token 生成。当前主流 LLM 都是这一类，训练目标统一、KV Cache 只服务一种解码循环。
+- **Encoder-Decoder**（T5/Whisper）：编码器双向编码源序列，解码器因果生成目标序列，中间用交叉注意力（解码器的 Q 查编码器的 K/V）。适合翻译、摘要、语音转写。
+
+### 7. 参数量与计算量：一次前向的账
+
+先算参数。忽略偏置与归一化参数，一层的主要矩阵是：
+
+| 模块 | 矩阵 | 参数量 |
+|---|---|---|
+| 注意力 | `W_Q`、`W_K`、`W_V`、`W_O` | `4 d²` |
+| 前馈 | `W_1`（d→4d）、`W_2`（4d→d） | `8 d²` |
+| 合计 | — | `12 d²` |
+
+所以 `L` 层的参数约为 `12 L d²`，再加上 embedding `V d` 与输出层（通常与 embedding 共享）。以 `d = 4096`、`L = 32` 为例：
+
+```text
+每层参数 ≈ 12 × 4096² ≈ 2.01 亿
+32 层     ≈ 64.4 亿
+```
+
+这与一个 7B–8B 模型的量级一致；实际模型还会调整 FFN 中间维度、GQA 的 KV 头数、词表大小，所以只能用来做数量级估算。注意这里是 MHA 基线：GQA/MQA 会减少 K/V 投影的参数，但不改变“FFN 是参数主体”这个结论。
+
+再算计算量。一次前向处理 `n` 个 token，主要 FLOPs 来自：
+
+| 操作 | 近似 FLOPs | 说明 |
+|---|---|---|
+| QKV 投影 | `6 n d²` | 三个 `n×d` 乘 `d×d` |
+| 注意力分数与加权 | `4 n² d` | `QK^T` 与 `softmax·V` |
+| 输出投影 | `2 n d²` | `n×d` 乘 `d×d` |
+| FFN | `16 n d²` | 两个 `d×4d` 矩阵乘 |
+| 合计 | `24 n d² + 4 n² d` | 忽略激活、归一化与偏置 |
+
+代入 `n = 2048`、`d = 4096`：
+
+```text
+24 n d² ≈ 24 × 2048 × 16.78M ≈ 824 GFLOP
+4 n² d  ≈ 4 × 4.19M × 4096   ≈ 68.7 GFLOP
+```
+
+注意力只占约 7.7%，大部分计算在 FFN 与投影上。但注意力的**显存**是 `O(n²)`：`n = 2048`、`h = 32` 时，单层分数矩阵有 `1.34 亿` 个元素，FP16 下约 268 MB；序列翻倍，这个数变成 4 倍。这就是长上下文“算得动但放不下”的来源。
+
+### 8. 训练与推理看到的不是同一个形状
+
+训练时，整段序列一次前向，所有位置的下一 token 预测同时算损失，注意力矩阵是 `n×n`，可以高度并行。
+
+推理分两段：
+
+- **Prefill**：把整段 prompt 一次送进去，形状与训练类似，是 `n×n` 的矩阵计算，通常 compute-bound。
+- **Decode**：每次只生成 1 个 token，`n = 1`（对当前步而言），但要读取全部权重与历史 KV。矩阵乘退化成矩阵-向量乘，算术强度极低，通常 memory-bound。
+
+同一个模型、同一层，在两个阶段的瓶颈完全不同。这个差异是第一部分所有优化的起点，详见[第 2 章 · 推理的两阶段](/part1/prefill-and-decode)。
+
+### 9. 一个端到端的形状走查
+
+以 `B = 2`、`n = 1024`、`d = 4096`、`h = 32`、`d_head = 128`、`L = 32` 为例：
+
+| 阶段 | 形状 | 备注 |
+|---|---|---|
+| token IDs | `2 × 1024` | 两个序列，各 1024 个 token |
+| embedding | `2 × 1024 × 4096` | 查表后 |
+| Q/K/V | `2 × 32 × 1024 × 128` | 按头拆分 |
+| 注意力分数 | `2 × 32 × 1024 × 1024` | 每头一张 `n×n` 图 |
+| 注意力输出 | `2 × 32 × 1024 × 128` | 拼接回 `2 × 1024 × 4096` |
+| FFN 中间 | `2 × 1024 × 16384` | 扩到 `4d` |
+| 输出 logits | `2 × 1024 × V` | `V` 为词表大小 |
+
+这张表可以直接用来估显存：激活、KV、临时 workspace 各自占多少，取决于实现是否融合、是否分块、是否用低精度。第 2 章与第 2 部分的显存账本都从这张表长出来。
+
+### 10. 五个常见误解
+
+| 误解 | 纠正 |
+|---|---|
+| 注意力就是查表 | 查表是硬匹配；注意力是 softmax 出来的连续权重，对所有 V 加权 |
+| 多头等于多个模型 | 多头共享同一个 X，只是不同投影；拼接后还要 `W_O` 融合 |
+| 参数量等于计算量 | decode 每 token 只做 O(参数) 计算却要读全部权重，是 memory-bound |
+| 上下文越长越好 | 注意力 `O(n²)`、KV `O(n)`；位置外推与显存都会先成为瓶颈 |
+| Transformer 只能生成 | encoder-only 做 embedding/分类/检索；生成只是 decoder-only 的用法 |
+
+## 小结
+
+- Transformer 把序列建模拆成“查表 → 投影 → 注意力加权 → 前馈变换”，核心是一次可并行的全局信息交换。
+- 参数量约为 `12 L d²`，计算量约为 `24 n d² + 4 n² d`；FFN 是参数与计算主体，attention 是二次项与显存主体。
+- 缩放点积、因果掩码、多头、残差、Pre-Norm 与位置编码，都是为了让深层网络稳定地学到“看哪里、搬什么”。
+- encoder-only、decoder-only、encoder-decoder 的差别在可见范围；可见范围决定了训练目标与推理方式。
+- Prefill 是 `n×n` 的并行计算，Decode 是逐 token 的带宽受限计算；两者不是同一种负载。
+
+## 参考资料
+
+- [Attention Is All You Need (arXiv:1706.03762)](https://arxiv.org/abs/1706.03762)
+- [Neural Machine Translation of Rare Words with Subword Units (BPE, arXiv:1508.07909)](https://arxiv.org/abs/1508.07909)
+- [SentencePiece (arXiv:1808.06226)](https://arxiv.org/abs/1808.06226)
+- [tiktoken](https://github.com/openai/tiktoken)
+- [Hugging Face tokenizers](https://github.com/huggingface/tokenizers)
+- [BERT (arXiv:1810.04805)](https://arxiv.org/abs/1810.04805)
+- [Neural Machine Translation by Jointly Learning to Align and Translate (arXiv:1409.0473)](https://arxiv.org/abs/1409.0473)
+- [Layer Normalization (arXiv:1607.06450)](https://arxiv.org/abs/1607.06450)
+- [Root Mean Square Layer Normalization (arXiv:1910.07467)](https://arxiv.org/abs/1910.07467)
+- [RoFormer / RoPE (arXiv:2104.09864)](https://arxiv.org/abs/2104.09864)
+- [CME 295 Lecture 1: Transformers](https://cme295.stanford.edu/slides/fall26-cme295-lecture1.pdf)
+- [Super Study Guide: Transformers & Large Language Models](https://superstudy.guide/transformers-large-language-models/)

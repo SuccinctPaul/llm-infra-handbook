@@ -1,0 +1,183 @@
+---
+title: 0.5 LLM 系统：训练与推理
+description: 把算法成本翻译成系统账本：DP/TP/PP/EP、KV Cache、连续批处理、FlashAttention、投机解码与硬件权衡，附 70B 模型的算例。
+sidebar_position: 0.5
+---
+
+# 0.5 LLM 系统：训练与推理
+
+> 0.1–0.4 讲的是“模型要算什么”，这一章讲“机器怎么把这些计算组织起来”。训练系统关心吞吐与显存，推理系统关心延迟与并发；两者共享同一套账本：数据放在哪、搬一次多久、算一次多久。
+
+**口径**：本页数字按 H100 SXM 峰值（HBM 3.35 TB/s、BF16 989 TFLOPS、80 GB）与 FP16 权重估算，忽略通信、激活、框架开销与利用率损失；用于数量级判断，不是实测值。
+
+## 功能概述
+
+解决什么问题：在算法与引擎之间搭一座桥，把参数量、KV、FLOPs 翻译成并行策略、批处理与硬件约束。目标读者：准备读第一部分与第二部分，但缺少系统视角的工程师。读完后应能完成下表四件事：
+
+| 能力 | 具体判据 |
+|---|---|
+| 选并行 | 说清 DP/TP/PP/EP/CP 各切什么、通信什么 |
+| 算 KV | 由模型配置算出每 token KV 与最大并发 |
+| 判瓶颈 | 用算术强度判断一个阶段是 compute-bound 还是 memory-bound |
+| 选优化 | 把量化、GQA、分页、连续批处理、投机解码映射到具体瓶颈 |
+
+本页只给系统层的“骨架与公式”。引擎内部实现见[第 8 章](/part2/engine-internals)，多卡细节见[第 9 章](/part2/multi-gpu-parallelism)，KV 管理见[第 3 章](/part1/kv-cache-management)。
+
+## 核心内容
+
+### 1. 训练系统：五种并行各切一维
+
+大模型训练放不进单卡，必须把计算、显存、通信拆到多卡。五种主流并行：
+
+| 策略 | 切什么 | 通信模式 | 适合 | 主要代价 |
+|---|---|---|---|---|
+| DP（数据并行） | 批次 | 梯度 all-reduce | 模型能放进单卡 | 每步全量梯度同步 |
+| TP（张量并行） | 层内矩阵/头 | 每层 all-reduce | 单机 NVLink 域内 | 通信频繁、延迟敏感 |
+| PP（流水并行） | 层 | 阶段间点对点 | 跨机、超深模型 | 流水气泡、调度复杂 |
+| EP（专家并行） | MoE 专家 | all-to-all | 大规模 MoE | 负载不均、通信量大 |
+| CP（上下文并行） | 序列 | 环形注意力通信 | 超长上下文 | 注意力通信、负载均衡 |
+
+**ZeRO/FSDP** 不是另一种并行，而是把 DP 的冗余去掉：ZeRO-1 切优化器状态，ZeRO-2 再切梯度，ZeRO-3 再切参数。切得越深，显存越省，通信越多。
+
+一个 70B 模型的全参训练账本（FP16 混合精度 Adam）：
+
+```text
+权重 140 GB + 梯度 140 GB + 主权重/优化器状态 840 GB ≈ 1.12 TB
+```
+
+单卡 80GB 放不下，必须分片。ZeRO-1 只切优化器状态，8 卡每卡约 `140 + 140 + 105 = 385 GB`，仍然放不下；ZeRO-3 把参数、梯度、优化器都切开，每卡约 140 GB 量级，再叠加激活与临时缓冲。真实的可行性取决于模型结构、序列长度、重计算与 offload 策略。
+
+### 2. 推理系统：两阶段，两种瓶颈
+
+推理分 prefill 与 decode：
+
+| 阶段 | 输入 | 主要计算 | 瓶颈 | 关键指标 |
+|---|---|---|---|---|
+| Prefill | 整段 prompt | 大矩阵乘、`n×n` 注意力 | 算力（compute-bound） | TTFT |
+| Decode | 1 个新 token + 历史 KV | 矩阵-向量乘、读全部权重与 KV | 带宽（memory-bound） | ITL/TPOT |
+
+以 70B、FP16、8×H100、batch = 1 为例。权重 140 GB，8 卡聚合 HBM 带宽 `8 × 3.35 = 26.8 TB/s`：
+
+```text
+Decode 每 token 下界 ≈ 140 GB / 26.8 TB/s ≈ 5.2 ms
+Decode 计算量       ≈ 2 × 70e9 = 140 GFLOP
+8 卡聚合 BF16 算力  ≈ 8 × 989 TFLOPS ≈ 7.9 PFLOPS
+计算时间            ≈ 140 GFLOP / 7.9 PFLOPS ≈ 0.018 ms
+```
+
+计算只占 0.35%，99% 的时间在搬权重。这就是 decode 的本质：**不是算不动，是带宽不够**。
+
+Prefill 2K token 的账（同样 batch = 1）完全不同：
+
+```text
+计算量 ≈ 2 × 70e9 × 2048 ≈ 287 TFLOP
+计算时间 ≈ 287 TFLOP / 7.9 PFLOPS ≈ 36 ms
+权重读取 ≈ 140 GB / 26.8 TB/s ≈ 5.2 ms
+```
+
+计算时间是访存的 7 倍，prefill 是 compute-bound。同一个模型，两个阶段的优化方向相反：prefill 要更快的算力与更高效的注意力，decode 要更高的带宽与更小的权重量化。
+
+### 3. KV Cache：并发上限的第一约束
+
+自回归解码要复用历史 token 的 K/V，否则每步都要重算整段前缀。KV Cache 的大小：
+
+```text
+KV_bytes = 2 × L × H_kv × d_head × bytes_per_element × tokens
+```
+
+以 Llama-3-70B（`L=80`、`H_kv=8`、`d_head=128`、FP16）为例，每 token 320 KiB。一条 8K 上下文占 2.5 GiB；80GB 卡扣掉权重分片与激活后，能放的并发很有限。
+
+推理显存可以写成一条约束：
+
+```text
+HBM = 权重 + KV + 激活峰值 + workspace + 框架开销
+并发上限 ≈ (HBM - 其他) / (每 token KV × 平均上下文长度)
+```
+
+这条式子解释了为什么 GQA/MLA、KV 量化、PagedAttention、前缀缓存、KV 卸载都在做同一件事：**降低每 token KV 或提高 KV 的复用率**。
+
+### 4. 连续批处理：把等待填满
+
+静态批处理要求一批请求同时开始、同时结束；生成长度不一，短请求等长请求，GPU 空转。连续批处理（continuous batching）按迭代调度：每生成一步，完成的请求退出，新请求加入。
+
+三个关键参数：
+
+- **最大批大小**：受 KV 显存与 kernel 形状限制；
+- **token 预算**：一步最多处理多少 token（prefill + decode）；
+- **chunked prefill**：把长 prompt 切成块，与 decode 混跑，避免一个长 prefill 卡住所有 decode。
+
+连续批处理提升的是**吞吐与利用率**，不是单请求延迟；批越大，单请求排队与 ITL 可能越差。调度器的目标通常是在 SLO 约束下最大化 goodput，而不是最大化 batch size。细节见[深挖 · 推理调度器设计](/part2/scheduler-deep-dive)。
+
+高效 kernel 不只有 FlashAttention：算子融合减少中间结果读写，occupancy 与访存合并提高有效带宽，低精度 MMA 提高有效算力。它们的共同目标是让“峰值”更接近“有效值”，实现细节见[深挖 · 推理 Kernel 优化](/part2/kernel-deep-dive)。
+
+### 5. FlashAttention：不物化 n×n 矩阵
+
+标准注意力会显式计算 `S = QK^T`、`P = softmax(S)`、`O = PV`，把 `n×n` 矩阵写回 HBM。序列一长，HBM 读写成为瓶颈，显存也被 `n²` 吃掉。
+
+FlashAttention 的做法是**分块 + 在线 softmax**：把 Q/K/V 切成能放进 SRAM 的 tile，逐块计算局部注意力，用 running max/sum 增量更新 softmax，最后得到与标准注意力**数学等价**的结果（浮点归约顺序不同，数值可能有微小差异），但从不把完整 `n×n` 矩阵写到 HBM。
+
+它优化的是 IO，不是 FLOPs：计算量不变，HBM 访问从 `O(n²)` 量级降到与分块大小相关的更低量级（`M` 为 SRAM 大小）。因此序列越长、`d` 越大，收益越明显。实现与调优见[深挖 · FlashAttention 实现与调优](/part2/flash-attention-implementation-deep-dive)。
+
+### 6. 投机解码：用带宽换串行步数
+
+decode 每步只生成 1 个 token，GPU 算力大量闲置。投机解码用一个便宜的草稿模型先猜 `k` 个 token，再用目标模型一次前向并行验证：
+
+```text
+接受第 i 个草稿 token 的概率记为 α_i
+期望接受长度 ≈ (1 - α^(k+1)) / (1 - α)   # 各位置同分布时
+```
+
+`α = 0.8`、`k = 4` 时，期望每步接受约 3.36 个 token。收益不是免费的：要多跑草稿模型，目标模型一次前向的 batch 也变大。判据是：
+
+```text
+加速比 ≈ 期望接受 token 数 / (1 + k × 草稿成本 / 目标成本)
+```
+
+只有草稿足够快、分布足够接近目标模型时，才划算。数学推导见[深挖 · 投机解码的数学](/part1/spec-decoding-math)。
+
+### 7. 硬件权衡：四个约束，不是一张跑分表
+
+| 约束 | 决定什么 | 典型瓶颈 | 优化方向 |
+|---|---|---|---|
+| HBM 容量 | 模型能否放下、并发与上下文 | OOM、批大小上不去 | 量化、GQA/MLA、KV 卸载、分页 |
+| HBM 带宽 | decode 的 ITL | 权重读取 | 低比特、融合、投机、批处理 |
+| 算力 | prefill 的 TTFT、训练吞吐 | 矩阵乘 | FlashAttention、更快的 dtype、并行 |
+| 互联带宽 | TP/EP/PD 的扩展效率 | all-reduce/all-to-all | NVLink 域内 TP、分层通信、overlap |
+| 网络延迟 | 跨机同步、KV 传输 | 小消息 RTT | RDMA、批量打包、拓扑亲和 |
+| 功耗/散热 | 持续频率、机柜密度 | 降频、热节流 | 液冷、功率封顶、调度 |
+
+只看 TFLOPS 会得出错误结论：decode 的瓶颈是带宽，训练大模型还要看互联；一个 2× 算力但带宽不变的卡，对 decode 可能没有收益。
+
+### 8. 优化项到瓶颈的映射
+
+| 优化 | 主要改善 | 不改善 | 代价 |
+|---|---|---|---|
+| 权重量化 | decode 带宽、显存 | prefill 算力（可能略降） | 精度损失、反量化开销 |
+| KV 量化 | KV 显存、带宽 | 模型权重 | 精度损失、kernel 复杂 |
+| GQA/MLA | KV 显存 | 权重显存 | 架构改动、训练成本 |
+| PagedAttention | 显存碎片、批大小 | 单请求计算 | 块表管理、kernel 适配 |
+| 前缀缓存 | 重复前缀的 prefill | 首次请求 | 缓存查找、存储 |
+| 连续批处理 | 吞吐、利用率 | 单请求延迟 | 调度复杂、尾延迟 |
+| Chunked prefill | TTFT/ITL 平衡 | 总算力 | 调度与状态管理 |
+| 投机解码 | decode ITL | 高 batch 下的收益 | 草稿模型、验证开销 |
+| FlashAttention | prefill 速度、显存 | decode 带宽 | 实现复杂、形状限制 |
+| PD 分离 | 两阶段独立扩缩 | 总成本（可能上升） | 传输、调度、运维 |
+| 计算通信 overlap | 多卡扩展效率 | 单卡性能 | 编程复杂、显存换带宽 |
+
+## 小结
+
+- 训练用 DP/TP/PP/EP/CP 切不同维度，ZeRO/FSDP 进一步消除数据并行的冗余；切得越深，通信越贵。
+- 推理的 prefill 是 compute-bound，decode 是 memory-bound；70B 模型 decode 每 token 的下界由权重字节除以聚合带宽决定。
+- KV Cache 是并发上限的第一约束，每 token 字节由层数、KV 头数、头维度与精度决定。
+- 连续批处理提升吞吐，FlashAttention 优化 IO，投机解码用带宽换串行步数；每个优化只对特定瓶颈有效。
+- 硬件选择要同时看容量、带宽、算力、互联与功耗，不能只看 TFLOPS。
+
+## 参考资料
+
+- [FlashAttention (arXiv:2205.14135)](https://arxiv.org/abs/2205.14135)
+- [PagedAttention (arXiv:2309.06180)](https://arxiv.org/abs/2309.06180)
+- [Efficient Memory Management for LLM Serving (arXiv:2309.06180)](https://arxiv.org/abs/2309.06180)
+- [Fast Inference from Transformers via Speculative Decoding (arXiv:2211.17192)](https://arxiv.org/abs/2211.17192)
+- [ZeRO (arXiv:1910.02054)](https://arxiv.org/abs/1910.02054)
+- [Megatron-LM (arXiv:1909.08053)](https://arxiv.org/abs/1909.08053)
+- [CME 295 Lecture 5: LLM Systems](https://cme295.stanford.edu/slides/fall26-cme295-lecture5.pdf)

@@ -1,0 +1,110 @@
+---
+title: 第零部分 · 理论基础层（导言）
+description: 先修层的两条线：对齐 Stanford CME 295 的大模型算法原理，以及计算单元、内存、网络、存储与性能方法论。
+sidebar_position: "0.00"
+---
+
+# 第零部分 · 理论基础层
+
+> 这一部分回答两个“为什么”：**模型为什么这样设计**，以及**机器为什么这样慢**。读完再进入第一部分，架构、KV Cache、Roofline 这些词才不会变成口诀。
+
+## 定位
+
+前四部分从“推理为什么慢、为什么贵”开始，默认读者已经具备深度学习与计算机系统的基础。现实里这个默认经常不成立：有人能调 vLLM 参数，却说不清 attention 的复杂度；有人背得出 TTFT/ITL，却不知道一次跨机传输为什么要等一个 RTT。
+
+第零部分补的就是这层先修知识。它不教具体引擎怎么配，也不重复平台架构，只做三件事：
+
+1. **把算法讲成可推导的流程**：token → embedding → attention → Transformer block → 训练目标 → 对齐 → 推理 → 评测。
+2. **把计算机系统讲成可算的账本**：计算单元、内存层次、网络、存储各自的延迟与带宽，以及它们如何组合成端到端性能。
+3. **把两边接起来**：每一个推理优化，都能指回一条算法事实和一条系统约束。
+
+## 两条线
+
+| 线 | 章节 | 回答的问题 | 主要依据 |
+|---|---|---|---|
+| A · 大模型算法原理 | 0.1–0.8 | 模型如何表示、训练、对齐、推理、评测 | Stanford CME 295 *Transformers & Large Language Models*（Autumn 2026） |
+| B · 计算机系统原理 | 0.9–0.13 | 计算、内存、网络、存储的效率与延迟由什么决定 | Hennessy & Patterson、CSAPP、Roofline、Tail at Scale、NVIDIA 文档 |
+
+两条线不是并列的两门课，而是一张桌子的两条腿：0.5 把算法线收到“系统怎么跑模型”，0.9–0.13 再把系统线展开成“机器怎么跑得快”。
+
+![理论基础层的两条线：算法原理 0.1–0.8，计算机系统 0.9–0.13](../../../diagrams/part0-map.svg)
+
+*图 0.0-1：A 线先建立算法直觉，0.5 把算法接到系统；B 线补计算、内存、网络、存储与性能方法；两条线在 0.5 与 0.9 处汇合。*
+
+## 章节导航
+
+| 章节 | 主题 | 读完能做什么 |
+|---|---|---|
+| [0.1 Transformer 与序列建模](/part0/transformer-and-sequence-modeling) | token、embedding、attention、block、复杂度 | 手推一次 attention 的形状与计算量 |
+| [0.2 大模型架构、三要素与解码](/part0/llm-architecture-scaling-and-decoding) | 模型/数据/算力、模型族、MoE、GQA/MQA、RoPE、采样 | 从三要素与架构读出参数量、激活量与 KV 账本 |
+| [0.3 预训练、微调与偏好对齐](/part0/pretraining-finetuning-and-alignment) | 预训练目标、SFT、LoRA、RLHF/DPO、蒸馏 | 说清一次后训练在改什么 |
+| [0.4 强化学习与推理模型](/part0/rl-and-reasoning-models) | MDP、policy gradient、PPO、GRPO/RLVR | 读懂 reasoning 训练的奖励与目标 |
+| [0.5 LLM 系统：训练与推理](/part0/llm-systems-training-and-inference) | 并行策略、KV Cache、连续批处理、投机解码、FlashAttention | 把算法成本翻译成系统账本 |
+| [0.6 智能体与上下文工程](/part0/agents-and-context-engineering) | tool calling、MCP、memory、compaction、harness | 设计一个可观测、可恢复的 agent 循环 |
+| [0.7 评测、基准与 LLM-as-a-Judge](/part0/evaluation-and-benchmarks) | 指标、judge 偏差、agent eval、基准污染 | 判断一个分数能不能信 |
+| [0.8 扩散语言模型](/part0/diffusion-language-models) | 连续/离散/掩码扩散、训练与推理 | 判断 dLLM 何时比自回归更划算 |
+| [0.9 计算单元与性能模型](/part0/compute-units-and-performance) | CPU/GPU/NPU、SIMT、Roofline、Amdahl | 用算术强度判断瓶颈在算还是在搬 |
+| [0.10 内存层次与虚拟内存](/part0/memory-hierarchy-and-virtual-memory) | 寄存器→HBM→DRAM→SSD、cache、TLB、NUMA | 解释 KV Cache 为什么必须分页 |
+| [0.11 网络通信与集合通信](/part0/network-and-collective-communication) | TCP/IP、BDP、RDMA、NVLink、ring/tree | 估算一次跨机同步要多久 |
+| [0.12 存储、I/O 与数据路径](/part0/storage-io-and-data-path) | NVMe、IOPS、页缓存、零拷贝、GDS | 判断 KV 卸载到哪一层才划算 |
+| [0.13 性能方法论：排队、测量与容量](/part0/performance-methodology) | Little's Law、M/M/1、百分位、基准设计 | 设计一次不被数字骗到的压测 |
+
+## CME 295 覆盖对照
+
+课程 2026 年秋季共 9 讲。下表只列“讲什么、在哪页覆盖”，不复制讲义。
+
+| 讲 | 官方主题 | 覆盖页 |
+|---|---|---|
+| L1 | Transformers：NLP、tokenization、embedding、RNN/LSTM、attention、架构 | 0.1 |
+| L2 | LLMs：模型族、三要素、MoE、MHA/MQA/GQA、RoPE、上下文、采样 | 0.2 |
+| L3 | 训练：预训练、SFT、LoRA、RLHF/DPO、reasoning、蒸馏 | 0.3 |
+| L4 | RL：reward、policy gradient、PPO、GRPO/RLVR、OPD | 0.4 |
+| L5 | 系统：分布式训练、推理优化、KV、投机、FlashAttention、硬件 | 0.5、0.9–0.13 |
+| L6 | Agents：tool calling、MCP、memory、compaction、harness | 0.6 |
+| L7 | Evaluation：judge、偏差、agent eval、benchmarks | 0.7 |
+| L8 | Diffusion LLMs：连续/离散/掩码扩散、训练、推理 | 0.8 |
+| L9 | Trending：回顾、多模态、收束 | 0.8 的延伸节 |
+
+> 课程大纲、讲义与教材见[参考资料](#参考资料)。L8/L9 讲义截至 2026-11-15 尚未发布，0.8 以大纲与一手论文为准，页内单独标注。
+
+## 三条阅读路径
+
+| 你是谁 | 建议路径 | 目标 |
+|---|---|---|
+| 算法/研究背景，系统薄弱 | 0.1 → 0.2 → 0.5 → 0.9 → 0.10 → 0.11 → 0.13 | 把模型成本翻译成机器语言 |
+| 后端/基础设施背景，算法薄弱 | 0.1 → 0.2 → 0.3 → 0.6 → 0.7 → 0.9 → 0.12 | 知道每个系统优化在改哪条算法事实 |
+| 已经做推理服务，补理论 | 0.2 → 0.5 → 0.9 → 0.10 → 0.11 → 0.13 | 把经验判断升级为可复算的判据 |
+
+0.4 与 0.8 可以按需跳读：前者服务 reasoning 训练与 RL rollout，后者服务扩散语言模型的推理评估。
+
+## 与后续部分的分工
+
+| 内容 | 第零部分 | 后续部分 |
+|---|---|---|
+| attention | 公式、形状、复杂度 | 第 1 章讲 MLA/GQA 的架构取舍；第 2 章第二部分讲 FlashAttention 实现 |
+| KV Cache | 每 token 字节的推导 | 第 3 章讲 PagedAttention/RadixAttention 的调度与源码 |
+| Roofline | 算术强度与机器平衡点 | 第 2 章用它解释 Prefill/Decode；第 2 部分用它做 kernel 归因 |
+| 网络 | BDP、RDMA、集合通信的 α-β 模型 | 第 9/10 章讲 TP/PP/EP 与 PD 分离的工程实现 |
+| 性能方法 | Little's Law、尾延迟、测量偏差 | 第 16 章讲 SLO 与容量规划；第 4 部分讲压测平台 |
+
+**读法**：第零部分遇到“怎么实现”的问题，先记下页码，跳到对应章节；不要在这里展开引擎细节。
+
+## 口径约定
+
+- 硬件数字以 NVIDIA H100 SXM 为锚点：HBM 3.35 TB/s、BF16 989 TFLOPS（稠密）、80 GB。A100/B200 只作趋势对照。
+- 延迟与带宽写“典型量级”，并注明方向（读/写、单机/跨机）与峰值/有效值；需要精确值时给测量方法。
+- 每个公式先定义符号，再代入一个可复算的例子；算例的假设写在公式旁边。
+- 课程与硬件都按“以官方文档为准”处理：CME 295 大纲会变，GPU 代际会变，结论依赖的前提不会变。
+
+## 一条主线
+
+**算法决定“要搬多少数据、要算多少次”，系统决定“搬一次要多久、算一次要多久”。** 第零部分把这两句话拆成公式；第一部分用它们解释推理的成本结构；第二部分用它们指导引擎与硬件的优化。
+
+## 参考资料
+
+- [CME 295 Syllabus（Autumn 2026）](https://cme295.stanford.edu/syllabus/)
+- [CME 295 课程首页](https://cme295.stanford.edu/)
+- [Super Study Guide: Transformers & Large Language Models](https://superstudy.guide/transformers-large-language-models/)
+- [Computer Systems: A Programmer's Perspective](https://csapp.cs.cmu.edu/)
+- [Roofline: An Insightful Visual Performance Model (CACM 2009)](https://dl.acm.org/doi/10.1145/1498765.1498785)
+- [The Tail at Scale (Dean & Barroso, 2013)](https://research.google/pubs/pub40801/)

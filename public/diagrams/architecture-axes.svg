@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="490" viewBox="0 0 1000 490">
+  <rect width="1000" height="490" fill="#ffffff"/>
+  <text x="30" y="34" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">架构三轴：先定记忆形态，再定激活形态，最后定生成形态</text>
+  <text x="30" y="78" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="600">轴</text>
+  <text x="190" y="78" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="600">取值（可组合）</text>
+  <rect x="30" y="100" width="130" height="64" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="95" y="138" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">记忆形态</text>
+  <rect x="190" y="108" width="230" height="48" rx="16" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="305.0" y="137.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">增长 KV（GQA/MLA）</text>
+  <rect x="440" y="108" width="230" height="48" rx="16" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="555.0" y="137.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">固定状态（线性注意力）</text>
+  <rect x="690" y="108" width="230" height="48" rx="16" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="805.0" y="137.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">混合（GDN + Attention）</text>
+  <text x="190" y="178" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">→ 显存容量、并发上限、前缀缓存</text>
+  <rect x="30" y="230" width="130" height="64" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="95" y="268" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">激活形态</text>
+  <rect x="190" y="238" width="230" height="48" rx="16" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="305.0" y="267.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">Dense（全参激活）</text>
+  <rect x="440" y="238" width="230" height="48" rx="16" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="555.0" y="267.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">MoE（top-k 激活）</text>
+  <text x="190" y="308" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">→ 算力、专家并行、负载均衡</text>
+  <rect x="30" y="360" width="130" height="64" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="95" y="398" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">生成形态</text>
+  <rect x="190" y="368" width="230" height="48" rx="16" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+  <text x="305.0" y="397.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">自回归（逐 token）</text>
+  <rect x="440" y="368" width="230" height="48" rx="16" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+  <text x="555.0" y="397.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">扩散（并行去噪）</text>
+  <text x="190" y="438" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">→ 调度语义、指标口径、投机解码</text>
+  <text x="30" y="462" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">三轴正交：同一模型可以同时是“混合记忆 + MoE + 自回归”。</text>
+
+</svg>

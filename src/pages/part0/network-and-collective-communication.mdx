@@ -1,0 +1,210 @@
+---
+title: 0.11 网络通信与集合通信
+description: 从 TCP/IP、带宽时延积、拥塞控制到 RDMA、NVLink 与 ring/tree 集合通信，附 70B 梯度同步与尾延迟算例。
+sidebar_position: "0.11"
+---
+
+# 0.11 网络通信与集合通信
+
+> 单机性能靠带宽，多机性能靠网络。这一章算清三笔账：一次跨机消息的固定开销、一条链路的带宽时延积、一次集合通信要搬多少数据。算完你就知道为什么 TP 要留在 NVLink 域内、为什么 KV 小页要打包。
+
+## 功能概述
+
+解决什么问题：理解网络延迟/带宽的物理约束，能估算集合通信时间与尾延迟放大。目标读者：需要做多卡部署、PD 分离、KV 传输或分布式训练的工程师。读完后应能完成下表四件事：
+
+| 能力 | 具体判据 |
+|---|---|
+| 算 BDP | 由带宽与 RTT 算出在途字节数 |
+| 估通信 | 用 α-β 模型估算一次 all-reduce/all-to-all |
+| 选协议 | 判断用 TCP、RDMA 还是 NVLink |
+| 看尾延迟 | 解释 fan-out 为什么把 P99 放大 |
+
+**口径**：本页延迟与带宽为典型量级；400Gbps 按单向 50 GB/s 估算，忽略协议开销、拥塞与重传。硬件锚点为 H100 + NDR InfiniBand，具体以厂商规格与实测为准。
+
+## 核心内容
+
+### 1. 一次跨机消息要经过什么
+
+一条消息从 GPU 到另一台机器的 GPU，通常经过：
+
+```text
+GPU → PCIe/NVLink → 网卡 → 交换机 → 网卡 → PCIe/NVLink → GPU
+```
+
+每一段都有固定延迟与带宽上限。软件栈还会叠上：
+
+| 层 | 典型开销 | 说明 |
+|---|---|---|
+| 应用/序列化 | 微秒–毫秒 | JSON、protobuf、张量打包 |
+| 内核/系统调用 | 微秒 | socket、copy、中断 |
+| TCP/IP | 微秒–毫秒 | 拥塞控制、重传、队头阻塞 |
+| RDMA | 约 1–5 µs | 内核旁路、零拷贝 |
+| 交换机 | 亚微秒–微秒 | 跳数、排队 |
+
+**关键判断**：小消息看延迟，大消息看带宽。一个 4KB 的 KV 页在 RDMA 上可能只跑出几 GB/s，因为固定延迟占了主导；打包到 1MB 才能接近带宽上限。
+
+### 2. 带宽时延积：在途数据的上限
+
+带宽时延积（Bandwidth-Delay Product，BDP）是“链路上一旦发满，能有多少字节在途”：
+
+```text
+BDP = 带宽 × RTT
+```
+
+| 链路 | 带宽 | RTT | BDP |
+|---|---|---|---|
+| 同机房 400GbE | 50 GB/s | 100 µs | 5 MB |
+| 同机房 100GbE | 12.5 GB/s | 100 µs | 1.25 MB |
+| 跨地域 100GbE | 12.5 GB/s | 30 ms | 375 MB |
+
+BDP 决定发送窗口要多大才能填满链路。窗口小于 BDP，吞吐被窗口限制；窗口远大于 BDP，排队与缓冲膨胀。TCP 的吞吐还受丢包影响，一个常用近似是：
+
+```text
+吞吐 ≤ MSS / (RTT × sqrt(丢包率))
+```
+
+这就是“长肥管道”（长 RTT、高带宽）对丢包敏感的原因，也是数据中心追求无损网络、RDMA 与更大窗口的动机。
+
+### 3. TCP/IP 与拥塞控制
+
+TCP 用拥塞窗口（cwnd）控制在途数据，常见算法：
+
+| 算法 | 思路 | 优点 | 缺点 |
+|---|---|---|---|
+| CUBIC | 三次函数增长，丢包降窗 | 高带宽长距离表现好 | 依赖丢包信号 |
+| BBR | 估瓶颈带宽与最小 RTT | 抗随机丢包 | 公平性与部署复杂 |
+| DCTCP | ECN 标记，按比例降窗 | 低排队、适合数据中心 | 需要交换机支持 |
+
+三类常见故障：
+
+- **Incast**：多个发送方同时发给一个接收方，交换机缓冲被打满，集体降窗；
+- **Bufferbloat**：缓冲区过大，排队延迟高，交互式请求变慢；
+- **队头阻塞**：TCP 流中一个包丢失，后续字节都要等重传；HTTP/2 的多路复用仍受 TCP 队头阻塞影响。
+
+推理网关的 SSE 长连接、gRPC 流式、跨机 KV 传输，都会遇到这些问题。协议选择不是“越新越好”，而是看消息大小、延迟目标与运维能力。
+
+### 4. RDMA：把 CPU 从数据路径上拿掉
+
+RDMA（Remote Direct Memory Access）允许一台机器直接读写另一台机器的内存，不经过远端 CPU：
+
+| 特性 | 含义 | 收益 |
+|---|---|---|
+| 内核旁路 | 用户态直接提交请求 | 降低系统调用与中断开销 |
+| 零拷贝 | 网卡直接读写应用缓冲 | 减少一次内存拷贝 |
+| 单边操作 | READ/WRITE 不需要远端参与 | 降低远端 CPU 占用 |
+| 可靠传输 | 由网卡硬件保证 | 低延迟、低抖动 |
+
+RDMA 的两种主流承载：
+
+- **InfiniBand**：专用网络，原生 RDMA，生态成熟；
+- **RoCEv2**：在以太网上跑 RDMA，需要 PFC/ECN 等无损配置，运维复杂度更高。
+
+RDMA 的基本对象包括 QP（队列对）、CQ（完成队列）、MR（内存注册）。GPUDirect RDMA 让网卡直接 DMA 到 GPU 显存，避免“GPU→主机→网卡”的两次拷贝，是跨机 KV 传输与多机训练的关键。
+
+### 5. 机内互联：NVLink 与 PCIe
+
+| 互联 | 带宽（典型） | 延迟 | 用途 |
+|---|---|---|---|
+| PCIe Gen5 x16 | 约 64 GB/s | 约 1 µs | GPU↔CPU、GPU↔网卡 |
+| NVLink 4（H100） | 900 GB/s（双向聚合） | 约 0.5 µs | GPU↔GPU |
+| NVSwitch | 全互联 | 低于跨机 | 机内多卡 all-to-all |
+| 400G IB | 50 GB/s | 约 1–5 µs | 跨机 |
+
+PCIe 与 NVLink 的带宽差约 7 倍，延迟差约 2 倍。这就是“TP 尽量留在 NVLink 域内、跨机优先 PP/DP”的物理原因：TP 每层都要 all-reduce，跨机做 TP 会把每层的通信延迟乘上层数。
+
+### 6. 集合通信：α-β 模型
+
+一次通信的时间常用 α-β 模型估算：
+
+```text
+T = α + S / B
+```
+
+`α` 是固定延迟，`S` 是消息字节，`B` 是有效带宽。集合通信由多个点对点组成，时间还随参与方数量增长。
+
+**Ring all-reduce**：`N` 个 rank 围成环，先 reduce-scatter 再 all-gather。忽略延迟：
+
+```text
+T_ring ≈ 2 × (N - 1) / N × S / B
+```
+
+`N` 越大，系数越接近 2；消息越大，越接近带宽上限。**Tree all-reduce** 的延迟随 `log N` 增长，适合小消息；**all-to-all** 每个 rank 向其他 rank 发 `S/N`，适合 MoE 的专家路由。
+
+一个 70B 模型的梯度同步算例：
+
+```text
+梯度字节 S = 70e9 × 2 = 140 GB
+N = 8, B = 50 GB/s（400Gbps 单向）
+T ≈ 2 × 7/8 × 140 / 50 ≈ 4.9 s
+```
+
+这只是一次 all-reduce 的传输时间，不含拥塞、协议开销与计算重叠。若每步训练计算只需 1–2 秒，通信就会成为主瓶颈；这就是梯度压缩、通信重叠、更大 batch 的动机。
+
+### 7. 尾延迟：fan-out 的乘法
+
+一个请求如果扇出到 `m` 个服务，每个服务的慢概率为 `p`，则至少一个慢的概率是：
+
+```text
+P(至少一个慢) = 1 - (1 - p)^m
+```
+
+`m = 100`、`p = 1%` 时，约 63% 的请求会碰到至少一个慢服务。这就是 Tail at Scale 的核心：**单机 P99 不够，扇出会把尾延迟放大**。
+
+三种缓解：
+
+- **对冲请求（hedged requests）**：超过 P95 后向第二个副本再发一次，取先返回的；
+- **微分区 + 负载均衡**：把大任务切小，避免单点排队；
+- **冗余与降级**：关键路径准备备用副本，超时返回部分结果。
+
+尾延迟还会被**协同遗漏（coordinated omission）**掩盖：闭环压测中，慢响应会降低发压速率，测出来的 P99 比真实用户看到的低。压测要用开环或修正后的闭环。
+
+### 8. 推理系统中的网络
+
+| 场景 | 消息特征 | 推荐 | 注意 |
+|---|---|---|---|
+| TP all-reduce | 小消息、高频 | NVLink | 跨机 TP 延迟不可接受 |
+| PP 阶段传输 | 中等消息、低频 | NVLink/IB | 流水气泡 |
+| MoE all-to-all | 变长、突发 | IB + 拥塞控制 | 负载不均、incast |
+| PD KV 传输 | 大块、延迟敏感 | RDMA/GPUDirect | 小页打包、带宽预留 |
+| 网关 SSE（服务器发送事件） | 长连接、小包 | HTTP/2 或 HTTP/3 | 队头阻塞、背压 |
+| 跨地域 KV | 大 RTT | 尽量不跨 | BDP 大、缓存一致性难 |
+
+PD 分离把 prefill 与 decode 放到不同机器，KV 要跨机传；传输时间 `T = α + S/B`，`S` 是每 token KV × token 数。320 KiB/token、8K 上下文约 2.5 GiB，在 50 GB/s 上约 50 ms；这还没有算拥塞与排队。PD 的收益必须大于这笔传输成本。
+
+### 9. 测量：先看拓扑，再测带宽
+
+```bash
+# 查看 GPU 间互联拓扑
+nvidia-smi topo -m
+
+# 预期：GPU 之间出现 NV# 表示 NVLink；SYS 表示跨 NUMA/PCIe
+# 若关键链路显示 SYS，TP 通信会明显变慢
+```
+
+```bash
+# 用 perftest 测 RDMA 写带宽（需安装 perftest）
+ib_write_bw -d mlx5_0 -F --report_gbits
+
+# 预期：400G 网卡单向约 45–50 GB/s（约 360–400 Gb/s）
+# 明显偏低时查 PFC/ECN、MTU、PCIe 代际与 NUMA 亲和
+```
+
+延迟用 `ib_send_lat` 或 `ping` 测，带宽用 `ib_write_bw`/`iperf3` 测；不要用一次大模型训练 step 反推网络带宽，它混入了计算与调度。
+
+## 小结
+
+- 网络开销分两段：固定延迟 `α` 与传输时间 `S/B`；小消息看 α，大消息看 B。
+- BDP = 带宽 × RTT，决定发送窗口与在途数据；长肥管道对丢包敏感。
+- RDMA 用内核旁路、零拷贝与单边操作降低延迟；RoCE 需要无损配置，IB 生态更成熟。
+- 机内 NVLink 与 PCIe 差约 7 倍带宽，TP 应留在 NVLink 域内；跨机优先 PP/DP。
+- Ring all-reduce 时间约 `2(N-1)/N × S/B`；70B 梯度在 8×400G 上约 4.9 秒。
+- fan-out 会放大尾延迟；用对冲请求、微分区与冗余缓解，压测要防协同遗漏。
+
+## 参考资料
+
+- [The Tail at Scale (Dean & Barroso, 2013)](https://research.google/pubs/pub40801/)
+- [BBR congestion control (SIGCOMM 2016)](https://dl.acm.org/doi/10.1145/2934872.2959076)
+- [NCCL User Guide](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/)
+- [NVIDIA RDMA / RoCE documentation](https://docs.nvidia.com/networking/)
+- [NVIDIA H100 Tensor Core GPU](https://resources.nvidia.com/en-us-hopper-architecture/nvidia-h100-tensor-core-gpu)
+- [Computer Systems: A Programmer's Perspective](https://csapp.cs.cmu.edu/)

@@ -98,6 +98,8 @@ for alpha in (0.2, 0.4, 0.6, 0.8):
 - **draft 与目标的能力差距**：EAGLE/EAGLE-3 用 target 的隐层特征做草稿，比独立小模型 α 更高；MTP 是模型自带的草稿头，天然对齐。
 - **任务分布**：n-gram/prompt-lookup 在"输出与输入高度重合"（摘要、抽取、代码补全）场景 α 极高且零训练成本——这是它成为生产首选的原因。
 
+> **本节讲的是"逐 token 草稿"**（EAGLE/Medusa/MTP 每次只猜一个 token）。2026 年出现的新分支是**半自回归（semi-autoregressive）**——draft 一次前向并行猜出多个 token，用"并行猜 + 轻量修正"打破"猜得准的太慢、猜得快的不准"这对矛盾。DFlash/DSpark 的机制、与 α/k/c 框架的衔接、以及高 batch 下的失效条件见[深挖 · 半自回归投机解码](/part1/half-autoregressive-spec-decoding-deep-dive)。两者的分野只在"draft 是否逐 token"，`S(k)` 的加速比框架对两者通用。
+
 ## 6. 与 batch 的交互（最容易被忽略）
 
 ```text

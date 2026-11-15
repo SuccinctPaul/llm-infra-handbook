@@ -26,6 +26,20 @@ sidebar_position: 10.1
 | Online Softmax | FlashAttention 中流式更新 max/sum 的单遍 softmax |
 | Attention Sink | 序列前几个 token 吸引异常多注意力的现象；KV 驱逐必须保留 |
 
+## 计算机系统基础
+
+| 术语 | 定义 |
+|---|---|
+| HBM（High Bandwidth Memory） | 高带宽显存，GPU 的主存；容量决定模型/KV 放不放得下，带宽决定 decode 读得多快 |
+| 虚拟内存 | 虚拟地址经页表映射到物理地址的机制；提供隔离、按需分配、碎片管理与共享 |
+| TLB（Translation Lookaside Buffer） | 页表项的 cache；miss 时触发 page walk，大页可扩大覆盖范围 |
+| SIMT（Single Instruction, Multiple Threads） | GPU 的执行模型：一个 warp 的多个线程执行同一条指令，分支发散会降低利用率 |
+| IOPS | 每秒完成的 I/O 操作数；小随机 I/O 看 IOPS，大顺序 I/O 看带宽 |
+| 队列深度（Queue Depth） | 同时在途的 I/O 请求数；近似有 `IOPS = 队列深度 / 延迟` |
+| Amdahl 定律 | 固定问题规模下，并行加速比上限为 `1 / ((1-p) + p/n)` |
+| M/M/1 | 单队列、单服务台、泊松到达的排队模型；利用率越高，排队与尾延迟非线性上升 |
+| 协同遗漏（Coordinated Omission） | 闭环压测中慢响应降低发压速率，导致测得的尾延迟低于真实值 |
+
 ## 模型品类与服务形态
 
 | 术语 | 定义 |
@@ -137,6 +151,7 @@ sidebar_position: 10.1
 | Top-k Routing | 每 token 激活 k 个专家的路由 |
 | Auxiliary-loss-free Balancing | 无辅助损失的负载均衡（bias 动态调整） |
 | EPLB | 专家并行负载均衡（静态 / 在线） |
+| 失衡比 ρ | 负载均衡的失衡度量 = max(单单元负载)/mean；任何同步栅栏的 P99 ≈ 平均 × ρ，均衡就是压 ρ 向 1 |
 | NSA / MoBA / DSA | 原生稀疏注意力 / 块路由稀疏注意力 / DeepSeek 稀疏注意力 |
 | MTP（Multi-Token Prediction） | 多 token 预测训练目标（可作投机解码草稿头） |
 | SWA（Sliding Window Attention） | 滑动窗口注意力 |
@@ -188,6 +203,7 @@ sidebar_position: 10.1
 | FlashAttention | I/O 感知的分块精确注意力 |
 | GroupGEMM | 按专家分组的批量矩阵乘（MoE 核心算子） |
 | Fused Kernel | 融合算子（如 MatMul+RMSNorm+SiLU） |
+| Epilogue 融合 | 把逐元素算子塞进 GEMM 尾部（epilogue）在寄存器内完成的融合；受 tiling 兼容性与跨归约边界约束 |
 | Occupancy / Warp / Bank Conflict | GPU 占用率 / 32 线程组 / 共享内存冲突 |
 | CUTLASS / Triton | NVIDIA 矩阵乘模板库 / Python 算子 DSL |
 | CuTe Layout | CUTLASS 的布局代数：用 `(shape, stride)` 描述数据在寄存器/SMEM/显存中的排布，可嵌套与组合 |
@@ -326,7 +342,9 @@ sidebar_position: 10.1
 
 | 术语 | 定义 |
 |---|---|
-| BPE / SentencePiece / Unigram | 三大 tokenizer 算法家族；现代默认字节级 BPE |
+| Tokenization / Tokenizer | 把文本切成 token 并映射为整数 ID 的过程/组件；词表与切分规则是模型契约 |
+| BPE / WordPiece / Unigram | 子词算法家族：频次合并 / 似然最长匹配 / 概率裁剪 |
+| SentencePiece / tiktoken / tokenizers | 分词器实现：SentencePiece 库、OpenAI BPE、Hugging Face Rust 库 |
 | 词表压缩率 | 同文本的 token 数之比；跨模型对比 TTFT 必须按 token 归一 |
 | Chat Template | 消息序列渲染为 prompt 字符串的模板；变量内容须后置以保护前缀缓存 |
 | min_p / typical | 相对最大概率的动态阈值 / 按信息量选典型 token 的采样策略 |

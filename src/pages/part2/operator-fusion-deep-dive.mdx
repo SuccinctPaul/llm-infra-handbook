@@ -1,0 +1,155 @@
+---
+title: 深挖 · 算子融合：从延迟账本到融合边界
+description: 从第一性原理（launch 延迟、HBM 读写字节、SMEM 复用）出发，讲透算子融合省的是哪一段延迟、三类融合各自的可算收益、融合的失效边界与"融合反而有害"的情形。
+sidebar_position: 2.45
+---
+
+# 深挖：算子融合——从延迟账本到融合边界
+
+> [Kernel 优化](/part2/kernel-deep-dive)讲了"单个 kernel 怎么快"，[图编译器栈](/part2/graph-compiler-stack-deep-dive)把融合列为"图优化四类 pass 之一"，[简单算子阶梯](/part2/rmsnorm-kernel-ladder-deep-dive)在结尾埋了一句"融合是 memory-bound 算子的终极答案"。本页把这句话展开：**融合到底省的是哪一段延迟？省多少是可算的？在什么条件下融合反而更慢？**
+
+先给一个反直觉的起点：**融合不能减少 FLOP，也不能减少必须从 HBM 读写的字节总量**（权重和激活该读还得读、该写还得写）。它省的只有两样东西——**kernel launch 的固定延迟**，和**中间结果在 HBM 上的一次写+一次读**。因此融合的收益天然是"常数级"而非"数量级"，能否吃到这口收益，取决于**算子的算术强度**（arithmetic intensity）。
+
+## 1. 先立账本：一次 kernel 调用付了几段延迟
+
+不融合时，`RMSNorm → Linear → GELU` 要 launch 三个 kernel。每一次 launch 的成本，可以用[第一性原理账本](/part2/latency-bandwidth-first-principles-deep-dive)拆成四段：
+
+```text
+一次 kernel 的总代价 ≈
+    launch 固定延迟（CPU→GPU 提交，1–5 μs）
+  + kernel 尾部/同步（GPU 空转等上一个 kernel 结束）
+  + 读输入字节 / HBM 带宽
+  + 写输出字节 / HBM 带宽
+```
+
+前两项是**固定项**（不随张量大小变化），后两项是**流量项**（随字节数线性变化）。融合能省的，正是前两项的重复，加上中间张量"写出去再读回来"的那一次 HBM 往返。
+
+**关键判断**：固定项只在"算子很小"时才重要。一个 `d=4096`、`batch=8` 的 Linear 要读写 `8×4096×(2)` 个元素、每个 2 字节 = 128 KiB，在 3.35 TB/s 的 HBM 上只花约 38 ns 的流量时间——此时 launch 的 1–5 μs 固定延迟比流量大两个数量级，融合的"省 launch"价值巨大。反过来，一个 GEMM 跑 5 ms，省掉 2 μs launch 只值 0.04%，融合的意义就只剩"省中间结果往返"这一条。
+
+所以**融合是 memory-bound 小算子的药，不是 compute-bound 大 GEMM 的药**——这与 RMSNorm 阶梯页"融合是 memory-bound 算子的终极答案"完全一致。
+
+## 2. 三类融合，三类不同的"省"
+
+[图编译器栈](/part2/graph-compiler-stack-deep-dive)给了三类融合的清单（QKV+RoPE、RMSNorm+Residual、MatMul+Bias+Activation）。本页把它们拆成三笔**可算的账**，而不是一张"能省"的清单。
+
+### 2.1 逐元素链融合：省 HBM 往返
+
+```text
+x → GELU → Dropout(推理时=identity) → 加残差
+```
+
+不融合：每个算子单独 launch，中间结果 `x_gelu` 写回 HBM、再读出来。一个 `batch×hidden` 张量的写+读 = `2 × batch × hidden × 2 字节`。融合成单 kernel 后，`x_gelu` 只活在寄存器/共享内存里，HBM 上只写最终结果一次。
+
+**收益量级**：把"读 1 次 + 写 N 次"变成"读 1 次 + 写 1 次"，省的是 `(N−1)` 次中间张量的写读。N 是链上算子数。这是最确定、最安全的融合——**纯逐元素，无精度风险，无边界争议**。
+
+### 2.2 归一化 + 点积（epilogue）融合：省"读两次权重无关张量"
+
+```text
+RMSNorm(x) → x @ W
+```
+
+RMSNorm 是 memory-bound（读一次 x、写一次 x_norm），紧跟的 Linear 是 compute-bound。不融合时，`x_norm` 落 HBM，Linear 再读一次。融合后 RMSNorm 的输出直接进 GEMM 的 A 操作数寄存器。
+
+**收益量级**：省 `x_norm` 的一次写 + 一次读 = `2 × batch × hidden × 2 字节`。这笔账不大，但**每层都发生**（Transformer 每层开头都有 norm），累加起来在 decode 这种 memory-bound 场景里可观。
+
+**边界**：epilogue 融合要求"融合进去的算子必须是逐元素或归约"，且**不能改变 GEMM 的 tiling**。一旦 epilogue 里塞进需要跨 tile 归约的算子（比如再套一个 softmax），tiling 就碎了，收益归零甚至为负。
+
+### 2.3 MatMul + Bias + Activation：省"写回再读"与一次 launch
+
+这是最经典、编译器做的最多的一类。Bias 加法和 GELU 都是逐元素，天然可以塞进 GEMM 的 epilogue，用 Tensor Core 的 accumulator 直接在寄存器里完成。
+
+**收益量级**：省 `output` 的一次 HBM 写读 + 两次 launch。对 FFN 这种"GEMM→activation→GEMM"的链，中间的 activation 张量是 `batch × hidden`，不融合时要完整落 HBM。
+
+**真正的大头在 RoPE 场景**：QKV 投影融合 RoPE 时，省的不是 RoPE 本身的读写，而是**避免了"旋转后的 K/V 单独写回再读"**——否则注意力计算要多读一整份 K/V。这是 [kernel-deep-dive](/part2/kernel-deep-dive) 里 FA 分块能拿到收益的前提之一。
+
+## 3. 融合的边界：三条硬约束
+
+融合不是"能合就合"，它有三条硬边界，越过任一条收益就消失：
+
+### 3.1 tiling 兼容性
+
+两个算子能融合的前提是**它们的数据流能塞进同一个 kernel 的 tile 循环**。GEMM 的 tile 循环是固定的（M×N×K 分块），只有"逐元素"和"沿 K 维归约后逐元素"的算子能无损塞进 epilogue。**跨 tile 归约的算子（softmax、跨行 layerNorm）不能融合进 GEMM**——它们需要看到整个归约域，而 tile 只给了局部。
+
+这是为什么"LayerNorm → Linear"能合（norm 的归约域是 hidden 维，恰好在 tile 内），而"Linear → Softmax → Linear"难合（softmax 的归约域是序列维，横跨多个 tile）。
+
+### 3.2 数值稳定性
+
+融合会改变运算顺序与中间精度。典型风险：
+
+- **RMSNorm 的平方和必须 FP32 累加**：融合进 BF16 GEMM 后，若误用 BF16 累加，长向量精度崩塌（[RMSNorm 阶梯](/part2/rmsnorm-kernel-ladder-deep-dive)第 8 节已列此边界）。
+- **softmax 的 online 重缩放不能丢**：融合后若省掉 running max 更新，会引入上溢/下溢。
+- **折叠（fold）改变量化账**：`RMSNorm 的 1/sqrt(d)` 提前乘进权重后，权重的量化校准要对不上（[图编译器栈](/part2/graph-compiler-stack-deep-dive) §1.2 的同款边界）。
+
+**判据**：任何融合都要过 golden 数值回归，且**逐元素融合最安全、epilogue 融合次之、跨归约融合风险最高**。
+
+### 3.3 并行度与 occupancy
+
+融合把多个小 kernel 合成一个大 kernel，**可能降低可用的并行度**。两个本来能各自占满 SM 的小算子融合后，如果 tile 划分变少，occupancy 掉下来，反而拖慢。这在**小 batch decode** 时尤其明显——decode 本身并行度就低，融合后 kernel 变大、但单请求的活没变多，SM 空闲更多。
+
+**反例（融合有害）**：batch=1 的 decode，把 RMSNorm 融合进 GEMM，反而让 GEMM 的 tiling 受限、occupancy 下降，端到端可能更慢。**融合的收益要在"固定延迟占比高"时成立，而 decode 小 batch 恰恰是流量项主导**。
+
+## 4. 什么时候融合反而有害：一张决策表
+
+| 场景 | 融合的效果 | 原因 |
+|---|---|---|
+| 大 GEMM（compute-bound） | 几乎无收益 | launch/中间往返占比低于 1%，且 tiling 可能受限 |
+| 小算子链（memory-bound） | 显著收益 | 固定延迟 + 中间 HBM 往返占比高 |
+| batch=1 decode | 可能更慢 | occupancy 下降 > 省的 launch |
+| 跨归约融合（softmax 链） | 高风险 | tiling 碎 + 数值不稳定 |
+| 权重折叠（fold） | 收益高但风险高 | 省计算但量化账要对不上 |
+
+**核心判据**：先算算子的**算术强度**。算术强度低（memory-bound）→ 融合省流量、值；算术强度高（compute-bound）→ 融合省的是"固定延迟"，只在算子小到固定延迟占主导时才值。这条判据贯穿全书：[prefill-optimization](/part2/prefill-optimization) 的脊线、[kernel-deep-dive](/part2/kernel-deep-dive) 的"decode 是带宽受限"，都是同一个算术强度账的翻版。
+
+用一小段伪代码把这个判据固化下来——**先算强度，再决定要不要融合**：
+
+```python
+def should_fuse(op_bytes: int, op_flops: int, launch_ns: int,
+                hbm_bw_gbps: float = 3350.0, smem_bw_gbps: float = 19000.0):
+    """融合只省 launch 固定延迟 + 中间张量 HBM 往返，不省 FLOP 与必需流量。
+    判据：算术强度越低（越 memory-bound），融合越值。"""
+    arithmetic_intensity = op_flops / op_bytes          # FLOP / Byte
+    traffic_ns = (op_bytes * 2) / hbm_bw_gbps * 1e6    # 读+写一次的时间（ns 量级）
+    # 固定项占比高 → 融合"省 launch"价值大；流量项占比高 → 融合只省中间往返
+    return {
+        "intensity": arithmetic_intensity,
+        "launch_ratio": launch_ns / (launch_ns + traffic_ns),
+        "verdict": "memory-bound，融合值" if arithmetic_intensity < 156
+                   else "compute-bound，只在算子小时融合",
+    }
+```
+
+这里的 156 是 A100 的机器平衡点（FLOP/Byte），H100 是 295——低于它即 memory-bound。**口径**：机器平衡点来自[延迟与带宽账本](/part2/latency-bandwidth-first-principles-deep-dive)的 roofline 推导，非本机实测；具体 GPU 的平衡点以官方规格为准。
+
+## 5. 边界与失效条件
+
+| 情形 | 为什么不再成立 | 先查什么 |
+|---|---|---|
+| 融合后更慢 | 融合降低 occupancy / tiling 受限 | 比较融合前后 SM 利用率、kernel 数、单 kernel 时长 |
+| 融合后精度掉点 | 改变了中间精度或运算顺序 | golden 数值回归，检查是否丢 FP32 累加 |
+| 动态 shape 反复重编译 | 融合图对 shape 敏感，shape 变就重编译 | 是否该用静态 shape 或 CUDA Graph 固定 |
+| 折叠后量化对不上 | 权重被改写，量化校准失效 | 折叠后重新量化校准 |
+| 跨归约强行融合 | softmax/layerNorm 归约域跨 tile | 归约域是否落在 tile 内 |
+
+## 6. 验证手段
+
+- **kernel 数对比**：`nsys` 或 `NVTX` 看融合前后 kernel 总数，融合后应显著下降、单 kernel 时长上升（[图编译器栈](/part2/graph-compiler-stack-deep-dive) §7 同款观测）。
+- **HBM 流量对比**：`ncu --metrics dram_bytes_read, dram_bytes_write` 对比融合前后中间张量流量是否消失。
+- **数值回归**：融合版 vs 未融合版，对固定输入做 `allclose`（RTOL/ATOL 与 dtype 匹配），差异只允许在浮点舍入范围。
+- **端到端吞吐**：以 TTFT/TPOT 为准，不是以单 kernel 为准——单 kernel 变快不代表端到端变快（occupancy 效应）。
+
+## 小结
+
+- 融合不能减少 FLOP 和必需字节流量，它省的只有两样：**launch 固定延迟** + **中间张量的 HBM 写读往返**，因此是常数级收益、不是数量级收益。
+- 融合是 **memory-bound 小算子的药**，不是 compute-bound 大 GEMM 的药；判据是算术强度。
+- 三类融合省的东西不同：逐元素链省 HBM 往返（最安全）、norm+GEMM 省"读两次"、MatMul+Bias+Activation 省"写回再读"+launch。
+- 三条硬边界：tiling 兼容性、数值稳定性、occupancy——跨归约融合最难、逐元素融合最安全。
+- 融合有害的高发场景是 **batch=1 decode**（occupancy 下降 > 省的 launch）；判断先算算术强度，再看是不是固定延迟主导。
+
+## 参考资料
+
+- [深挖 · 推理 Kernel 优化](/part2/kernel-deep-dive)（FlashAttention 四代演进与融合算子）
+- [深挖 · 图编译器栈：捕获、优化与引擎集成](/part2/graph-compiler-stack-deep-dive)（融合作为图优化四类 pass 之一）
+- [深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton](/part2/rmsnorm-kernel-ladder-deep-dive)（memory-bound 算子与"融合是终极答案"）
+- [深挖 · 延迟与带宽第一性原理账本](/part2/latency-bandwidth-first-principles-deep-dive)（launch 延迟、HBM 带宽的权威数字）
+- [深挖 · prefill 的性能模型与脊线](/part2/prefill-optimization)（算术强度与脊线）
+- NVIDIA `nsight-compute` 与 `nsight-systems` 官方文档（kernel 指标与时间线观测，以官方文档为准）

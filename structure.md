@@ -1,8 +1,12 @@
-# 《云端大模型推理：从模型原理到 MaaS 平台》写作规划（v5）
+# 《云端大模型推理：从模型原理到 MaaS 平台》写作规划（v7）
 
 > **主题定位**：本书聚焦**云端大模型推理**，一切内容围绕一个核心目标展开——
 > **让读者能够从 0 开始理解、搭建并优化一套高可用、高性能、低成本的 Model-as-a-Service（MaaS）平台。**
 > 模型结构、硬件、算子、引擎、网关、缓存、调度，都是达成这一目标的手段；MaaS 工程是终点。
+
+> **对账快照（2026-11-15）**：本文件按 `src/pages` 与 `vocs.config.ts` 的 sidebar 逐条核对。当前 **246 页 / 50,749 行**（正文，不含 frontmatter）：第零部分 0.1–0.13 共 13 章 + 1 篇导言，前四部分 23 章，三个交付篇（5.x / 6.x / 7.x），20 页实验室，6 页参考，8 页附录，4 页入门与首页。
+>
+> 增删页面后先跑 `npm run sync-nav`，再按 §5.1 / §5.2 的行格式登记「篇目 + 文件」；`npm run check` 负责章节表（ARC-008）与交付篇编号（ARC-010）的机器对账，篇目清单仍靠人工对账。
 
 ---
 
@@ -26,10 +30,11 @@
 
 ### 1.5 三部分 → 四部分，是否合理？
 旧版三分法的问题：① MaaS 无处安放；② 引擎内部细节与平台工程混杂在一层；③ 硬件占比过重，与"从 0 搭建 MaaS"的目标不匹配。
-**修订为四层递进**：
+**修订为“第零部分 + 四层递进”**：
 
 | 部分 | 回答的问题 | 章节 |
 |---|---|---|
+| 理论基础层 | 模型为什么这样设计、机器为什么这样慢？ | 0.1–0.13 |
 | 地基层 | 推理为什么慢、为什么贵？ | 1–6 |
 | 引擎层 | 怎么把模型在（多种）硬件上跑快？ | 7–11 |
 | 平台层 | 怎么把引擎变成高可用/低成本/多租户的 MaaS？ | 12–17 |
@@ -38,6 +43,28 @@
 ---
 
 ## 二、全书架构
+
+### 2.0.0 理论基础层规范清单（0.1–0.13）
+
+> 第零部分是**先修层**，不占用第 1–23 章的正文章编号；H1 与 title 使用 `0.N 标题` 格式，与 `sidebar_position` 一致（ARC-010 机器检查）。
+> 本表由人工与正文对账：0.x 的 H1 不是 `第 N 章`，ARC-008 不覆盖，新增/改名时要同步本表与 sidebar。
+
+| 编号 | 标题 | 回答的问题 |
+|---|---|---|
+| 0.0 | 第零部分 · 理论基础层（导言） | 这层补什么、怎么读、与后续部分怎么分工 |
+| 0.1 | Transformer 与序列建模 | tokenization、attention、block 的形状与计算量从哪来 |
+| 0.2 | 大模型架构、三要素与解码 | 模型/数据/算力如何决定 loss 与成本；架构如何决定参数、激活、KV |
+| 0.3 | 预训练、微调与偏好对齐 | 四个训练阶段各改什么、代价在哪 |
+| 0.4 | 强化学习与推理模型 | reward、policy gradient、PPO/GRPO 在优化什么 |
+| 0.5 | LLM 系统：训练与推理 | 并行、KV、批处理、投机、FlashAttention 的系统账本 |
+| 0.6 | 智能体与上下文工程 | 工具、MCP、记忆、压缩与 harness 的边界 |
+| 0.7 | 评测、基准与 LLM-as-a-Judge | 一个分数测的是什么、能不能信 |
+| 0.8 | 扩散语言模型 | 非自回归生成的机制、成本与边界 |
+| 0.9 | 计算单元与性能模型 | CPU/GPU/NPU、Roofline、Amdahl |
+| 0.10 | 内存层次与虚拟内存 | 延迟阶梯、cache、分页、NUMA 与 KV 账本 |
+| 0.11 | 网络通信与集合通信 | BDP、RDMA、NVLink、ring/tree 与尾延迟 |
+| 0.12 | 存储、I/O 与数据路径 | IOPS、页缓存、零拷贝、GDS 与 KV 分层 |
+| 0.13 | 性能方法论：排队、测量与容量 | Little's Law、M/M/1、百分位、基准与容量 |
 
 ### 2.0 正文章节规范清单
 
@@ -113,6 +140,81 @@
 
 配套：Labs 实验 1–19（`src/pages/labs/`），其中实验 4–7、12 是 Part 5 与部署工程篇的动手材料，实验 13–19 是引擎与算子实现。
 
+
+### 2.0.2 全站页面总账（按目录）
+
+> 下表由 `src/pages` 实际枚举得出，行数为正文行数（不含 frontmatter），与 `npm run stats` 口径一致。
+> 章节表与交付三篇表由 `npm run check` 对账；本表、§2.0.3 与 §5.1/§5.2 由人工对账。
+
+| 目录 | 构成 | 页数 | 正文行数 |
+|---|---|---|---|
+| `introduction/` | 0.1–0.4（入门） | 4 | 845 |
+| `part0/` | 导言 + 0.1–0.13（理论基础层） | 14 | 2830 |
+| `part1/` | 导言 + 第 1–6 章 + 深挖 | 29 | 5364 |
+| `part2/` | 导言 + 第 7–11 章 + 深挖/延伸/实战 | 48 | 10333 |
+| `part3/` | 导言 + 第 12–17 章 + 深挖/延伸 | 44 | 10847 |
+| `part4/` | 导言 + 第 18–23 章 + 深挖/延伸/专题/案例 | 35 | 6655 |
+| `part5/` | 导言 + 5.1–5.11 | 12 | 2260 |
+| `delivery/` | 导言 + 6.1–6.10 | 11 | 1898 |
+| `deploy-eng/` | 总览 + 7.1–7.13 | 14 | 2350 |
+| `labs/` | 总览 + 实验 1–19 | 20 | 4435 |
+| `reference/` | 总览 + 9.1–9.5 | 6 | 988 |
+| `appendix/` | 附录 A–H | 8 | 1885 |
+| 首页（index.mdx） | 站点首页 | 1 | 59 |
+| **合计** | 第零部分 + 五部分 + 两篇 + 实验室 + 参考 + 附录 | **246** | **50,749** |
+
+### 2.0.3 入门页与参考页（逐页）
+
+#### 入门页
+
+| 位置 | 标题 | 文件 |
+|---|---|---|
+| 0.1 | 快速开始 | `introduction/getting-started` |
+| 0.2 | 全书地图 | `introduction/structure` |
+| 0.3 | 全书知识地图 | `introduction/knowledge-map` |
+| 0.4 | 深读规范 · 每个优化点的六要素 | `introduction/deep-dive-standard` |
+
+#### 参考页
+
+| 位置 | 标题 | 文件 |
+|---|---|---|
+| 9.0 | API 参考 | `reference/index` |
+| 9.1 | OpenAI 兼容 API | `reference/openai-api` |
+| 9.2 | 指标与监控 API | `reference/metrics-api` |
+| 9.3 | KV Connector 接口 | `reference/connector-api` |
+| 9.4 | 引擎配置参数词典 | `reference/engine-config-dictionary` |
+| 9.5 | 模型部署规格速查表 | `reference/model-sizing-cheatsheet` |
+
+> 实验室页（`labs/`）为 `8.0` 总览 + 实验 `8.1`–`8.19`，逐页清单见 sidebar 与 [实验总览](/labs)。
+
+### 第零部分：理论基础层 —— 大模型算法与计算机系统（0.1–0.13）
+
+**目标读者**：算法背景但系统薄弱，或系统背景但算法薄弱的工程师。读完能用一个公式或一条判据解释“为什么这样设计”，再进入第一部分。
+
+**A 线 · 大模型算法原理（对齐 Stanford CME 295 Autumn 2026）**
+
+| 章 | 主题 | 核心产出 |
+|---|---|---|
+| 0.1 | Transformer 与序列建模 | token→embedding→attention→block 的形状、参数与 FLOPs |
+| 0.2 | 大模型架构、三要素与解码 | 模型/数据/算力、模型族、MoE、GQA/MQA/MLA、RoPE、采样、KV 账本 |
+| 0.3 | 预训练、微调与偏好对齐 | 预训练目标、SFT、LoRA、RLHF/DPO、蒸馏/OPD |
+| 0.4 | 强化学习与推理模型 | MDP、policy gradient、PPO、GRPO/RLVR、奖励投机 |
+| 0.5 | LLM 系统：训练与推理 | DP/TP/PP/EP、KV、连续批处理、FlashAttention、投机、硬件权衡 |
+| 0.6 | 智能体与上下文工程 | tool calling、MCP、memory、compaction、harness、多轮成本 |
+| 0.7 | 评测、基准与 LLM-as-a-Judge | 指标、judge 偏差、agent eval、基准污染、置信区间 |
+| 0.8 | 扩散语言模型 | 连续/离散/掩码扩散、训练目标、去噪成本 |
+
+**B 线 · 计算机系统原理**
+
+| 章 | 主题 | 核心产出 |
+|---|---|---|
+| 0.9 | 计算单元与性能模型 | CPU/GPU/NPU、SIMT、Roofline、Amdahl、GEMM/decode 算例 |
+| 0.10 | 内存层次与虚拟内存 | 延迟阶梯、cache、TLB、分页、NUMA、KV 内存账本 |
+| 0.11 | 网络通信与集合通信 | BDP、TCP/拥塞、RDMA、NVLink、ring/tree、尾延迟 |
+| 0.12 | 存储、I/O 与数据路径 | IOPS、页缓存、零拷贝、GDS、KV 分层判据 |
+| 0.13 | 性能方法论 | Little's Law、M/M/1、百分位、基准设计、容量规划 |
+
+**与后续部分的分工**：第零部分只给“公式与判据”，第一部分用它们解释推理成本，第二部分用它们指导引擎与硬件；实现细节不在这里展开。
 
 ### 第一部分：地基层 —— 大模型与推理基础原理（第 1–6 章）
 
@@ -377,71 +479,142 @@
 
 主干的 23 章给出"从原理到平台"的骨架；**延伸与深挖篇**把三类内容补齐：**工程细节的纵深**（原理→源码→脚本）、**新形态负载**（多适配器、非生成式模型）、**平台必备子系统**（网关治理、评测、发布）。
 
-### 5.1 深挖篇（对应部分内的纵深）
+> 本节是**当前篇目清单**（完整），按部分分组、按 `sidebar_position` 排序；每行给出文件路径，便于与 `src/pages` 直接对账。
+> 「补齐什么」一列：老篇目沿用历次规划文字，新增篇目取自该页 frontmatter 的 `description`。
 
-| 篇目 | 所属 | 补齐什么 |
-|---|---|---|
-| 深挖 · 注意力机制与位置编码 | 第一部分 | RoPE 数学推导、attention sink、softmax 数值稳定、GQA 共享、KV 布局 HND/NHD |
-| 深挖 · 推理定量工具箱 | 第一部分 | 显存账本、Roofline 时延下界、并发上限、排队论、goodput 曲线、成本模型（可运行脚本） |
-| 深挖 · PagedAttention 源码走读 | 第一部分 | vLLM V1 BlockPool / SGLang RadixCache、命中率实验方法论、调优对照表 |
-| 深挖 · 投机解码的数学 | 第一部分 | 接受率 α、最优 draft 长度 k\*、与 batch 的交互、实测方法 |
-| **深挖 · 稀疏注意力：NSA 与 DSA** | 第一部分 | **NSA 三条通路、DSA lightning indexer 公式与 top-k、加速比上限 d_kv/d_i、索引器额外显存、前缀缓存/PD 传输的连带影响** |
-| 深挖 · 模型稀疏化与结构化剪枝 | 第一部分 | 2:4 结构化稀疏的硬件加速原理与 2× 上限、SparseGPT/Wanda、稀疏与量化误差叠加 |
-| 深挖 · 蒸馏与小模型推理成本 | 第一部分 | offline/online 蒸馏、logits 蒸馏 loss、蒸馏-量化-投机解码的叠加顺序 |
-| 深挖 · 推理调度器设计 | 第二部分 | 调度问题形式化、token 预算 tradeoff、优先级与公平性、抢占、CPU 瓶颈识别 |
-| 深挖 · 推理 Kernel 优化 | 第二部分 | GPU 执行模型、FlashAttention 四代的瓶颈账（FA3 异步与 FP8 的 head_dim 限制、FA4 的 SFU 地板与 TMEM/2-CTA、decode 的转折 batch）、CUTLASS、融合算子、GroupGEMM、CUDA graph 坑 |
-| 深挖 · MoE 推理服务工程 | 第二部分 | 显存-负载-通信三难、EP 度与 regime、EPLB 重排、量化策略、失败模式 |
-| **深挖 · 引擎后端与特性兼容矩阵** | 第二部分 | **后端注册表与选择逻辑、特性×特性/×硬件矩阵、编译等级、进程架构与 CPU 预算、NUMA** |
-| **深挖 · GPU 共享原语：MIG、MPS 与 vGPU** | 第二部分 | **五个隔离层次、MIG 硬件分区与 profile、MPS 上下文共享、软切分的代价、选型决策** |
-| **深挖 · 端侧与边缘推理系统** | 第二部分 | **端侧 roofline（两点定标、脊线 178/52、上下文税、功耗第三轴）、统一内存与 -ngl 的真相、容量核算、llama.cpp/MLX/ONNX 路线、端云协同** |
-| **深挖 · Kernel 编程入门：从 GEMM 到流水线** | 第二部分 | **执行模型、occupancy、bank conflict、naive→tiled→cp.async→TMA 四级阶梯、Nsight 指标与 50%/70% cuBLAS 验收** |
-| **深挖 · CUTLASS / CuTe / Triton 底层** | 第二部分 | **五层抽象、CuTe Layout 代数、tiled MMA、epilogue、Triton autotune、选型决策与引擎落点** |
-| **深挖 · FlashAttention 实现与调优** | 第二部分 | **online softmax、Triton FA2 前向、split-KV decode、paged KV/GQA、数值对齐与 4k/8k 验收线** |
-| **深挖 · 计算图优化与编译栈** | 第二部分 | **图捕获 vs 图优化、四类 pass、TensorRT-LLM build、torch.compile/Inductor、XLA/TVM 定位** |
-| **深挖 · RDMA 与集合通信编程** | 第二部分 | **verbs 四对象、GPUDirect RDMA、NCCL ring/tree/NVLS、ALGO/PROTO、PFC/ECN、双机微基准** |
-| **延伸 · VLM 推理服务：视觉 token 的成本与部署** | 第二部分 | **视觉 token 账本、encoder 部署形态、多模态缓存 L1/L2/L3、容量与成本口径** |
-| **延伸 · 模型与引擎联合优化** | 第二部分 | **四个接口、KV 预算谈判、量化/投机联合验收、架构反哺、ADR 工作流** |
-| **实战 · 引擎特性落地：从 patch 到上线** | 第二部分 | **选题、代码定位、接口契约、测试矩阵、性能门禁、PR 评审、灰度与回滚** |
-| 深挖 · 计算通信 Overlap 实现 | 第二部分 | comm/compute 比、双流流水、NCCL comm split、双 batch overlap、三场景 map |
-| 深挖 · 低比特 Kernel 与反量化融合 | 第二部分 | FP8/INT4/FP4 布局、per-group scale、量化误差传播、CUTLASS epilogue 反量化 |
-| 深挖 · MoE GroupGEMM 与专家路由算子 | 第二部分 | permute→grouped GEMM→scatter、分组 GEMM 负载均衡、DeepEP 两种 mode |
-| 深挖 · 图像与视频扩散模型推理 | 第二部分 | DiT 去噪成本账、CFG 2× 推导、VAE 两端开销、步蒸馏收益上界 |
-| 深挖 · 新一代加速器与机架级系统 | 第二部分 | NVFP4/BlockScale、机架级 NVLink 对并行下界改写、PD 分离硬件化 |
-| 深挖 · KV 链式哈希与命中率依赖 | 第一部分 | 块哈希必须链接上一块的因果链、级联失效、存储层 page 级 evict 与链式依赖的冲突 |
-| 深挖 · 半自回归投机解码：DFlash 与 DSpark | 第一部分 | 并行草稿的 suffix decay、DSpark 的顺序修正头 + 置信度调度、与 α/k/c 框架的衔接 |
-| 深挖 · PyTorch 到 ATen 的 dispatch 链路 | 第二部分 | dispatch key 运行时多态、inference_mode 绕过 autograd、TensorIterator 广播、框架开销 vs kernel 开销 |
-| 深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton | 第二部分 | memory-bound 算子的逐级阶梯（读一次写一次）、与 GEMM compute-bound 的相反优化方向、profile 对比 |
-| 深挖 · KV 存储介质分层与 GDS/GDR 直通 | 第三部分 | 分层的「读一次 vs 算一次」因果链、HBF 第四介质、GDS/GDR 在 KV 场景 vs 权重场景的收益差异 |
-| 深挖 · cache edits：从精确前缀匹配到部分匹配 | 第三部分 | 局部改写实现部分匹配命中、收益上界、与链式哈希的冲突、静默错误风险 |
-| 深挖 · KV 存储系统：3FS 与 Mooncake 架构对比 | 第四部分 | 3FS 存算分离 + CRAQ + USRBIO、Mooncake Store 的 SDK 型 KV 池、kvcache 适配 KV 存储 |
-| 深挖 · 性能归因：Roofline、计数器与时间线 | 第二部分 | 算术强度与机器平衡点、NCU 计数器判读、时间线空洞、A/B 置信区间 |
-| 深挖 · 硬件与网络的六道墙 | 第二部分 | 容量/HBM/PCIe/机内互联/网络/NUMA 与功耗六道墙的算账公式与验收命令 |
-| 深挖 · KV 分片与放置：TP/CP/DP 下的副本账 | 第二部分 | KV 头数与 TP 复制系数、PP/CP/DP/EP 各自切哪一维、异构 PD 的 rank 映射 |
-| 深挖 · KV 压缩的 bit 账与误差界 | 第一部分 | 分组量化的实际 bit、SQNR 误差界、低秩与反量化瓶颈 |
-| 深挖 · 架构即缓存策略：KV 账本的代际演化 | 第一部分 | MHA/MQA/GQA/MLA/线性/稀疏的每 token KV 账本与存储前提改写 |
-| 深挖 · 存储层 KV 驱逐：从 Belady 到成本感知 | 第三部分 | Belady 上界、LRU-K/ARC/S3-FIFO、链式哈希子树淘汰与成本感知 |
-| 深挖 · KV 传输路径：prefetch、GDS/GDR 与小页打包 | 第四部分 | 七段延迟、带宽时延积、逐层预取判据、GDS/GDR 路径差异与 incast |
-| 全景 · 推理优化的十个旋钮：预算、耦合与决策顺序 | 第四部分 | TTFT/ITL/并发预算式、十旋钮耦合矩阵、收益次可加与决策顺序 |
-| 总览 · KV Cache 存储系统的八个方向 | 第三部分 | 八个方向的依赖链、三本账、四种典型组合与决策清单 |
+### 5.1 深挖篇（70 篇）
 
-### 5.2 延伸篇（平台必备子系统与新形态负载）
+| 篇目 | 所属 | 文件 | 补齐什么 |
+|---|---|---|---|
+| 深挖 · 注意力机制与位置编码 | 第一部分 | `part1/attention-and-rope-deep-dive` | RoPE 数学推导、attention sink、softmax 数值稳定、GQA 共享、KV 布局 HND/NHD |
+| 深挖 · 推理定量工具箱 | 第一部分 | `part1/inference-math-toolkit` | 显存账本、Roofline 时延下界、并发上限、排队论、goodput 曲线、成本模型（可运行脚本） |
+| 深挖 · PagedAttention 源码走读 | 第一部分 | `part1/paged-attention-source-tour` | vLLM V1 BlockPool / SGLang RadixCache、命中率实验方法论、调优对照表 |
+| 深挖 · 投机解码的数学 | 第一部分 | `part1/spec-decoding-math` | 接受率 α、最优 draft 长度 k\*、与 batch 的交互、实测方法 |
+| 深挖 · 混合线性注意力与状态缓存 | 第一部分 | `part1/hybrid-linear-attention` | Gated DeltaNet / KDA 等线性注意力如何用固定大小递归状态替代 KV Cache，以及混合架构给前缀缓存带来的新问题 |
+| 深挖 · 扩散语言模型（dLLM）推理 | 第一部分 | `part1/diffusion-llm-inference` | 掩码扩散语言模型的生成机制、并行解码的系统代价、加速方法谱系与生产落地的边界条件 |
+| 深挖 · 约束解码（结构化输出） | 第一部分 | `part1/constrained-decoding-deep-dive` | CFG 到 DFA 的形式化、logit mask 开销模型、压缩 FSM 的单步多 token 加速、与采样和批处理的交互 |
+| 深挖 · MLA 与矩阵吸收 | 第一部分 | `part1/mla-deep-dive` | MLA 的潜向量结构、解耦 RoPE、推理时的矩阵吸收（matrix absorption）数学、与 GQA 的计算-显存对比 |
+| 深挖 · KV 压缩与驱逐 | 第一部分 | `part1/kv-compression-and-eviction` | 驱逐（StreamingLLM/H2O/SnapKV）与压缩（KIVI/低秩）的机制对比，以及驱逐与前缀缓存、PD 传输的一致性陷阱 |
+| 深挖 · Tokenizer 与输入处理 | 第一部分 | `part1/tokenizer-deep-dive` | BPE/SentencePiece/Unigram 机制、词表大小的推理代价、chat template 渲染、多语言与特殊 token 的工程影响 |
+| 深挖 · 采样策略家族 | 第一部分 | `part1/sampling-strategies-deep-dive` | temperature/top-k/top-p/min-p/top-a 的分布变换本质、重复惩罚、与缓存命中/投机解码/约束解码的交互与性能代价 |
+| 深挖 · 数值确定性与 Batch Invariance | 第一部分 | `part1/determinism-and-batch-invariance` | 为什么同一 prompt 输出会变：batch 组成、chunked prefill、归约顺序与 kernel 选择带来的非确定性，以及评测与回归的应对 |
+| 深挖 · 注意力家族推理成本模型 | 第一部分 | `part1/attention-family-cost-model` | MHA/GQA/MQA/MLA/SWA/线性注意力的每 token 计算量、KV 字节、并发上限的统一对比与计算脚本 |
+| 深挖 · MoE 架构原理 | 第一部分 | `part1/moe-architecture-deep-dive` | 路由机制、专家粒度设计、共享专家、负载均衡损失与无辅助损失方案、训练-推理一致性的模型侧视角 |
+| 深挖 · 训练系统 vs 推理系统 | 第一部分 | `part1/training-vs-inference` | 两种负载的设计哲学对比：并行策略、精度、容错、调度与资源观的系统性差异，以及混合部署的得失 |
+| 深挖 · 稀疏注意力：NSA 与 DSA | 第一部分 | `part1/sparse-attention-deep-dive` | NSA 三条通路、DSA lightning indexer 公式与 top-k、加速比上限 d_kv/d_i、索引器额外显存、前缀缓存/PD 传输的连带影响 |
+| 深挖 · 模型稀疏化与结构化剪枝 | 第一部分 | `part1/sparsity-pruning-deep-dive` | 2:4 结构化稀疏的硬件加速原理与 2× 上限、SparseGPT/Wanda、稀疏与量化误差叠加 |
+| 深挖 · 蒸馏与小模型推理成本 | 第一部分 | `part1/distillation-deep-dive` | offline/online 蒸馏、logits 蒸馏 loss、蒸馏-量化-投机解码的叠加顺序 |
+| 深挖 · KV 链式哈希与命中率依赖 | 第一部分 | `part1/kv-chain-hash-deep-dive` | 块哈希必须链接上一块的因果链、级联失效、存储层 page 级 evict 与链式依赖的冲突 |
+| 深挖 · 半自回归投机解码：DFlash 与 DSpark | 第一部分 | `part1/half-autoregressive-spec-decoding-deep-dive` | 并行草稿的 suffix decay、DSpark 的顺序修正头 + 置信度调度、与 α/k/c 框架的衔接 |
+| 深挖 · KV 压缩的 bit 账与误差界 | 第一部分 | `part1/kv-compression-math-deep-dive` | 分组量化的实际 bit、SQNR 误差界、低秩与反量化瓶颈 |
+| 深挖 · 架构即缓存策略：KV 账本的代际演化 | 第一部分 | `part1/kv-architecture-ledger-deep-dive` | MHA/MQA/GQA/MLA/线性/稀疏的每 token KV 账本与存储前提改写 |
+| 深挖 · 推理调度器设计 | 第二部分 | `part2/scheduler-deep-dive` | 调度问题形式化、token 预算 tradeoff、优先级与公平性、抢占、CPU 瓶颈识别 |
+| 深挖 · 推理 Kernel 优化 | 第二部分 | `part2/kernel-deep-dive` | GPU 执行模型、FlashAttention 四代的瓶颈账（FA3 异步与 FP8 的 head_dim 限制、FA4 的 SFU 地板与 TMEM/2-CTA、decode 的转折 batch）、CUTLASS、融合算子、GroupGEMM、CUDA graph 坑 |
+| 深挖 · 延迟与带宽的第一性原理账本 | 第二部分 | `part2/latency-bandwidth-first-principles-deep-dive` | 一张延迟阶梯表 + 一张带宽阶梯表 + 一张多代对照表，把 cache、内存、网卡、GPU 的物理量统一成账本，用它推导 KV 存储、算子与工程系统的每一个架构决策 |
+| 深挖 · MoE 推理服务工程 | 第二部分 | `part2/moe-serving-deep-dive` | 显存-负载-通信三难、EP 度与 regime、EPLB 重排、量化策略、失败模式 |
+| 深挖 · 引擎后端与特性兼容矩阵 | 第二部分 | `part2/backend-compatibility` | 后端注册表与选择逻辑、特性×特性/×硬件矩阵、编译等级、进程架构与 CPU 预算、NUMA |
+| 深挖 · GPU 共享原语：MIG、MPS 与 vGPU | 第二部分 | `part2/gpu-sharing-primitives` | 五个隔离层次、MIG 硬件分区与 profile、MPS 上下文共享、软切分的代价、选型决策 |
+| 深挖 · 权重加载与冷启动工程 | 第二部分 | `part2/checkpoint-and-weight-loading` | checkpoint 格式、内存映射与分片加载、并行加载流水线、GPUDirect Storage 与 Model Streamer 直达路径、冷启动分解与优化、测量方法 |
+| 深挖 · 上下文并行（CP）系统工程 | 第二部分 | `part2/context-parallelism` | 环形注意力的通信-计算模型、CP 与 TP 的组合、负载均衡与序列切分策略、何时值得上 CP |
+| 深挖 · Prefill 优化专题 | 第二部分 | `part2/prefill-optimization` | prefill 的两段式时间模型与脊线、chunked prefill 的定量代价与反解、注意力二次项占比、前缀缓存与长 prompt 的 TTFT 下界 |
+| 深挖 · Decode 优化专题 | 第二部分 | `part2/decode-optimization` | decode 的带宽本质、专用 kernel（FlashDecoding/split-KV）、批处理与量化杠杆、ITL 工程与投机解码组合 |
+| 深挖 · CUDA Graph 与编译栈 | 第二部分 | `part2/cuda-graph-and-compilation` | CUDA Graph 的捕获与回放、形状分桶、torch.compile 与 Triton autotune 在推理的收益与坑 |
+| 深挖 · 集合通信算法与拓扑 | 第二部分 | `part2/collective-communication` | all-reduce/all-gather/all-to-all 的算法家族（ring/tree/hierarchical）、NCCL 拓扑感知、EP 通信模式与调参 |
+| 深挖 · 激活显存与 Workspace 管理 | 第二部分 | `part2/activation-memory-management` | prefill 激活峰值的来源、chunk 大小与并发的关系、workspace 预留、OOM 的分层定位与显存账本的完整版 |
+| 深挖 · 部署拓扑图集 | 第二部分 | `part2/deployment-topologies` | 从单机单卡到 EPD/MoE 分解的七种部署形态、适用场景、资源账与取舍 |
+| 深挖 · 多模态 Kernel 与预处理 | 第二部分 | `part2/multimodal-kernels` | ViT 计算特征、patch embedding 与动态分辨率、视觉 token 合并、encoder 批处理与显存管理 |
+| 深挖 · 端侧与边缘推理系统 | 第二部分 | `part2/edge-inference` | 端侧 roofline（两点定标、脊线 178/52、上下文税、功耗第三轴）、统一内存与 -ngl 的真相、容量核算、llama.cpp/MLX/ONNX 路线、端云协同 |
+| 深挖 · 引擎源码地图 | 第二部分 | `part2/engine-source-map` | vLLM 与 SGLang 的代码结构导览：目录职责、核心数据流、读码路线与新人上手路径 |
+| 深挖 · 引擎扩展开发指南 | 第二部分 | `part2/engine-plugin-development` | 自定义模型注册、attention backend 插件、platform 硬件插件与 KV connector 的开发路径、接口契约与测试要求 |
+| 深挖 · 推理引擎测试体系 | 第二部分 | `part2/engine-testing` | 正确性/精度/性能三层测试的设计：数值对齐、形状组合矩阵、回归基准与 CI 集成 |
+| 深挖 · 调试与诊断工具链 | 第二部分 | `part2/debugging-toolchain` | profiling 工具全景（Nsight/py-spy/torch profiler）、内存诊断、通信调试与火焰图读法 |
+| 深挖 · 单卡极致调优清单 | 第二部分 | `part2/single-gpu-tuning` | 在单张 GPU 上榨干性能的完整检查清单：显存预算、批处理、缓存、量化、投机解码与启动优化 |
+| 深挖 · Kernel 编程入门：从 GEMM 到流水线 | 第二部分 | `part2/kernel-programming-deep-dive` | 执行模型、occupancy、bank conflict、naive→tiled→cp.async→TMA 四级阶梯、Nsight 指标与 50%/70% cuBLAS 验收 |
+| 深挖 · CUTLASS / CuTe / Triton 底层 | 第二部分 | `part2/cutlass-cute-triton-deep-dive` | 五层抽象、CuTe Layout 代数、tiled MMA、epilogue、Triton autotune、选型决策与引擎落点 |
+| 深挖 · FlashAttention 实现与调优 | 第二部分 | `part2/flash-attention-implementation-deep-dive` | online softmax、Triton FA2 前向、split-KV decode、paged KV/GQA、数值对齐与 4k/8k 验收线 |
+| 深挖 · 计算图优化与编译栈 | 第二部分 | `part2/graph-compiler-stack-deep-dive` | 图捕获 vs 图优化、四类 pass、TensorRT-LLM build、torch.compile/Inductor、XLA/TVM 定位 |
+| 深挖 · RDMA 与集合通信编程 | 第二部分 | `part2/rdma-collective-programming-deep-dive` | verbs 四对象、GPUDirect RDMA、NCCL ring/tree/NVLS、ALGO/PROTO、PFC/ECN、双机微基准 |
+| 深挖 · 计算通信 Overlap 实现 | 第二部分 | `part2/compute-communication-overlap-deep-dive` | comm/compute 比、双流流水、NCCL comm split、双 batch overlap、三场景 map |
+| 深挖 · 低比特 Kernel 与反量化融合 | 第二部分 | `part2/low-bit-kernel-deep-dive` | FP8/INT4/FP4 布局、per-group scale、量化误差传播、CUTLASS epilogue 反量化 |
+| 深挖 · MoE GroupGEMM 与专家路由算子 | 第二部分 | `part2/moe-grougemm-deep-dive` | permute→grouped GEMM→scatter、分组 GEMM 负载均衡、DeepEP 两种 mode |
+| 深挖 · 图像与视频扩散模型推理 | 第二部分 | `part2/diffusion-serving-deep-dive` | DiT 去噪成本账、CFG 2× 推导、VAE 两端开销、步蒸馏收益上界 |
+| 深挖 · 新一代加速器与机架级系统 | 第二部分 | `part2/next-gen-accelerators-deep-dive` | NVFP4/BlockScale、机架级 NVLink 对并行下界改写、PD 分离硬件化 |
+| 深挖 · P:D 配比求解：从吞吐反解卡数 | 第二部分 | `part2/pd-ratio-solving-deep-dive` | 用实测吞吐而不是 FLOPs 比值求 prefill 池与 decode 池的卡数配比，含可复算脚本、相变边界与验证方法 |
+| 深挖 · PyTorch 到 ATen 的 dispatch 链路 | 第二部分 | `part2/aten-dispatch-deep-dive` | dispatch key 运行时多态、inference_mode 绕过 autograd、TensorIterator 广播、框架开销 vs kernel 开销 |
+| 深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton | 第二部分 | `part2/rmsnorm-kernel-ladder-deep-dive` | memory-bound 算子的逐级阶梯（读一次写一次）、与 GEMM compute-bound 的相反优化方向、profile 对比 |
+| 深挖 · 性能归因：Roofline、计数器与时间线 | 第二部分 | `part2/profiling-attribution-deep-dive` | 算术强度与机器平衡点、NCU 计数器判读、时间线空洞、A/B 置信区间 |
+| 深挖 · 硬件与网络的六道墙 | 第二部分 | `part2/hardware-network-walls-deep-dive` | 容量/HBM/PCIe/机内互联/网络/NUMA 与功耗六道墙的算账公式与验收命令 |
+| 深挖 · KV 分片与放置：TP/CP/DP 下的副本账 | 第二部分 | `part2/kv-sharding-and-placement-deep-dive` | KV 头数与 TP 复制系数、PP/CP/DP/EP 各自切哪一维、异构 PD 的 rank 映射 |
+| 深挖 · 请求生命周期与超时预算 | 第三部分 | `part3/request-lifecycle` | 10 段全链路时序、分段耗时分解、SLO 反推、背压点、trace 埋点规范 |
+| 深挖 · 大规模连接工程 | 第三部分 | `part3/large-scale-connections` | LLM 长连接服务的 C10K/C100K 问题：fd 与端口耗尽、conntrack、LB 建连优化、网关并发模型与背压治理 |
+| 深挖 · 流式生成的服务端实现 | 第三部分 | `part3/streaming-implementation` | SSE 的服务端机制、增量解码与 UTF-8 边界、背压与慢客户端治理、连接生命周期与超时设计 |
+| 深挖 · 推理侧安全：越狱、红队与防护纵深 | 第三部分 | `part3/security-jailbreak-deep-dive` | 把"模型不安全"变成可度量的问题：威胁模型、越狱机制、四层防护、ASR 评测框架、guardrail 的性能税与失效边界 |
+| 深挖 · 混合卡型集群容量模型 | 第三部分 | `part3/mixed-fleet-capacity-deep-dive` | 异构集群的容量不能按卡数相加：用显存、带宽、互联域、软件栈四个约束求各池有效容量，再按 goodput 加权汇总 |
+| 深挖 · 数据中心 TCO：电力、PUE 与折旧 | 第三部分 | `part3/datacenter-tco-deep-dive` | 自建机房的成本结构拆解：CapEx 与 OpEx 的公式、电费算例、PUE 的真实影响、利用率为何比电价更关键 |
+| 深挖 · KV 存储介质分层与 GDS/GDR 直通 | 第三部分 | `part3/kv-storage-media-deep-dive` | 分层的「读一次 vs 算一次」因果链、HBF 第四介质、GDS/GDR 在 KV 场景 vs 权重场景的收益差异 |
+| 深挖 · cache edits：从精确前缀匹配到部分匹配 | 第三部分 | `part3/cache-edits-deep-dive` | 局部改写实现部分匹配命中、收益上界、与链式哈希的冲突、静默错误风险 |
+| 深挖 · 存储层 KV 驱逐：从 Belady 到成本感知 | 第三部分 | `part3/kv-eviction-policy-deep-dive` | Belady 上界、LRU-K/ARC/S3-FIFO、链式哈希子树淘汰与成本感知 |
+| 深挖 · KV 存储系统：3FS 与 Mooncake 架构对比 | 第四部分 | `part4/kv-store-system-deep-dive` | 3FS 存算分离 + CRAQ + USRBIO、Mooncake Store 的 SDK 型 KV 池、kvcache 适配 KV 存储 |
+| 深挖 · KV 传输路径：prefetch、GDS/GDR 与小页打包 | 第四部分 | `part4/kv-transfer-path-deep-dive` | 七段延迟、带宽时延积、逐层预取判据、GDS/GDR 路径差异与 incast |
 
-| 篇目 | 所属 | 补齐什么 |
-|---|---|---|
-| 延伸 · 多模态推理服务 | 第三部分 | EPD 三分离、encoder 全局缓存、视觉 token 账本、encoder 并行与多模态缓存 |
-| 延伸 · 容量规划方法论 | 第三部分 | 流量画像 → 副本数四步推导、分层容量、评审模板 |
-| 延伸 · 故障排查案例库 | 第三部分 | 15 个症状 → 定位命令 → 根因 → 修复 → 预防 |
-| 延伸 · 安全与合规治理 | 第三部分 | 威胁模型、KV 卸载的数据残留、提示注入、审计、Guardrails 推理侧 |
-| **延伸 · 多 LoRA 与适配器服务** | 第三部分 | **adapter 显存账本、multi-LoRA kernel 代价、动态加载安全边界、MoE LoRA 布局陷阱、adapter × 缓存键** |
-| **延伸 · Embedding 与 Rerank 推理服务** | 第三部分 | **pooling 推理特性、bi/cross/late-interaction 三范式、端点与归一化语义、混部与容量** |
-| **延伸 · 网关性能、限流与背压** | 第三部分 | **网关 CPU 瓶颈模型、分词后端、SSE 背压、限流算法谱系、网关级压测** |
-| **延伸 · 计量、计费与多租户账本** | 第三部分 | **成本账 vs 计量账、三价口径、共享前缀归属、幂等去重、账单聚合与三层对账、配额与欠费** |
-| **延伸 · 批处理与异步离线推理** | 第三部分 | **Batch API 语义、凑批与吞吐权衡、独立批池、成本优化清单、分片幂等与断点续跑** |
-| **延伸 · 内容安全与 Guardrails 推理侧工程** | 第三部分 | **三类审核点的推理代价、级联审核的成本延迟模型、流式增量审核、误杀与漏放双评测** |
-| 延伸 · Agentic 与 RL Rollout 推理 | 第四部分 | 会话亲和、上下文管理策略、权重热更新与缓存一致性 |
-| 实战 · 端到端性能调优手册 | 第四部分 | 基线建立 → 瓶颈决策树 → P0–P3 优化矩阵 → A/B Guardrail → ADR |
-| **延伸 · 推理评测与质量闭环** | 第四部分 | **三层评测、golden set 过拟合、judge 校准、A/B 样本量与显著性、回归门禁** |
-| **延伸 · 模型发布、灰度与回滚** | 第四部分 | **版本向量、灰度策略谱系、版本 × 缓存键绑定、四组指标与自动回滚、发布清单** |
+### 5.2 延伸 · 专题 · 实战 · 案例（54 篇）
+
+| 篇目 | 所属 | 文件 | 补齐什么 |
+|---|---|---|---|
+| 延伸 · VLM 推理服务：视觉 token 的成本与部署 | 第二部分 | `part2/vlm-diffusion-serving` | 视觉 token 账本、encoder 部署形态、多模态缓存 L1/L2/L3、容量与成本口径 |
+| 延伸 · 模型与引擎联合优化 | 第二部分 | `part2/model-engine-co-design` | 四个接口、KV 预算谈判、量化/投机联合验收、架构反哺、ADR 工作流 |
+| 实战 · 引擎特性落地：从 patch 到上线 | 第二部分 | `part2/engine-feature-implementation` | 选题、代码定位、接口契约、测试矩阵、性能门禁、PR 评审、灰度与回滚 |
+| 延伸 · 多模态推理服务 | 第三部分 | `part3/multimodal-serving` | EPD 三分离、encoder 全局缓存、视觉 token 账本、encoder 并行与多模态缓存 |
+| 延伸 · 容量规划方法论 | 第三部分 | `part3/capacity-planning` | 流量画像 → 副本数四步推导、分层容量、评审模板 |
+| 延伸 · 故障排查案例库 | 第三部分 | `part3/troubleshooting` | 15 个症状 → 定位命令 → 根因 → 修复 → 预防 |
+| 延伸 · 安全与合规治理 | 第三部分 | `part3/security-governance` | 威胁模型、KV 卸载的数据残留、提示注入、审计、Guardrails 推理侧 |
+| 延伸 · 多 LoRA 与适配器服务 | 第三部分 | `part3/lora-adapter-serving` | adapter 显存账本、multi-LoRA kernel 代价、动态加载安全边界、MoE LoRA 布局陷阱、adapter × 缓存键 |
+| 延伸 · Embedding 与 Rerank 推理服务 | 第三部分 | `part3/embedding-rerank-serving` | pooling 推理特性、bi/cross/late-interaction 三范式、端点与归一化语义、混部与容量 |
+| 延伸 · 网关性能、限流与背压 | 第三部分 | `part3/gateway-traffic-control` | 网关 CPU 瓶颈模型、分词后端、SSE 背压、限流算法谱系、网关级压测 |
+| 延伸 · 计量、计费与多租户账本 | 第三部分 | `part3/metering-billing` | 成本账 vs 计量账、三价口径、共享前缀归属、幂等去重、账单聚合与三层对账、配额与欠费 |
+| 延伸 · 批处理与异步离线推理 | 第三部分 | `part3/batch-offline-serving` | Batch API 语义、凑批与吞吐权衡、独立批池、成本优化清单、分片幂等与断点续跑 |
+| 延伸 · 内容安全与 Guardrails 推理侧工程 | 第三部分 | `part3/guardrails-serving` | 三类审核点的推理代价、级联审核的成本延迟模型、流式增量审核、误杀与漏放双评测 |
+| 延伸 · 多模型路由与级联推理 | 第三部分 | `part3/model-routing-and-cascade` | 模型选择、难度预测、级联升级、成本分档 |
+| 延伸 · 可靠性与容灾设计 | 第三部分 | `part3/reliability-and-failover` | 故障模型分层、PD 分离特有故障、重试幂等、多 AZ 与混沌工程 |
+| 延伸 · 多租户调度公平性算法 | 第三部分 | `part3/multi-tenant-scheduling` | 从 FIFO 到 DRF/加权公平/租户级 SLO 的调度算法谱系、饥饿防护、配额与抢占的交互 |
+| 延伸 · 事故管理与复盘 | 第三部分 | `part3/incident-management` | 事故分级、响应流程、战时/平时分工、postmortem 无责文化、行动项跟踪与 MTTR 优化 |
+| 延伸 · SLO 体系设计 | 第三部分 | `part3/slo-design` | 推理场景的 SLI/SLO/错误预算设计：分层目标、复合 SLO、错误预算策略与发布门禁 |
+| 延伸 · 管理面 API 设计 | 第三部分 | `part3/control-plane-api` | MaaS 平台控制面 API：模型注册、部署声明、扩缩容、配置与配额的 RESTful 设计与幂等语义 |
+| 延伸 · 告警与 On-call 工程 | 第三部分 | `part3/alerting-oncall` | 告警设计原则、症状 vs 原因告警、burn rate 多窗口、抑制与降噪、on-call 轮值与疲劳管理 |
+| 延伸 · Prompt 缓存语义与计费 | 第三部分 | `part3/prompt-cache-semantics` | 主流 API 的 prompt caching 契约：缓存断点、TTL、命中计量字段，以及自建 MaaS 落地时的路由、隔离与账单归属 |
+| 生产级 MaaS 架构（vLLM 参考实现） | 第三部分 | `part3/production-maas-architecture` | 以 vLLM 为核心的生产级 MaaS 完整参考架构：分层组件选型、四大难题（高性能/高可用/低延迟/大规模连接）的工程答案与容量参考 |
+| 延伸 · 可观测性数据工程 | 第三部分 | `part3/observability-data-pipeline` | trace/metrics/logs 三条管道的设计：采集点、基数控制、采样策略、存储选型与成本治理 |
+| 延伸 · 服务网格与推理流量治理 | 第三部分 | `part3/service-mesh-llm` | Envoy/Istio 在 LLM 场景的适配：长连接治理、流式转发、推理感知负载均衡与网关选型 |
+| 延伸 · 多区域部署与全局负载均衡 | 第三部分 | `part3/multi-region` | 多 AZ/多 Region 架构、RTO/RPO 设计、跨区延迟与 KV 不可共享的约束、数据驻留与全局流量策略 |
+| 延伸 · 语义缓存：理论、攻击与工程 | 第三部分 | `part3/semantic-caching` | 语义缓存的形式化模型、在线决策与替换问题、缓存碰撞攻击与防御，以及生产落地的判据 |
+| 延伸 · 语音推理服务：ASR、TTS 与实时双流 | 第三部分 | `part3/speech-serving` | 语音品类的模型地图、与文本推理的四个差异、RTF 与首包延迟的容量账本、部署形态与工程陷阱 |
+| 总览 · KV Cache 存储系统的八个方向 | 第三部分 | `part3/kv-storage-system-overview` | 八个方向的依赖链、三本账、四种典型组合与决策清单 |
+| 延伸 · Agentic 与 RL Rollout 推理 | 第四部分 | `part4/agentic-rl-inference` | 会话亲和、上下文管理策略、权重热更新与缓存一致性 |
+| 实战 · 端到端性能调优手册 | 第四部分 | `part4/performance-playbook` | 基线建立 → 瓶颈决策树 → P0–P3 优化矩阵 → A/B Guardrail → ADR |
+| 延伸 · 推理评测与质量闭环 | 第四部分 | `part4/eval-quality-loop` | 三层评测、golden set 过拟合、judge 校准、A/B 样本量与显著性、回归门禁 |
+| 延伸 · 模型发布、灰度与回滚 | 第四部分 | `part4/model-release-canary` | 版本向量、灰度策略谱系、版本 × 缓存键绑定、四组指标与自动回滚、发布清单 |
+| 实战 · 复现实验手册（8×H100） | 第四部分 | `part4/reproduction-lab` | 可复现基准环境、压测脚本与结果归档流程 |
+| 深读 · 论文精读系列 | 第四部分 | `part4/paper-readings` | PagedAttention / DistServe / Mooncake / MegaScale-Infer / NSA 五篇核心论文的精读笔记：问题、方法、数据与工程启示 |
+| 综合 · 系统设计：从零设计一个 MaaS 平台 | 第四部分 | `part4/maas-system-design` | 以系统设计题的方式综合运用全书：需求澄清、容量与成本估算、架构选型、瓶颈预案与演进路线 |
+| 前沿 · 2026 前沿追踪 | 第四部分 | `part4/trends-2026` | 2026 年推理生态的关键变化：引擎版本与格局、Dynamo/llm-d 生产化、EAGLE-3 与 NVFP4、缓存即计费、端侧崛起 |
+| 中国开源推理生态专题 | 第四部分 | `part4/china-ecosystem` | 昇腾 MindIE/vLLM-Ascend、国产 GPU 软件栈、GPUStack/dInfer/FlexKV 与国产化部署的工程现实 |
+| 端云协同架构 | 第四部分 | `part4/edge-cloud-collaboration` | 端侧与云侧的能力分工：预处理上移、KV 跨设备、级联路由、离线兜底与隐私分层 |
+| 开源贡献指南 | 第四部分 | `part4/opensource-contribution` | 向 vLLM/SGLang/Mooncake 等推理开源项目贡献的完整流程：选题、设计沟通、PR 规范、CI 与评审文化 |
+| 推理工程师能力模型 | 第四部分 | `part4/engineer-competency` | 从初级到首席的五级能力模型：每级的技术栈、责任边界与成长路径，附团队配置建议 |
+| 展望 2027 | 第四部分 | `part4/outlook-2027` | 推理系统的下一个前沿：机架级系统、KV 标准化、自调优系统、agentic 原生架构与推理经济学重构 |
+| 专题 · 自建机房高性能计算架构 | 第四部分 | `part4/datacenter-architecture` | 自建机房的三层物理约束与验证方法：供电制冷、网络拓扑、存储分发，以及单机拓扑确认与异构亲和域划分 |
+| 专题 · GPU 集群资源管理与调度 | 第四部分 | `part4/gpu-resource-management` | K8s 上管理 GPU 的成熟开源方案谱系：从设备插件到 HAMi、Volcano、Kueue 的选型、隔离强度与生产故障 |
+| 实战 · vLLM 单卡与多卡生产部署 | 第四部分 | `part4/vllm-production-deploy` | vLLM 从单卡到多卡的生产部署流程：版本锁定、NCCL 调试、KV 容量账本、量化加载矩阵与优雅停机 |
+| 专题 · 推理可观测平台建设 | 第四部分 | `part4/observability-platform` | 推理四层信号与落地：DCGM GPU 指标、引擎指标、网关分解、业务 goodput，以及 Cardinality 与追踪规范 |
+| 实战 · 性能压测平台与方法 | 第四部分 | `part4/load-testing-platform` | 推理压测的正确方法：开环与闭环、负载真实性、工具选型、goodput 口径与验收报告模板 |
+| 延伸 · 高可用、容灾与多活设计 | 第四部分 | `part4/ha-dr-multiactive` | 自建机房 MaaS 的故障模型分层、K8s 高可用、引擎与缓存层容灾、多活流量设计与混沌验证 |
+| 专题 · AI 网关选型与生产实践 | 第四部分 | `part4/ai-gateway-selection` | 推理网关的职责、开源选型对比、SSE 生产坑、错误透传与限流语义，以及上线清单 |
+| 专题 · LMCache 降本工程与生产红线 | 第四部分 | `part4/lmcache-cost-engineering` | 用 LMCache 做 KV 降本的完整方法：收益模型、部署形态、九条生产红线与正确性验收 |
+| 专题 · 多模型异构部署 | 第四部分 | `part4/multi-model-heterogeneous-deploy` | 一个集群服务多种模型与多种卡：LoRA 多适配器、embedding 独立池、异构卡池划分与版本隔离 |
+| 案例 · vLLM 与 SGLang 生产故障库 | 第四部分 | `part4/community-cases-vllm` | vLLM 与 SGLang 的生产故障索引：启动、显存、缓存正确性、编译、量化、协议、可观测、多机与容灾，共 32 个可检索案例 |
+| 案例 · KV 缓存与传输故障库 | 第四部分 | `part4/community-cases-cache` | LMCache、Mooncake、NIXL、Redis/Valkey 的生产故障索引：静默污染、传输失败、配置红线与连接器标准化现状 |
+| 案例 · 平台组件生产故障库 | 第四部分 | `part4/community-cases-platform` | GPU 调度、推理网关与控制面的生产故障索引：HAMi、Volcano、Kueue、LiteLLM、Envoy、AIBrix 与选型对照表，附网关/调度/缓存三类处置模板 |
+| 全景 · 推理优化的十个旋钮：预算、耦合与决策顺序 | 第四部分 | `part4/inference-optimization-panorama` | TTFT/ITL/并发预算式、十旋钮耦合矩阵、收益次可加与决策顺序 |
 
 ### 5.3 v3 增补的三条主线
 
@@ -1067,7 +1240,145 @@ goodput 81 / SLO 109 / 租户 91 / PD 分离 82 / 量化 105），但有四处�
       页面 210 → 217，全书 40,674 → 42,479 行。
 ```
 
+### 5.20 v7 增补：第一性原理重构（第二十轮）
+
+```text
+动因：用户反馈上一轮「还是不够深入」，要求从第一性原理——cache/网卡/GPU/内存的延迟与吞吐量——
+重新规划，把三个主题（KV 存储系统 / 算子逐级实现 / 系统工程全景）各自做成「特别大的章节」。
+
+核心动作：不推翻现有 217 页，而是「建地基 + 三章贯穿」——
+  1) 新建一个「延迟/带宽/功耗第一性原理账本」地基页，承载延迟阶梯（6 个数量级）+ 带宽阶梯
+    （3 个数量级）+ A100/H100/B200 多代对照表 + roofline 平衡点，作为全书的数字权威来源；
+  2) 三大主题的每一个深挖页，在开头补「从地基账本出发的第一性推导」，让每个架构决策都
+    明确回溯到具体的延迟/带宽数字，而不是各自零散报值。
+
+一、新增 1 个地基页：
+  - part2/latency-bandwidth-first-principles-deep-dive（sidebar 2.07，置于第 7 章加速器架构基础之后）：
+    延迟阶梯表（寄存器 0.3ns → HBM 300ns → PCIe 1μs → SSD 100μs → 网络 150ms）、带宽阶梯表
+    （HBM 3.35TB/s → NVLink 900GB/s → PCIe 64GB/s → SSD 7GB/s）、三组延迟悬崖、A100/H100/B200
+    多代对照表、三个贯穿结论（KV 分层按取回 vs 重算排 / decode 地板由每步读字节定 / 算子优化
+    方向由算术强度定）。全书各深挖页的数字统一回溯到此页。
+
+二、三大主题「第一性原理贯穿」（每页开头补地基账本锚定，不推翻重写）：
+  - KV 存储系统（5 页）：kv-storage-media-deep-dive、kv-store-system-deep-dive、
+    kv-transfer-path-deep-dive、kv-eviction-policy-deep-dive、cache-edits-deep-dive、
+    kv-storage-system-overview —— 各补「悬崖之间选路」「一致性=每次写付 N 次 RTT 的延迟账」
+    「驱逐=预测未来访问概率×重算成本/独占容量」等第一性锚定
+  - 算子逐级实现（2 页）：rmsnorm-kernel-ladder-deep-dive（补 SMEM vs HBM 精确延迟/带宽账）、
+    aten-dispatch-deep-dive（补五层 dispatch 各自的延迟量级表）
+  - 系统工程全景（1 页）：inference-optimization-panorama（补十旋钮→账本映射表 + §3.2 TBO 与
+    model offloading 的第一性账 + 两个前沿旋钮 DFlash/DSpark/TBO/model offloader 归入待验证）
+
+三、数字白名单扩充（harness.config.json numberAllowlist）：
+  - H100 SXM 组：增 4.8 / 8 / 6.56 TB/s（H200/B200/HBM3e）与 312 / 1979 TFLOPS（A100/FP8）
+  - 新增 NVLink 组：900 / 600 / 1800 / 400 / 32 GB/s 与 PCIe/网卡/SSD 的 64 / 50 / 12.5 / 7 GB/s
+
+四、关键澄清：
+  - 机器平衡点 A100 156 → H100 295 FLOP/Byte，算力增速(3.2×)>带宽增速(1.7×)，机器越来越
+    「算得快、搬得慢」，decode 的相对瓶颈逐年恶化——这是多代对照的核心趋势而非单点数字；
+  - 延迟/带宽绝对值随代际漂移，但数量级差（延迟跨 6 个数量级、带宽跨 3 个数量级）稳定，
+    记趋势不记单点。
+
+验证：npm run check exit 0（error 0 / warn 0 / info 0 / known 0）；页面 217 → 218，
+      全书 42,479 → 45,434 行（本轮 +~2,955 行，主要是地基页 + 各页第一性锚定）。
+```
+
 ---
+
+### 5.21 v7 结构对账：structure.md 与 src/pages 对齐（第二十一轮）
+
+```text
+动因：抽查发现本文件与磁盘状态已经漂移，而 npm run check 仍然全绿——
+ARC-008 只对账「第 N 章」章节表，ARC-010 只对账交付篇编号，
+§5.1/§5.2 的篇目清单与 0.x / 9.x / 实验室页没有任何门禁覆盖。
+
+一、对账结果（2026-11-04，以磁盘状态为准）
+  - 章节表：23/23 一致，章号与标题都对得上。
+  - 交付三篇表：Part 5 11 条、服务商篇 10 条、部署工程篇 13 条，与各页 H1 和 sidebar_position 一致。
+  - sidebar：227 条链接与 227 个页面一一对应，项目内脚本 sync-nav 通过。
+  - §5.1/§5.2：原表只列 60 篇，磁盘上实际 124 篇，漏登记 64 篇。
+  - 页数/行数：5.19 记录 217 页、5.20 记录 218 页；磁盘 227 页 / 45,434 行，其中 9 页没有对应的增补记录。
+  - 入口与参考：0.x 与 9.x 两类页面在本文件里从未登记。
+  - 入口与参考：0.x 与 9.x 两类页面在本文件里从未登记。
+
+二、本轮修改（只改本文件，不动正文与门禁）
+  - 顶部加「对账快照」，写明统计口径与维护动作。
+  - 新增 2.0.2「全站页面总账」与 2.0.3「入门页与参考页」。
+  - 重写 5.1 / 5.2：按部分分组、按 sidebar_position 排序、补「文件」列，篇目数与磁盘一致；
+    「深挖 · Prefill / Decode 优化专题」原来合成一行，实际是两个页面，已拆开。
+  - 同步 introduction/structure.mdx（全书地图）：页数改为 227，延伸篇表补 11 页，
+    使读者从导言也能看到迟补的深挖页。
+  - 5.3–5.19 保留为逐轮记录：其中出现的页数、行数都是当时的快照，不作为当前口径。
+
+三、遗留
+  - 篇目清单仍无机器校验。若要纳入，需要新增一条 ARC 规则，
+    并同步 .agents/rules/catalog.json 与 05-validation.md；本轮不做，
+    避免在内容仍在改动时引入新门禁。
+
+验证：npm run check exit 0（error 0 / warn 0 / info 0 / known 0），227 页 / 45,445 行；
+      §5.1/§5.2 的 124 个文件路径与 src/pages 双向核对，缺失 0、多余 0。
+```
+
+### 5.22 v8 主题纵深：三大主题拆成独立卷（第二十二轮）
+
+```text
+动因：朋友给的路线图三张截图，核心诉求是「虽然 AI 很强，但我们要对细节有更多把控」——
+把三大主题从「单页机制级」升级为「多页独立卷」，每卷从第一性原理（延迟/带宽账本）出发推导。
+
+本轮只扩写现有页、不新增页面（新增留待下一轮），6 页实质深化：
+
+一、主题一 · KV 存储系统（4 页）
+  - kv-storage-media-deep-dive（252→377）：补 NVMe-oF 两条路（RDMA 4KB 读约 7μs vs TCP 约 18μs）、
+    PCIe/NUMA 拓扑亲和性、FDP 写放大定量模型（生命周期错配→WAF 5+，200+ stream 降到 1.3）、
+    HBF 封装形态与并行度机制、分层一致性语义（键带版本 + 未命中即重算）。
+  - kv-store-system-deep-dive（199→290）：补 3FS CRAQ 双版本号（committed v / pending u=v+1）、
+    chain version + fencing 故障恢复、FoundationDB 严格可串行化元数据事务、
+    Mooncake Store 分页(16-512 token)/哈希分片/副本=热点控制/驱逐排除 in-flight 块。
+  - kv-transfer-path-deep-dive（198→263）：补 NVMe-oF 第三条传输路径（冷存储大块读）、
+    PFC vs DCQCN 拥塞控制层次（链路层兜底 vs 端到端降速）、TTFT 延迟预算分解。
+  - kv-eviction-policy-deep-dive（233→307）：补策略谱系（CLOCK/2Q/LIRS/LRU-K/LRFU）、
+    准入 vs 淘汰正交、多租户公平（大租户挤小租户）、pin + 租约（传输中的块不驱逐）。
+
+二、主题二 · 算子底层原理（2 页）
+  - aten-dispatch-deep-dive（238→307）：补 dispatch key 完整优先级序（别名>功能>设备>组合）、
+    boxed 开销定量（IValue 堆分配是大头）、torch.compile 把五层压一层（Dynamo→Inductor→CUDA Graph）。
+  - rmsnorm-kernel-ladder-deep-dive（194→220）：补 memory-bound 算子家族统一法则
+    （读一次写一次 / 融合消灭中间张量 / 访存模式决定上限），说明融合是 memory-bound 的终极答案。
+
+三、主题三 · 并行/融合/量化/投机/调度/负载均衡/通信库（本轮收口）
+  - 新增「算子融合」独立卷 operator-fusion-deep-dive（2.45）：从延迟账本出发，
+    三类融合各自的账（逐元素链省 HBM 往返 / norm+GEMM 省读两次 / MatMul+Bias+Act 省写读）、
+    三条硬边界（tiling 兼容 / 数值稳定 / occupancy）、融合有害的决策表（batch=1 decode）。
+  - 新增「负载均衡」独立卷 load-balancing-deep-dive（2.46）：统一请求级与专家级两层，
+    共同账 P99=平均×失衡比 ρ、专家级 ρ_floor 地板、冗余专家兑换率、手段错配教训。
+  - 投机解码收口：spec-decoding-math 补「半自回归新分支」衔接段，指向 DFlash/DSpark 页，
+    明确"逐 token 草稿 vs 并行草稿"的分野，S(k) 框架对两者通用。
+  - 其余（并行/量化/调度/通信库）已有较深页，不重复扩写。
+
+口径说明：本轮「独立卷」落地为「每页实质深化 + 总览页已存在（kv-storage-system-overview /
+inference-optimization-panorama）」，未机械凑 500 行——深度优先于行数，避免为字数注水。
+
+验证：npm run check exit 0（error 0 / warn 0 / info 0 / known 0）、npm run build 成功；
+      页面 227 → 229，全书 45,434 → 46,181 行（+~747 行）。
+
+## §5.23 导航重组：多卡并行与通信子组（第二十四轮，2026-11-04）
+
+**动因**：主题三「并行/量化/调度/通信库」四块中，并行与通信的子页（CP / KV 分片 /
+集合通信 / RDMA 编程 / 计算通信重叠）原本平铺在 part2 顶层或散落在「引擎实现脊柱」子组里，
+缺乏「总览 → 子页」的章节结构。
+
+**动作（纯导航分组，不改内容、不新建页、不动 sidebar_position）**：
+- 新建「多卡并行与通信」子组，挂在第 9 章 multi-gpu-parallelism 之后，
+  归入 5 个深挖子页：context-parallelism、kv-sharding-and-placement、collective-communication、
+  rdma-collective-programming、compute-communication-overlap。
+- 从原位置移除这 5 页（顶层平铺的 3 页 + 「引擎实现脊柱」子组内的 rdma/overlap 2 页）。
+
+**未动的两块（判断后不重组）**：
+- 调度：scheduler-deep-dive 单页深挖，无子页集群，不需重组。
+- 量化：quantization 在 part1（第 6 章）、low-bit-kernel 在 part2，跨 part 无法纯导航归组。
+
+验证：npm run check exit 0、npm run build 成功（5.97s）；5 个链接在 sidebar 各仅出现 1 次。
+```
 
 ## 六、写作计划与里程碑
 

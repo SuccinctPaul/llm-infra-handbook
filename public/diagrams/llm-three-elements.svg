@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="510" viewBox="0 0 900 510">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="900" height="510" fill="#ffffff"/>
+  <text x="30" y="34" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">LLM 三要素：模型、数据、算力</text>
+  <path d="M 450 90 L 190 390 L 710 390 Z" fill="#f8fafc" stroke="#94a3b8" stroke-width="2"/>
+  <rect x="350" y="72" width="200" height="70" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="450.0" y="96.6" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">模型 Model</text>
+  <text x="450.0" y="117.39999999999999" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">N 参数</text>
+  <rect x="100" y="360" width="190" height="70" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="195.0" y="384.6" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">数据 Data</text>
+  <text x="195.0" y="405.40000000000003" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">D tokens</text>
+  <rect x="610" y="360" width="190" height="70" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+  <text x="705.0" y="384.6" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">算力 Compute</text>
+  <text x="705.0" y="405.40000000000003" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">C FLOPs</text>
+  <text x="450" y="265" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">损失 L(N, D, C)</text>
+  <text x="450" y="292" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">缩放律描述三者如何共同决定 loss</text>
+  <text x="300" y="225" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">容量 / 架构</text>
+  <text x="600" y="225" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">C ≈ 6 N D</text>
+  <text x="450" y="425" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">配比 / 质量</text>
+  <text x="30" y="480" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">给定算力 C，N 与 D 有最优配比（Chinchilla 约 20 token/参数）；产品还要叠加推理成本约束。</text>
+
+</svg>

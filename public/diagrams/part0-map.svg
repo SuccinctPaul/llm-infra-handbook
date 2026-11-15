@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="640" viewBox="0 0 1000 640">
+  <rect width="1000" height="600" fill="#ffffff"/>
+  <text x="30" y="36" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">第零部分 · 理论基础层：两条线、十三个章节</text>
+  <text x="40" y="74" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#2563eb" font-weight="700">A · 大模型算法原理（对齐 CME 295）</text>
+  <text x="520" y="74" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#10b981" font-weight="700">B · 计算机系统原理</text>
+  <rect x="40" y="92" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="112" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.1 Transformer 与序列建模</text>
+  <text x="58" y="130" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">token、attention、block、三种结构</text>
+  <rect x="40" y="152" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="172" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.2 大模型架构、三要素与解码</text>
+  <text x="58" y="190" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">模型 / 数据 / 算力、MoE、RoPE、采样</text>
+  <rect x="40" y="212" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="232" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.3 预训练、微调与偏好对齐</text>
+  <text x="58" y="250" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">SFT、LoRA、RLHF/DPO、蒸馏</text>
+  <rect x="40" y="272" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="292" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.4 强化学习与推理模型</text>
+  <text x="58" y="310" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">policy gradient、PPO、GRPO/RLVR</text>
+  <rect x="40" y="332" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="352" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.5 LLM 系统：训练与推理</text>
+  <text x="58" y="370" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">并行、KV、批处理、FlashAttention</text>
+  <rect x="40" y="392" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="412" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.6 智能体与上下文工程</text>
+  <text x="58" y="430" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">tool calling、MCP、memory、harness</text>
+  <rect x="40" y="452" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="472" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.7 评测、基准与 LLM-as-a-Judge</text>
+  <text x="58" y="490" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">指标、偏差、agent eval、benchmarks</text>
+  <rect x="40" y="512" width="430" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="58" y="532" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.8 扩散语言模型</text>
+  <text x="58" y="550" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">连续 / 离散 / 掩码扩散</text>
+  <rect x="520" y="92" width="430" height="70" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="538" y="112" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.9 计算单元与性能模型</text>
+  <text x="538" y="130" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">CPU/GPU/NPU、SIMT、Roofline、Amdahl</text>
+  <rect x="520" y="178" width="430" height="70" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="538" y="198" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.10 内存层次与虚拟内存</text>
+  <text x="538" y="216" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">cache、HBM、TLB、NUMA、KV 账本</text>
+  <rect x="520" y="264" width="430" height="70" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="538" y="284" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.11 网络通信与集合通信</text>
+  <text x="538" y="302" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">BDP、RDMA、NVLink、ring/tree、尾延迟</text>
+  <rect x="520" y="350" width="430" height="70" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="538" y="370" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.12 存储、I/O 与数据路径</text>
+  <text x="538" y="388" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">IOPS、页缓存、零拷贝、GDS</text>
+  <rect x="520" y="436" width="430" height="70" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="538" y="456" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="600">0.13 性能方法论</text>
+  <text x="538" y="474" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">Little&#x27;s Law、M/M/1、基准、容量</text>
+  <line x1="492" y1="90" x2="492" y2="518" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="40" y="600" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">A 线先读 0.1–0.3 建立算法直觉；0.5 把算法接到系统。B 线先读 0.9–0.11，再看 0.12–0.13。</text>
+  <text x="40" y="624" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">两条线在 0.5 与 0.9 处汇合，向下进入第一部分（推理成本）与第二部分（引擎实现）。</text>
+
+</svg>

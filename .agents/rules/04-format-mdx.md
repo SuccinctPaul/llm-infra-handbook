@@ -71,8 +71,9 @@ sidebar_position: 1.3
 | 站内页面带锚点 | `[/part3/troubleshooting#案例-11](/part3/troubleshooting#案例-11)` | 锚点取目标标题 slug |
 | 页内锚点 | `[见第 3 节](#第-3-节)` | 同页用 `#` 开头 |
 | 外部 | `[vLLM](https://github.com/vllm-project/vllm)` | 只用 http/https |
-| 图片 | `![alt](/public/x.png)` | alt 必写 |
+| 图片 | `![alt](../../../diagrams/x.svg)` | alt 必写；静态图放 `public/diagrams/`，正文用相对路径，构建后解析为 `/diagrams/x.svg` |
 
+- 图片不要写 `/diagrams/x.svg` 或 `/public/x.svg`：MDX-006 会拦绝对路径；用相对路径让浏览器在运行时解析。
 - **路由 = 路径去掉 `.mdx`**；`src/pages/part1/index.mdx` 的路由是 `/part1`。
 - 死链 → NAV-001；锚点失效 → NAV-002。
 - 标题改名会让锚点失效：**改标题必须同步改引用**。

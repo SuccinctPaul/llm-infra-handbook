@@ -26,6 +26,19 @@ Kernel              逐元素循环，常由 TensorIterator 生成并 launch
 2. 为什么小算子高频调用时，"框架开销"会超过 kernel 本身；
 3. 推理引擎为什么要自己注册算子、自己写 kernel，而不是直接调 ATen。
 
+**本页的第一性起点**：这五层各自落在[延迟与带宽账本](/part2/latency-bandwidth-first-principles-deep-dive)的不同量级上，它们的"代价差"才是"要不要往下扒"的答案：
+
+```text
+层                  延迟量级         本质
+Python 绑定         ~1 μs（解释器调度） 固定开销，与小张量无关
+Dispatcher 查表     ~10–100 ns         指针跳转 + 位运算，可忽略
+boxed 打包/拆包     ~100 ns–1 μs       IValue 装箱 + schema 查表
+kernel launch       ~1–5 μs            CPU 下发 → GPU 异步执行
+kernel 本身         与张量大小成正比     compute 或 memory 账
+```
+
+关键结论：**当 kernel 本身只要几 μs 时（decode 每步处理一个 token 的逐元素算子正是这种），前面几层的固定开销会与 kernel 同量级甚至更大**。这就是"decode 阶段每步 launch 多少个 kernel"为何是第一等问题的原因——它不是在优化 kernel，是在[账本](/part2/latency-bandwidth-first-principles-deep-dive)里消灭"固定延迟"那一项。下面每一层，都是在回答"这一层的固定开销能不能省、怎么省"。
+
 ## 2. Dispatch 的最小模型：key 集合 + 注册表
 
 PyTorch 的后端不是一个枚举，而是一组 **dispatch key**。一个 Tensor 携带一个 key 集合，Dispatcher 按优先级从高到低查注册表，命中第一个有实现的 key。
@@ -46,6 +59,51 @@ Tensor 的 key 集合示例：{AutogradCUDA, CUDA}
 | 别名/视图 | `InplaceOrView`、`ADInplaceOrView` | 处理原地修改与视图的版本计数 |
 
 **优先级不是随意的**：功能键（autograd、inference）必须高于设备键，否则"关掉梯度"就无从谈起；别名键要高于一切，否则原地修改会绕过版本检查。读源码时看到 `DispatchKeySet` 的位运算，本质上就是在维护这个优先级。
+
+### 2.1 完整优先级序：为什么"顺序"本身就是机制
+
+dispatch key 不是平铺的集合，而是一条**有序的优先级链**。理解这条链，才能解释很多"看起来反直觉"的行为：
+
+```text
+（高优先级 → 低优先级，示意序，具体以官方文档为准）
+Alias / InplaceOrView      ← 原地修改、视图的版本计数，必须最先拦截
+Autograd / ADInplaceOrView ← 梯度记录
+Python / FuncTorch 等       ← 函数式变换、Python 层钩子
+ZeroTensor / Conjugate / Negative  ← 特殊张量的轻量包装
+BackendSelect              ← 按 backend 分流（CPU/CUDA/... 的总入口）
+CUDA / CPU / MPS / ...     ← 真正的设备实现
+CompositeImplicit / CompositeExplicit  ← 组合算子的兜底
+```
+
+三个推论：
+
+1. **为什么"关掉 autograd"要靠 `inference_mode` 而不是删 key**：Autograd 在设备键之上，只要它存在，每次调用都先过它。`inference_mode` 是把整个 `{Autograd, ADInplaceOrView}` 从 key 集合里摘掉，从而缩短查表路径——不是"跳过判断"，是"直接不查"。
+
+2. **为什么组合算子（Composite）在最低优先级**：`silu` 可以用 `x * sigmoid(x)` 组合实现，注册在 Composite 键上，任何设备都能用。但一旦某设备注册了专用实现（在设备键上），专用实现优先于组合实现。这就是"能用组合实现快速铺开，再用专用实现逐个加速"的机制基础。
+
+3. **为什么引擎要"绕过"而不是"删除"这层**：引擎自定义算子注册在 `CUDA` 设备键上，但**不注册** Autograd 键——因为推理不需要梯度。于是这些算子在 `inference_mode` 下走最短路径，但一旦误入 autograd 上下文（比如模型被 `.eval()` 之外的地方意外调用），就会命中"无实现"报错。这是"绕过"的代价：通用性被显式放弃。
+
+## 2.5 框架开销的定量：boxing 到底花在哪
+
+前面说"boxed 打包/拆包 ~100 ns–1 μs"，这个量级值得拆开看。一次 boxed 调用（`Dispatcher::callBoxed`）的固定成本由几部分组成：
+
+```text
+1. 参数打包：C++ Tensor → IValue（每个参数一次堆分配 + 引用计数）
+2. schema 查表：按 op 名字哈希 → 找到参数列表与返回类型
+3. 拆包：IValue → 强类型参数（类型检查 + 解引用）
+4. 分派：按 DispatchKeySet 命中实现函数指针
+```
+
+关键在**第 1 步的堆分配**：小 Tensor 高频调用时，每次调用都 malloc 一个 IValue 容器，这是固定开销的最大头。unboxed 路径（`at::_ops::silu::call`）在编译期就知道参数类型，直接传强类型引用，省掉打包/查 schema/拆包三件事。
+
+```text
+量级对照（同一台机器、同一版本，示意）：
+  unboxed 调用        ~10–50 ns
+  boxed 调用          ~100–500 ns
+  kernel launch       ~1–5 μs
+```
+
+**所以真正决定"要不要往下扒"的，不是 boxed 的绝对值，而是它相对 kernel 的大小**。decode 阶段逐元素算子的 kernel 只有 1–2 μs，boxed 的 100–500 ns 占比就接近 10–50%，值得省；prefill 阶段 GEMM 的 kernel 是 ms 级，boxed 的几百 ns 占比万分之一，根本不值得为此改代码。
 
 ## 3. 算子是怎么注册进去的
 
@@ -149,6 +207,29 @@ boxed  ：Dispatcher::callBoxed(op, stack) 参数压进 IValue 栈，通用但�
 
 `inference_mode` 更快，不是因为它换了一个更快的 kernel，而是因为**到 kernel 之前的路径更短**：少了 autograd 包装、少了版本计数、少了部分元数据分配。它也有边界：在 `inference_mode` 下创建的张量是"推理张量"，一旦流出该作用域再参与训练计算会报错。引擎通常在整个前向与采样链路内保持该模式，并在需要持久化的边界显式克隆。
 
+## 6.5 torch.compile：把五层压成一层
+
+前面的所有优化都在"缩短每一层"，`torch.compile` 走的是另一条路：**在 Python 层把整段代码捕获成一个图，再一次性生成融合的 kernel**，从而把"五层固定开销"压缩成"一次 launch"。
+
+```text
+Dynamo（捕获）     → 把 Python 字节码追踪成 FX 图，
+                      dispatch 调用变成图节点，不再逐次走 Dispatcher
+Inductor（生成）   → 把 FX 图里的算子融合、生成 Triton/C++ kernel
+CUDA Graph（回放） → 把整个图打包成一次 launch，进一步摊掉 CPU 下发
+```
+
+它改变的是三件事：
+
+| 维度 | 逐层 dispatch | torch.compile 后 |
+|---|---|---|
+| dispatch 查表 | 每个算子各查一次 | 图构建期查一次，运行期不再查 |
+| 中间张量 | 每个算子的输出都写回显存 | 相邻算子融合，中间结果留寄存器/SMEM |
+| launch 次数 | 每算子一次 | 融合后大幅减少，甚至一次 |
+
+**边界**：torch.compile 不是"免费加速"。动态形状、数据依赖分支、`.item()` 同步点都会导致**图断裂**（graph break），回退到逐层 dispatch。所以它最适合"形状固定、无分支"的推理前向，而这正是 CUDA Graph 已经在做的——**torch.compile 与 CUDA Graph 是互补的**：前者在算子级做融合与代码生成，后者在 launch 级做回放，两者叠加才是引擎热路径的完整形态。
+
+**与本页主线的衔接**：理解了"五层各有固定开销"，才能理解 torch.compile 的价值——它不是在优化任何一层，而是**把"逐层走过五层"这件事本身消掉了**。对 decode 这种"每步只算一个 token、kernel 极小"的场景，这正是从"固定开销主导"翻到"计算主导"的杠杆。
+
 ## 7. 用 profiler 把"框架开销"与"kernel 开销"分开
 
 ```python
@@ -210,10 +291,11 @@ PY
 ## 小结
 
 - 一次算子调用隔五层；dispatch 用 key 集合做运行时多态，是"同一算子跨后端"的机制基础。
+- key 的优先级序本身就是机制：功能键在设备键之上（inference_mode 摘掉 autograd）、组合算子垫底（专用实现优先）、别名键最先拦截。
+- boxed 路径的固定开销大头是 IValue 堆分配；是否值得省，取决于它相对 kernel 的大小——decode 的 μs 级 kernel 值得，prefill 的 ms 级 GEMM 不值得。
 - schema 与实现分离、按 key 挂载，使 Meta 推导、图捕获、自定义后端能共用同一个算子契约。
-- boxed 路径是通用逃生通道，代价是打包/拆包；小 Tensor 高频调用时这部分开销会主导。
 - TensorIterator 统一了广播与循环，布局重排的代价常被误记到 kernel 头上。
-- `inference_mode` 省的是"到 kernel 之前的路"，不是 kernel 本身；它有明确的张量生命周期边界。
+- `inference_mode` 省的是"到 kernel 之前的路"，不是 kernel 本身；torch.compile 走另一条路——把五层压成一层，用图捕获 + 融合 + CUDA Graph 消掉逐层 dispatch 本身。
 - 引擎自定义算子的动机是融合、布局绑定与可捕获性，代价是通用性与验证成本。
 
 ## 参考资料

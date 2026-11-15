@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="370" viewBox="0 0 1000 370">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="370" fill="#ffffff"/>
+  <text x="30" y="34" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">LLM 的生命周期：每个阶段改什么、用什么数据</text>
+  <rect x="30" y="70" width="160" height="112" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="110.0" y="107.8" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">预训练</text>
+  <text x="110.0" y="126.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">万亿 token 级</text>
+  <text x="110.0" y="144.2" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">下一 token 预测</text>
+  <line x1="190" y1="126" x2="210" y2="126" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <rect x="210" y="70" width="160" height="112" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="290.0" y="107.8" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">SFT</text>
+  <text x="290.0" y="126.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">指令-回答对</text>
+  <text x="290.0" y="144.2" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">条件生成</text>
+  <line x1="370" y1="126" x2="390" y2="126" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <rect x="390" y="70" width="160" height="112" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+  <text x="470.0" y="107.8" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">偏好对齐</text>
+  <text x="470.0" y="126.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">成对偏好</text>
+  <text x="470.0" y="144.2" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">RLHF / DPO</text>
+  <line x1="550" y1="126" x2="570" y2="126" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <rect x="570" y="70" width="160" height="112" rx="10" fill="#fdf2f8" stroke="#db2777" stroke-width="2"/>
+  <text x="650.0" y="107.8" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">推理强化</text>
+  <text x="650.0" y="126.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">可验证奖励</text>
+  <text x="650.0" y="144.2" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">GRPO / RLVR</text>
+  <line x1="730" y1="126" x2="750" y2="126" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <rect x="750" y="70" width="160" height="112" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
+  <text x="830.0" y="107.8" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">部署与评测</text>
+  <text x="830.0" y="126.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">SLO / 质量</text>
+  <text x="830.0" y="144.2" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">回归与灰度</text>
+  <text x="30" y="350" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">每一阶段的数据形态不同：无标注文本 → 指令对 → 偏好对 → 可验证题目 → 线上流量。</text>
+  <rect x="250" y="270" width="220" height="60" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="2"/>
+  <text x="360.0" y="290.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">蒸馏 / OPD</text>
+  <text x="360.0" y="309.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">把能力迁到小模型</text>
+  <line x1="590" y1="182" x2="470" y2="270" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <rect x="540" y="270" width="220" height="60" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="650.0" y="290.9" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">推理成本</text>
+  <text x="650.0" y="309.09999999999997" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">模型越小、上下文越短越省</text>
+  <line x1="470" y1="300" x2="540" y2="300" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+
+</svg>

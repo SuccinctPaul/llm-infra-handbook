@@ -21,6 +21,7 @@
 src/pages/
 ├── index.mdx              首页
 ├── introduction/          导言 · 全书地图 · 写作结构
+├── part0/                 第零部分 理论基础层：LLM 算法原理 + 计算机系统（0.1–0.13）
 ├── part1/                 第一部分 地基层：推理与 LLM 基础原理
 ├── part2/                 第二部分 引擎层：把模型在硬件上跑快
 ├── part3/                 第三部分 平台层：把引擎变成可运营的 MaaS
@@ -32,7 +33,9 @@ src/pages/
 ├── appendix/              附录 A–H：术语表、参考资料、开源清单、基准、学习路径、代码映射、FAQ、速查卡片
 └── reference/             参考：API 索引、指标、连接器、配置词典、规格速查
 
-structure.md               全书结构总纲（五部分 + 服务商篇 + 部署工程篇 + 附录 A–H），与实现同步
+public/diagrams/         理论层的 SVG 图（attention、Transformer、三要素、生命周期与总览）
+
+structure.md               全书结构总纲（理论基础层 + 五部分 + 服务商篇 + 部署工程篇 + 附录 A–H），与实现同步
 ```
 
 页面命名：
@@ -40,8 +43,11 @@ structure.md               全书结构总纲（五部分 + 服务商篇 + 部�
 | 类型 | 命名 | 例子 |
 |---|---|---|
 | 章 | `partN/kebab-case.mdx` | `part1/modern-architectures.mdx` |
+| 理论章 | `part0/0.N` 语义 | `part0/transformer-and-sequence-modeling.mdx`（title `0.1 …`） |
 | 深挖页 | `partN/*-deep-dive.mdx` | `part1/attention-and-rope-deep-dive.mdx` |
 | 部分导言 | `partN/index.mdx` | `part3/index.mdx` |
+
+第零部分的 H1 是 `0.N 标题`，不是 `第 N 章`；它不参与 ARC-008 的 1–23 章对账，但必须登记 sidebar 与 `structure.md` §2.0.0。`0.10` 起的 `sidebar_position` 用引号保持两位小数。
 
 ## 2 · 命令
 

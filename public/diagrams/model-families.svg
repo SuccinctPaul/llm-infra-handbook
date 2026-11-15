@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="540" viewBox="0 0 1000 540">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="540" fill="#ffffff"/>
+  <text x="30" y="34" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">三种 Transformer 结构：可见范围决定训练目标与推理方式</text>
+  <text x="30" y="78" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Encoder-only（BERT）</text>
+  <rect x="30" y="96" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="105.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">token 序列</text>
+  <rect x="230" y="88" width="210" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="335.0" y="115.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">双向自注意力</text>
+  <text x="335.0" y="134.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Encoder × N</text>
+  <rect x="490" y="96" width="170" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="575.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">[CLS] /  token 表示</text>
+  <rect x="710" y="96" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="780.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">分类 / 检索头</text>
+  <line x1="180" y1="125" x2="230" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="440" y1="125" x2="490" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="660" y1="125" x2="710" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="230" y="184" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">可见：左右两侧；一次前向出全部表示</text>
+  <text x="30" y="238" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Decoder-only（GPT / Llama）</text>
+  <rect x="30" y="256" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="105.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">token 前缀</text>
+  <rect x="230" y="248" width="210" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="335.0" y="275.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">因果自注意力</text>
+  <text x="335.0" y="294.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Decoder × N</text>
+  <rect x="490" y="256" width="170" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="575.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">下一个 token 分布</text>
+  <rect x="710" y="256" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="780.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">采样 / 输出</text>
+  <line x1="180" y1="285" x2="230" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="440" y1="285" x2="490" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="660" y1="285" x2="710" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="230" y="344" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">可见：只看左侧；逐 token 生成，需要 KV Cache</text>
+  <text x="30" y="398" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Encoder-Decoder（T5 / Whisper）</text>
+  <rect x="30" y="416" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="100.0" y="445.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">源序列</text>
+  <rect x="200" y="408" width="150" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="275.0" y="435.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Encoder</text>
+  <text x="275.0" y="454.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">双向</text>
+  <rect x="390" y="408" width="150" height="74" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+  <text x="465.0" y="430" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">Cross-Attn</text>
+  <text x="465.0" y="446" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#0f172a">decoder Q</text>
+  <text x="465.0" y="462" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#0f172a">encoder K/V</text>
+  <rect x="580" y="408" width="150" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="655.0" y="435.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Decoder</text>
+  <text x="655.0" y="454.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">因果 + cross</text>
+  <rect x="770" y="416" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="845.0" y="445.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">目标序列</text>
+  <line x1="170" y1="445" x2="200" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="350" y1="445" x2="390" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="540" y1="445" x2="580" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <line x1="730" y1="445" x2="770" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="200" y="510" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">编码一次，解码多次；编码器双向，解码器因果</text>
+
+</svg>

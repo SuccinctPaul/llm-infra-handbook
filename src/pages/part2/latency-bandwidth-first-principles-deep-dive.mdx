@@ -1,0 +1,227 @@
+---
+title: 深挖 · 延迟与带宽的第一性原理账本
+description: 一张延迟阶梯表 + 一张带宽阶梯表 + 一张多代对照表，把 cache、内存、网卡、GPU 的物理量统一成账本，用它推导 KV 存储、算子与工程系统的每一个架构决策。
+sidebar_position: 2.07
+---
+
+# 深挖：延迟与带宽的第一性原理账本
+
+> 朋友路线图的最后一句话是"补网络与硬件：RDMA Queue Pair、PCIe 带宽瓶颈、NUMA、功耗墙"。本书把它往前推一层：**推理系统的所有决策——KV 放哪、算子怎么切、并行怎么选、要不要上投机解码——最终都收敛到"在某个延迟/带宽约束下，把数据放在离计算最近的地方、把搬运藏在计算后面"。** 本页先把这些物理量统一成一张账本，后续每一篇深挖都从这里引用数字，而不是各自零散报一个值。
+
+**口径**：本页的绝对数字以 H100 SXM 一代为锚点（数据最成熟），A100 与 B200 作对照。所有数字是"量级账本"，不是性能承诺；绝对值随代际漂移，但**数量级差（延迟跨 6 个数量级、带宽跨 3 个数量级）与相对顺序稳定**。引用时请连同"哪一代、哪个方向、峰值还是有效值"一起引。
+
+## 1. 问题定义：为什么推理是"搬运问题"而不是"计算问题"
+
+现代加速器的算力增长（每代约 2×）长期快于带宽增长（每代约 1.3–1.5×）。结果是：**芯片越来越"擅长算、不擅长搬"**。推理的两阶段恰好落在两个极端：
+
+```text
+decode：每生成一个 token，要把全部权重从 HBM 读一遍
+        算术强度 ≈ 2 FLOP/Byte（远低于机器平衡点）
+        → 瓶颈是"搬"（memory-bound）
+
+prefill：一个序列一次前向，权重读一次、计算随 token 数增长
+        算术强度可达数百 FLOP/Byte
+        → 瓶颈是"算"（compute-bound）
+```
+
+所以"AI 很强，但我们要对细节有把控"，第一件事就是**把"搬"和"算"分别能用什么数字约束，记成一张表**。本页做三件事：延迟阶梯、带宽阶梯、多代对照，然后演示怎么用这三张表推导出真实的架构决策。
+
+## 2. 延迟阶梯：一次数据搬运要等多久
+
+延迟是"单次访问的固定代价"，单位从纳秒到毫秒，跨 6 个数量级。关键不在绝对值，而在**相邻两级的倍率差**——它决定了"数据放错一层"的代价：
+
+| 层级 | 典型延迟 | 相当于上一级的 | 在推理里对应什么 |
+|---|---|---|---|
+| 寄存器 | 0.3 ns | — | kernel 内寄存器驻留的临时量 |
+| L1 / 共享内存（SMEM） | 1 ns | 3× | FlashAttention 分块、tile 内数据 |
+| L2 cache | 4 ns | 4× | 跨 SM 共享、reuse 距离内的权重 |
+| HBM（显存） | 300 ns | 75× | **权重 + KV Cache 的家** |
+| 主机 DRAM | 100 ns | （同级、比 HBM 略快） | KV 卸载、host-staged 拷贝 |
+| NVLink | 500 ns | 2× HBM | 机内 GPU-GPU 通信 |
+| PCIe Gen5 | 1 μs | 2× | GPU↔CPU、GPU↔网卡 |
+| RDMA（同机房） | 1–5 μs | 1–5× | 跨机 KV 传输、集合通信 |
+| NVMe SSD | 100 μs | 20–100× | L2 存储、冷 KV、权重冷加载 |
+| 网络 RTT（跨机房） | 50–150 ms | 1000× | 多区域、跨地域 KV 池 |
+
+**读这张表的正确方式**：不是记绝对值，而是记三组"悬崖"。
+
+### 2.1 三个延迟悬崖
+
+```text
+悬崖一：HBM(300ns) → PCIe(1μs)，约 3–4×
+        含义：把数据从显存搬到主机，或经主机中转，立刻多一个数量级的固定开销。
+
+悬崖二：PCIe(1μs) → NVMe SSD(100μs)，约 100×
+        含义：跨介质访问（显存 → SSD）是"跳崖"，所以分层必须按"访问频率"放，
+        而不是按"容量"放。
+
+悬崖三：同机房 RDMA(1–5μs) → 跨地域(50–150ms)，约 10000×
+        含义：KV 池、权重分发、缓存一致性的"能跨多远"，由这一悬崖硬性划定。
+```
+
+**推论**：KV 存储系统、PD 分离、跨实例缓存这些架构，本质上都在"悬崖之间选路"——把最热的 KV 留在 HBM（悬崖一之上），把次热的放主机 DRAM/SSD（悬崖二之间），把冷前缀放远端池（悬崖三之间），并接受每一级的延迟代价。
+
+## 3. 带宽阶梯：一次能搬多快
+
+延迟是"固定代价"，带宽是"吞吐上限"。单次搬小数据看延迟，持续搬大数据看带宽。带宽同样跨 3 个数量级：
+
+| 层级 | 典型带宽（H100 一代，单向） | 在推理里喂饱什么 |
+|---|---|---|
+| HBM3 | 3.35 TB/s | decode 读权重、prefill 读写 KV |
+| NVLink 4.0 | 900 GB/s（双向聚合） | TP all-reduce、EP all-to-all |
+| PCIe Gen5 x16 | 64 GB/s | 权重冷加载、KV 上下卡、GDS |
+| 主机 DRAM（DDR5） | 50 GB/s | KV 卸载、host-staged |
+| InfiniBand NDR 400G | 50 GB/s（每网卡每向） | 跨机 KV 传输、多机并行 |
+| 100 GbE / RoCE | 12.5 GB/s | 跨机 KV、PD 传输 |
+| NVMe SSD（Gen4） | 7 GB/s | 冷 KV、权重冷加载、checkpoint |
+
+**关键差异：HBM 到 PCIe 是 50× 的带宽落差**。这就是"为什么 KV 要在 HBM 里"的根本原因——decode 每步都要读 KV，若 KV 落到主机内存，每步的搬运带宽从 3.35 TB/s 掉到 50 GB/s，单步时延直接放大 60 倍以上。
+
+### 3.1 延迟与带宽共同决定"划算的搬运粒度"
+
+```text
+固定延迟 L，带宽 B，搬运 S 字节的时间 t(S) = L + S / B
+
+S 很小 → L 主导（发一个 4 KB 块也要等满一个 RTT）
+S 很大 → S/B 主导（延迟被摊薄）
+```
+
+代入 RDMA（L ≈ 2 μs，B ≈ 50 GB/s）：
+
+```text
+t(4 KB)   = 2 μs + 0.08 μs ≈ 2.08 μs   → 延迟主导，效率 4%
+t(1 MB)   = 2 μs + 20 μs  ≈ 22 μs      → 带宽主导，效率 91%
+```
+
+**这就是"KV 小页要打包"的第一性理由**：4 KB 的 KV 页在 RDMA 上传输效率只有 4%，打包到 1 MB 效率回到 91%。所有"prefetch、GDS/GDR、小页打包"的优化，本质都在**把搬运粒度推到"带宽主导"的区间**。
+
+## 4. 多代对照：数量级差稳定，绝对值漂移
+
+三张表放在一起，锚定 H100，看 A100/B200 的趋势。**要记的不是每一格的数字，而是"带宽/算力的比值在恶化"这个趋势**。
+
+| 量 | A100 80GB | H100 SXM 80GB（锚点） | B200（Blackwell） |
+|---|---|---|---|
+| HBM 带宽 | ~2.0 TB/s | 3.35 TB/s | 8 TB/s |
+| HBM 容量 | 80 GB | 80 GB | 192 GB |
+| 稠密 BF16 算力 | 312 TFLOPS | 989 TFLOPS | ~2.2 PFLOPS |
+| 机器平衡点（BF16） | ~156 FLOP/Byte | ~295 FLOP/Byte | ~275 FLOP/Byte |
+| 机内互联 | NVLink 3.0（600 GB/s） | NVLink 4.0（900 GB/s） | NVLink 5.0（1.8 TB/s） |
+| 功耗 | 400 W | 700 W | ~1000 W |
+
+**读趋势**：
+
+1. **算力增速 > 带宽增速**：A100→H100，算力 3.2×（312→989），带宽仅 1.7×（2.0→3.35）。平衡点从 156 涨到 295 FLOP/Byte——**机器越来越偏向"算得快、搬得慢"**，decode 这类低算术强度负载的相对瓶颈逐年恶化。
+2. **带宽与容量不同步**：H100 容量 80 GB、带宽 3.35 TB/s，B200 容量 192 GB（2.4×）、带宽 8 TB/s（2.4×），恰好同步；但 A100→H100 带宽涨 1.7× 而容量不变——**同一代里"读一遍全卡数据的时间"（容量/带宽）会波动**，这直接影响 KV 常驻策略。
+3. **机内互联翻倍**：NVLink 900→1800 GB/s，让"TP 留在 NVLink 域内"的收益更大，也把"跨机 TP 的通信惩罚"进一步放大。
+
+**为什么要多代对照而不是只记 H100**：因为架构决策的**边界会随代际移动**。例如"KV 卸载到主机内存是否划算"取决于 HBM 带宽与 PCIe 带宽的比值——这个比值在 A100/H100/B200 三代都在 50× 附近，所以结论稳定；但"SSD 能否当热 KV"取决于 SSD 带宽追上 HBM 的进度，HBF（高带宽闪存）出现后这个边界会移动。**记趋势，不记单点，才不会被下一代硬件推翻。**
+
+## 5. 用账本推导：三个贯穿全书的结论
+
+这一节是本页的核心——演示"延迟/带宽账本"如何直接导出三大主题的架构决策。
+
+### 5.1 结论一：KV 分层按"取回一次 vs 重算一次"排，不按容量排
+
+```text
+重算一个 token 的时间   t_recompute = 2 × 参数量 / 有效算力
+从第 k 层取回的时间     t_fetch(k) = 每 token KV 字节 / 第 k 层有效带宽
+划算判据：t_fetch(k) < t_recompute，即 第 k 层带宽 > 每 token KV × 重算速率
+```
+
+以 70B GQA（320 KiB/token）代入，重算速率 ≈ 989e12 / (2 × 70e9) ≈ 7065 token/s：
+
+```text
+交叉点带宽 = 320 KiB × 7065 token/s ≈ 2.2 GB/s
+```
+
+结论：**70B 模型下，连 7 GB/s 的 SSD 都"够用"**——因为模型大、重算慢、每 token KV 省，交叉点带宽低到 SSD 都能覆盖。换成 8B（128 KiB/token），重算速率 ≈ 989e12 / (2 × 8e9) ≈ 61812 token/s，交叉点 ≈ 7.9 GB/s——SSD 勉强够、25GbE 不够。**这就是"大模型+长上下文最该上跨实例缓存，小模型回退重算反而更快"的算术来源**（详见[存储介质分层](/part3/kv-storage-media-deep-dive)）。
+
+### 5.2 结论二：decode 的 ITL 下限由"每步读多少字节"决定
+
+```text
+decode 单步下限 ≈ (权重字节 + 本步 KV 读取字节) / 有效 HBM 带宽
+70B FP16：140 GB / 3.35 TB/s ≈ 42 ms 的理论地板，打七折约 60 ms
+```
+
+关键：**这个地板与算力无关**。把 H100 换成算力翻倍但带宽不变的卡，decode 吞吐不变。这解释了为什么"decode 优化"的每一个手段——权重量化（减字节）、GQA/MLA（减 KV 字节）、增大 batch（摊薄权重读取）——**全都是"减字节"或"摊薄"，没有一个在"加算力"**（详见[decode 优化](/part2/decode-optimization)）。
+
+### 5.3 结论三：算子优化的上限由算术强度决定
+
+```text
+机器平衡点 I* = 峰值算力 / 峰值带宽 ≈ 295 FLOP/Byte（H100 BF16）
+算子算术强度 I = FLOP / Byte
+
+RMSNorm：读 N 字节、算 O(N) FLOP，I ≈ 1–2 → 远低于 I*，memory-bound
+GEMM：    读 O(N²) 字节、算 O(N³) FLOP，I 随分块尺寸增长 → 可逼近 I*，compute-bound
+```
+
+**这就是"RMSNorm 逐级优化"和"GEMM 逐级优化"方向相反的第一性原因**：RMSNorm 是 memory-bound，优化目标是把数据尽量留在 SMEM/寄存器、减少 HBM 往返；GEMM 是 compute-bound，优化目标是提高算术强度、打满 Tensor Core。同一条"逐级实现 + profile"的路径，落到两个算子上是两套相反的优化逻辑（详见[RMSNorm 逐级实现](/part2/rmsnorm-kernel-ladder-deep-dive)与[GEMM 到流水线](/part2/kernel-programming-deep-dive)）。
+
+## 6. 账本的使用方法：先定性，再定量
+
+这套账本的用法不是"背数字"，而是三步：
+
+```text
+第一步（定性）：判断负载是 memory-bound 还是 compute-bound
+    → 看算术强度 I 与平衡点 I* 的大小关系
+
+第二步（定位）：判断数据当前在延迟/带宽阶梯的哪一级
+    → 每级有"固定延迟"与"吞吐"两个数，先看瓶颈落在哪个
+
+第三步（定量）：算搬运时间 = 固定延迟 + 字节/带宽
+    → 判断"藏得住吗"（能否 overlap）还是"必须搬"（搬多久）
+```
+
+**一个贯穿全书的判据**：任何"搬运"如果能被计算 overlap，它的延迟代价就只算"额外带宽占用"；如果 overlap 不掉，它的延迟代价就是实打实的端到端时延。这就是"逐层流水线、prefetch、双缓冲、CUDA Graph"这些手段的统一动机——**把搬运藏到计算后面**。
+
+## 7. 边界与失效条件
+
+| 情形 | 为什么结论不再成立 | 先查什么 |
+|---|---|---|
+| 用标称峰值做容量规划 | 有效带宽常只有峰值五到九成 | 实测折扣系数 |
+| 负载是 MoE | 权重读取按激活专家算，非全量 | 激活参数量与路由分布 |
+| 网络走 TCP 非 RDMA | 时延与 CPU 开销数量级上升 | 协议与消息大小 |
+| 短压测外推到生产 | 功耗/温度墙使持续频率更低 | 十分钟以上长压测 |
+| 只看单卡规格 | 拓扑决定实际带宽 | `nvidia-smi topo -m` |
+| 多代数字混用 | 绝对值漂移，比值也可能变 | 锚定一代、其余作对照 |
+| 小消息按带宽估时延 | 小消息由固定延迟主导 | 用 L + S/B 而非 S/B |
+
+## 8. 验证手段
+
+```bash
+# 1) 本机拓扑：谁跟谁是 NVLink、PCIe、还是跨 NUMA
+nvidia-smi topo -m
+numactl -H
+
+# 2) 机内各层带宽实测（需 nvbandwidth / bandwidthTest）
+nvbandwidth -t device_to_device
+nvbandwidth -t device_to_host
+
+# 3) 跨机 RDMA 扫消息大小，找"延迟主导→带宽主导"的拐点
+for s in 4096 65536 1048576 8388608; do
+  ib_write_bw -d mlx5_0 -s $s -F --report_gbits | tail -1
+done
+
+# 4) 本机延迟阶梯的粗略自测（cache 访问延迟，需 perf / lmbench）
+#    L1/L2/L3/DRAM 的延迟比应大致为 1:4:10:100（量级）
+```
+
+**应该看到什么**：`topo -m` 里同机 GPU 之间应为 `NV#`、跨机为 `SYS`；`device_to_host` 应接近 PCIe 有效带宽（Gen5 约 64 GB/s 的七到九成）；RDMA 扫描中，消息越大带宽越接近线速，4 KB 小消息的效率应显著低于 1 MB——这正是本页"小页要打包"结论的现场证据。
+
+## 小结
+
+- 延迟阶梯跨 6 个数量级（0.3 ns → 150 ms），带宽阶梯跨 3 个数量级（3.35 TB/s → 7 GB/s）；推理系统的所有决策都在"悬崖之间选路"。
+- 三组延迟悬崖（HBM→PCIe、PCIe→SSD、同机房→跨地域）划定了 KV 分层、缓存一致性、权重分发的物理边界。
+- 搬运时间 = 固定延迟 + 字节/带宽；小消息由延迟主导，大消息由带宽主导——这决定了"打包"与"prefetch"的动机。
+- 多代对照的核心是记趋势：算力增速 > 带宽增速，机器越来越"算得快、搬得慢"，decode 的相对瓶颈逐年恶化。
+- 三个贯穿结论：KV 分层按"取回 vs 重算"排、decode 地板由"每步读字节"定、算子优化方向由"算术强度"定。
+- 本页是全书的地基账本；后续 KV 存储、算子、工程系统三篇的每个数字都应从这里引用，保持口径一致。
+
+## 参考资料
+
+- [Latency Numbers Every Programmer Should Know（经典量级账本）](https://colin-scott.github.io/personal_website/research/interactive_latency.html)
+- [Roofline: An Insightful Visual Performance Model（Williams et al., CACM 2009）](https://dl.acm.org/doi/10.1145/1498765.1498785)
+- [NVIDIA H100 Tensor Core GPU 规格](https://www.nvidia.com/en-us/data-center/h100/)｜[NVIDIA Blackwell 架构](https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/)
+- [NVIDIA NVLink 与 NVSwitch](https://www.nvidia.com/en-us/data-center/nvlink/)｜[PCI-SIG PCIe 5.0 规范](https://pcisig.com/specifications)
+- [RDMA perftest](https://github.com/linux-rdma/perftest)｜[NVIDIA nvbandwidth](https://github.com/NVIDIA/nvbandwidth)
+- [深挖 · 硬件与网络的六道墙](/part2/hardware-network-walls-deep-dive)｜[深挖 · 性能归因：Roofline、计数器与时间线](/part2/profiling-attribution-deep-dive)｜[第 7 章 · 加速器架构基础](/part2/accelerators)

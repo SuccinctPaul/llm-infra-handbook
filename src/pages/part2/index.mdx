@@ -12,6 +12,8 @@ sidebar_position: 2.0
 
 引擎层的叙事是三级跳：**单机内核（第 7–8 章）→ 多卡协同（第 9 章）→ 跨硬件异构（第 10–11 章）**。前两部分建立"一个模型在一种硬件上跑快"的能力，后两部分回答云端推理的真实问题：模型大到单机放不下、流量特征要求不同阶段用不同硬件、集群里本来就有多种卡。
 
+**先修**：第零部分 0.9–0.13 的 Roofline、内存层次、网络与性能方法。这一部分会把它们落到 kernel、集合通信与 PD 分离的实现上；公式不熟时先回[0.9](/part0/compute-units-and-performance)与[0.13](/part0/performance-methodology)。
+
 ## 读者对象
 
 需要把模型在真实硬件上跑快的系统工程师。
@@ -21,6 +23,7 @@ sidebar_position: 2.0
 | 章节 | 链接 |
 |---|---|
 | 7. 加速器架构基础 | [/part2/accelerators](/part2/accelerators) |
+| 深挖 · 延迟与带宽的第一性原理账本 | [/part2/latency-bandwidth-first-principles-deep-dive](/part2/latency-bandwidth-first-principles-deep-dive) |
 | 8. 推理引擎架构解剖 | [/part2/engine-internals](/part2/engine-internals) |
 | 9. 多卡协同：并行策略与通信 | [/part2/multi-gpu-parallelism](/part2/multi-gpu-parallelism) |
 | 10. PD 分离与 KVCache 中心化架构 | [/part2/pd-disaggregation](/part2/pd-disaggregation) |
@@ -64,6 +67,8 @@ sidebar_position: 2.0
 | 深挖 · Kernel 编程入门：从 GEMM 到流水线 | [/part2/kernel-programming-deep-dive](/part2/kernel-programming-deep-dive) |
 | 深挖 · PyTorch 到 ATen 的 dispatch 链路 | [/part2/aten-dispatch-deep-dive](/part2/aten-dispatch-deep-dive) |
 | 深挖 · 简单算子逐级实现：RMSNorm 的 C++→CUDA→Triton | [/part2/rmsnorm-kernel-ladder-deep-dive](/part2/rmsnorm-kernel-ladder-deep-dive) |
+| 深挖 · 算子融合：从延迟账本到融合边界 | [/part2/operator-fusion-deep-dive](/part2/operator-fusion-deep-dive) |
+| 深挖 · 负载均衡：从尾延迟账本到两层均衡 | [/part2/load-balancing-deep-dive](/part2/load-balancing-deep-dive) |
 | 深挖 · CUTLASS / CuTe / Triton 底层 | [/part2/cutlass-cute-triton-deep-dive](/part2/cutlass-cute-triton-deep-dive) |
 | 深挖 · FlashAttention 实现与调优 | [/part2/flash-attention-implementation-deep-dive](/part2/flash-attention-implementation-deep-dive) |
 | 深挖 · 计算图优化与编译栈 | [/part2/graph-compiler-stack-deep-dive](/part2/graph-compiler-stack-deep-dive) |

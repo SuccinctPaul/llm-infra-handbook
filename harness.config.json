@@ -284,7 +284,10 @@
       "allowed": [
         "3.35 TB/s",
         "3.35TB/s",
-        "2.68 TB/s"
+        "2.68 TB/s",
+        "4.8 TB/s",
+        "8 TB/s",
+        "6.56 TB/s"
       ]
     },
     {
@@ -293,7 +296,9 @@
       "allowed": [
         "989 TFLOPS",
         "989 TF/s",
-        "495 TFLOPS"
+        "495 TFLOPS",
+        "312 TFLOPS",
+        "1979 TFLOPS"
       ]
     },
     {
@@ -302,7 +307,24 @@
       "allowed": [
         "989 TFLOPS",
         "989 TF/s",
-        "495 TFLOPS"
+        "495 TFLOPS",
+        "312 TFLOPS",
+        "1979 TFLOPS"
+      ]
+    },
+    {
+      "name": "NVLink",
+      "pattern": "[0-9.]+\\s?GB/s",
+      "allowed": [
+        "900 GB/s",
+        "600 GB/s",
+        "1800 GB/s",
+        "400 GB/s",
+        "64 GB/s",
+        "50 GB/s",
+        "32 GB/s",
+        "12.5 GB/s",
+        "7 GB/s"
       ]
     },
     {
