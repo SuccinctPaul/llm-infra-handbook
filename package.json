@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
   "description": "云端大模型推理手册：从模型原理到 MaaS 平台",
   "scripts": {
     "dev": "vocs dev",
