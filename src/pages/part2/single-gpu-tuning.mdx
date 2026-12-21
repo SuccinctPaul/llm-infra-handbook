@@ -43,17 +43,43 @@ sidebar_position: 2.25
 ## 4. 第 2 步：批处理与预算
 
 ```bash
-# budget 是服务端 flag：客户端改不了它，每组都要重启服务端再压
-for budget in 2048 4096 8192 16384; do
-  pkill -f "vllm serve"; sleep 5
-  vllm serve <m> --max-num-batched-tokens $budget --max-num-seqs <C> &
-  until curl -sf localhost:8000/health >/dev/null; do sleep 2; done
+# 概念模板：budget 是服务端 flag，客户端改不了它；每组需重启同一实例再压。
+# 不要用 pkill：它可能误杀同机其它租户/服务。用独立 PID、运行目录和 trap 清理。
+set -euo pipefail
+MODEL="${MODEL:?set MODEL, e.g. Qwen/Qwen2.5-7B-Instruct}"
+MAX_SEQS="${MAX_SEQS:?set MAX_SEQS}"
+PORT="${PORT:-8000}"
+RUN_DIR="${RUN_DIR:-$(mktemp -d)}"
+SERVER_PID=""
+cleanup() {
+  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    kill "${SERVER_PID}" || true
+    wait "${SERVER_PID}" || true
+  fi
+}
+trap cleanup EXIT INT TERM
 
-  vllm bench serve --model <m> --max-concurrency <C> \
+for budget in 2048 4096 8192 16384; do
+  cleanup
+  SERVER_PID=""
+  vllm serve "$MODEL" --port "$PORT" \
+    --max-num-batched-tokens "$budget" --max-num-seqs "$MAX_SEQS" \
+    >"$RUN_DIR/server-$budget.log" 2>&1 &
+  SERVER_PID=$!
+  deadline=$((SECONDS + 180))
+  until curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "server failed to become healthy; see $RUN_DIR/server-$budget.log" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+
+  vllm bench serve --model "$MODEL" --port "$PORT" --max-concurrency "$MAX_SEQS" \
     --dataset-name sharegpt --num-prompts 500 \
-    --save-result --result-filename budget-$budget.json
+    --save-result --result-filename "$RUN_DIR/budget-$budget.json"
 done
-# 记录：每组的 TTFT P99 / ITL P90 / goodput → 取 goodput 最大者
+# 记录：每组的 TTFT P99 / ITL P90 / goodput → 取 goodput 最大者；版本和结果目录一并归档。
 ```
 
 > 两个会直接报错或给出假结果的坑：① `--max-num-batched-tokens` / `--max-num-seqs` 属于 `vllm serve`，`vllm bench serve` 是 HTTP 压测客户端，传服务端 flag 会 argparse 失败；② 实际并发取客户端 `--max-concurrency` 与服务端 `--max-num-seqs` 的**较小者**，只调一个会撞到平台期，看起来像"加并发没用"。两组 flag 的名称与默认值以官方文档为准（vLLM 版本间有变动）。

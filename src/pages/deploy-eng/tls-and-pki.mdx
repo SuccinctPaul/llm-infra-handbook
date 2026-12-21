@@ -44,46 +44,41 @@ sidebar_position: 7.4
 ## cert-manager：自动化签发与轮换
 
 ```yaml
-# 企业内部 CA Issuer（客户提供 CA 证书与密钥，或对接其 Vault PKI）
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata: {name: enterprise-ca, namespace: inference}
-spec:
-  ca:
-    secretName: enterprise-ca-key-pair      # 客户 CA 的密钥对（按客户流程导入）
----
+# 概念示例：不要把客户 CA 私钥直接复制进应用命名空间。
+# 生产优先使用 cert-manager 的 Vault/ACME/外部 Issuer；Issuer、Secret
+# 和字段名必须按客户 PKI、cert-manager 版本与安全审批准入冻结。
 apiVersion: cert-manager.io/v1
 kind: Certificate
-metadata: {name: llm-gateway-tls}
+metadata:
+  name: llm-gateway-tls
+  namespace: inference
 spec:
   secretName: llm-gateway-tls
-  dnsNames: ["llm.internal", "*.llm.internal"]
-  duration: 2160h        # 90 天，强制轮换频率
-  renewBefore: 720h      # 提前 30 天续期
-  issuerRef: {name: enterprise-ca, kind: Issuer}
+  dnsNames: ["<service-fqdn>"]
+  issuerRef:
+    name: <approved-issuer>
+    kind: <Issuer-or-ClusterIssuer>
 ```
 
-Ingress/gateway 挂 `secretName: llm-gateway-tls` 即可。**轮换监控**（没有它，证书过期就是一次 P1）：
+如果客户要求使用内部 CA，CA 私钥应留在客户批准的 HSM/Vault/签发系统中；只有短生命周期的叶证书和必要的中间链进入目标命名空间，并通过 External Secrets 或等效受控流程同步。**不要把 `ca.key`、根 CA 私钥或可直接签发的密钥对写入本页或普通 Secret 示例。** `duration`、`renewBefore`、Issuer 类型和 SAN 由客户 PKI 政策与目标 cert-manager 版本冻结。
 
-```yaml
-# PrometheusRule：证书 14 天内过期告警
-- alert: CertificateExpiringSoon
-  expr: certmanager_certificate_expiry_timestamp - time() < 14 * 86400
-  labels: {severity: page}
-```
+**轮换监控**：指标名、标签和告警规则随 cert-manager 与 exporter 版本变化。先用目标版本 `/metrics` 确认实际指标，再写 PrometheusRule；不要复制未验证的指标名。验收至少包括：续期前告警、Secret 内容变化、网关重新加载/滚动策略、旧证书失效和回滚路径。
 
 ### 现场验收：三条命令 + 应该看到什么
 
 ```bash
-# 1) 证书链是否完整（最常见故障：缺中间证书，浏览器 OK 而 Java 客户端报错）
-openssl s_client -connect llm.internal:443 -servername llm.internal -showcerts </dev/null
-# 应该看到：Verify return code: 0 (ok)；链上 2–3 张证书（服务器 + 中间 + 根），
-#           且 -showcerts 输出的证书数与链深度一致。缺一张就是"部分客户端报错"的根因。
+# 1) 证书链是否完整（把客户批准的信任链文件作为输入；不要把根证书
+#    当作服务端必须发送的证书，服务器通常发送叶证书和中间证书）
+openssl s_client -connect <service-fqdn>:443 -servername <service-fqdn> \
+  -CAfile <approved-client-ca-bundle.pem> -showcerts -verify_return_error </dev/null
+# 应该看到：Verify return code: 0 (ok)。输出链的数量和顺序以客户PKI策略为准，
+# 通常应包含叶证书及所需中间证书；若失败，先保存完整输出并检查SAN、issuer、过期时间和中间链。
 
 # 2) SAN 是否覆盖客户端实际使用的名字
-echo | openssl s_client -connect llm.internal:443 -servername llm.internal 2>/dev/null \
+echo | openssl s_client -connect <service-fqdn>:443 -servername <service-fqdn> 2>/dev/null \
   | openssl x509 -noout -ext subjectAltName
-# 应该看到：DNS:llm.internal, DNS:*.llm.internal（按申请单逐条核对，少一个名字就是一次客诉）
+# 应该看到：证书 SAN 覆盖客户端实际使用的 FQDN；按客户申请单逐条核对。
+# 若无输出或主机名不匹配，保存证书和申请单，先修正签发/SAN，不要关闭客户端校验。
 
 # 3) cert-manager 是否真的续期成功（不是"应该会"）
 kubectl get certificate -n inference llm-gateway-tls -o jsonpath='{.status.renewalTime}{"\n"}'
@@ -107,11 +102,11 @@ kubectl describe certificate -n inference llm-gateway-tls | tail -5
 
 ### ③ 引擎/网关 → Redis
 
-Redis 6+ 支持 TLS：`--tls-port 6379 --tls-cert-file ... --tls-key-file ...`。KV 数据加密通常不是必须（缓存语义），但客户数据分级为机密时要做——DPA 里对应的条款（6.7）。
+Redis/Valkey 的 TLS 启用方式、证书字段和端口语义随版本、部署方式（原生/容器/Operator）变化。不要把 `--tls-key-file` 等参数直接复制到生产；先按目标版本官方文档和客户 PKI 方案生成配置，私钥通过受控 Secret/HSM 注入，并用最小权限 ACL、NetworkPolicy 和受控客户端 CA 验证。KV 是否必须加密取决于数据分类、链路边界和客户 DPA/安全政策；记录选择依据与回滚路径。
 
 ### ④ 监控抓取
 
-`prometheus.yml` 配 `tls_config` + `ca_file`；Grafana 数据源同理。内网信任域完整时可关闭验证降复杂度——写进 ADR 说明理由。
+Prometheus/Grafana 的 TLS scrape 配置应按目标组件、exporter 和版本文档冻结；`ca_file`、客户端证书、ServerName 和是否 mTLS 都是环境字段，不能用“关闭验证”作为通用降复杂度方案。若客户明确批准跳过验证，必须记录范围、风险、到期时间和替代控制，并在验收中验证证书轮换与失败告警。
 
 ## 客户端信任：企业根证书分发
 

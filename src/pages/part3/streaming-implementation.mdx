@@ -18,24 +18,41 @@ HTTP/1.1 200 + Content-Type: text/event-stream
 ```
 
 ```python
-# 服务端流式骨架（FastAPI 风格，概念）
+# 概念伪码（不是可直接运行的 FastAPI 实现）：
+# chunk_to_dict/sse_json 需要由目标 SDK/网关适配；不要把 model_dump_json
+# 当成所有引擎都存在的接口。
 async def stream_response(request):
     async def gen():
+        usage_sent = False
         async for chunk in engine.generate_stream(request):
-            yield f"data: {chunk.model_dump_json()}\n\n"
-            if chunk.finish_reason:
-                yield f"data: {chunk.model_dump_json(include={'usage'})}\n\n"
+            payload = chunk_to_dict(chunk)
+            finish_reason = payload.get("choices", [{}])[0].get("finish_reason")
+            if finish_reason is not None:
+                # finish chunk 只发送一次，不能重复发送完整 chunk。
+                yield f"data: {sse_json(payload)}\n\n"
+                usage = payload.get("usage")
+                if request.include_usage and usage is not None:
+                    yield f"data: {sse_json({'id': payload.get('id'), 'choices': [], 'usage': usage})}\n\n"
+                    usage_sent = True
+            else:
+                yield f"data: {sse_json(payload)}\n\n"
+        # 若引擎没有提供 usage，网关应按契约生成或明确标记缺失，不能猜算。
         yield "data: [DONE]\n\n"
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache",
-                                      "X-Accel-Buffering": "no"})   # 禁用代理缓冲
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 ```
+
+> 这是**概念伪码**：`chunk_to_dict`、`sse_json`、`request.include_usage` 和 `StreamingResponse` 必须绑定目标框架/引擎版本后才能运行。生产实现应为 finish、usage、`[DONE]` 分别写 conformance test。
 
 关键细节：
 
-- `X-Accel-Buffering: no`——**必须设置**，否则 Nginx 类代理会缓冲整个响应，流式变"伪流式"；
-- 每个 chunk 立即 flush（框架默认行为需确认）；
-- 连接层用 HTTP/1.1 或 HTTP/2（流式场景 HTTP/1.1 的队头阻塞影响有限）。
+- `X-Accel-Buffering: no` 只对支持该响应头的代理生效，不能替代代理配置；
+- 每个 chunk 是否立即 flush 取决于框架和代理，必须用 TTFB/事件间隔实测；
+- 连接层用 HTTP/1.1 或 HTTP/2 时，分别验证代理缓冲、流复用和取消传播。
 
 ## 2. 增量解码与 UTF-8 边界
 
@@ -46,19 +63,23 @@ async def stream_response(request):
 ```
 
 ```python
-# 概念实现
+import codecs
+
+# 概念实现：使用标准库增量解码器，不丢弃不完整或非法字节。
 class IncrementalDecoder:
     def __init__(self):
-        self.buffer = b""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+
     def feed(self, token_bytes: bytes) -> str:
-        self.buffer += token_bytes
-        # 只解码到"最后一个完整字符边界"之前
-        text = self.buffer.decode("utf-8", errors="ignore")
-        # 计算被完整解码的字节数，剩余留在 buffer
-        consumed = len(text.encode("utf-8"))
-        self.buffer = self.buffer[consumed:]
-        return text
+        # 不要用 errors="ignore"：它会静默丢掉半个中文/emoji 字节序列。
+        return self._decoder.decode(token_bytes, final=False)
+
+    def flush(self) -> str:
+        # 请求结束时必须 flush；不完整 UTF-8 应显式报错，而不是伪造文本。
+        return self._decoder.decode(b"", final=True)
 ```
+
+> 这是概念实现；生产代码还要定义 `UnicodeDecodeError` 的错误事件、取消请求和重置 decoder 的生命周期。验收至少覆盖 emoji/中文被拆成多个 token、非法字节、正常 flush 三种路径。
 
 乱码与重复输出的线上 bug，十有八九出在这里。
 

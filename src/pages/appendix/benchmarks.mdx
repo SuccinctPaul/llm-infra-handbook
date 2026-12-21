@@ -128,7 +128,7 @@ decode 阶段 batch=1 时，每个 token 要把全部权重读一遍，I 极低�
 | Qwen3-Next 官方博客 | 32k 以上上下文，prefill 与 decode 吞吐相对 Qwen3-32B 均超 10× | 官方发布，相对基线为同厂模型 |
 | Mercury 报告（arXiv:2506.17298） | Coder Mini 1109 tokens/s、Small 737 tokens/s | H100，第三方评测（Artificial Analysis） |
 | LLaDA2.1 报告（arXiv:2602.08676） | HumanEval+ 892 tokens/s、BigCodeBench 801、LiveCodeBench 663 | 官方报告，单模型单任务 |
-| dLLM 加速方法 | ES-dLLM 1.79×/1.68×；FlashDLM 4.42×/6.32×；Window-Diffusion 平均约 5×；CAI-DLLM 最高 18.2× | **各自相对基线不同，不可相加或横向比较** |
+| dLLM 加速方法 | ES-dLLM 1.79×/1.68×；FlashDLM 4.42×/6.32×；Window-Diffusion 平均约 5×；CAI-DLLM 最高 18.2× | **各自相对基线不同，不可相加或横向比较；引用前必须回到对应论文的模型、硬件、步数和质量门禁** |
 | dasc 论文（arXiv:2608.30386） | KDA 状态检查点压缩 2.63×；固定显存预算下 TTFT −42.6%、输入吞吐 +68.4% | 固定状态检查点显存预算，非等效提升 |
 | NVIDIA Rubin 官方 | 288 GB HBM4 / 22 TB/s / 50 PFLOPS NVFP4（稀疏）；DGX Rubin NVL8 约 24 kW | 厂商公布峰值规格 |
 | Cerebras CS-4 官方 | 750 PFLOPS / 129.6 PB/s 显存带宽 / 7.2 Tbps I/O / I/O 延迟 2 μs | 厂商公布峰值规格 |
@@ -144,18 +144,22 @@ decode 阶段 batch=1 时，每个 token 要把全部权重读一遍，I 极低�
 nvidia-smi --query-gpu=name,memory.total,clocks.max.memory --format=csv
 
 # 2) 生成贴近生产的负载：ISL/OSL 分布与峰值 QPS 都要按真实流量画像
+# 使用 sharegpt；自定义 ISL/OSL 分布时替换 dataset 参数
+# 样本量 5000；请求率 20 与生产峰值对齐，不要用 inf 打满
+MODEL="${MODEL:?请先设置 MODEL，例如 Qwen/Qwen2.5-7B-Instruct}"
 vllm bench serve \
-  --model <model> \
-  --dataset-name sharegpt \      # 或自定义 ISL/OSL 分布
-  --num-prompts 5000 \           # 样本量足够进 P99
-  --request-rate 20              # 与生产峰值对齐，不要用 inf 打满
+  --model "$MODEL" \
+  --dataset-name sharegpt \
+  --num-prompts 5000 \
+  --request-rate 20
 
 # 3) 采指标：请求级日志 + Prometheus，两条都要（互补）
-# 4) 算 goodput：SLO 达标请求数 / 窗口时长，而不是总 token 数
+# 4) 分开算两种 goodput：request-goodput = 达标请求数 / 窗口时长；
+#    token-goodput = 达标请求的输出 token / 窗口时长。两者不能混写。
 # 5) 重复 3 次取中位数，记录方差；方差超过 5% 先查环境噪声
 ```
 
-应看到：一次完整跑批产出"环境记录 + 原始请求级 CSV + goodput 与 P99 汇总"三件套；同一配置连跑 3 次，中位数之间的差异落在噪声带内。
+应看到：一次完整跑批产出"环境记录 + 原始请求级 CSV + request-goodput、token-goodput 与 P99 汇总"四件套；同一配置连跑 3 次，中位数之间的差异落在噪声带内。
 
 若不符合：P99 抖动大 → 先查是否有其他进程占用 GPU 与 CPU 亲和性；吞吐与预期差一个数量级 → 查 `--request-rate` 是否被当成并发数、以及 max-num-seqs 是否被压到个位数。
 
@@ -164,7 +168,7 @@ vllm bench serve \
 | 固定环境 | 镜像 digest 与引擎版本写入记录，无"latest" |
 | warmup | 前 3 轮不计入统计 |
 | 压测 | 错误率 0，请求级 CSV 行数等于 num-prompts |
-| 复算 | goodput 分母与窗口时长自洽，与令牌总数反算一致 |
+| 复算 | request-goodput 与 token-goodput 分子、分母各自明确，均使用同一测量窗口 |
 
 ## 6. 回归门禁
 

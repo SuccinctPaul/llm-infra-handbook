@@ -8,7 +8,7 @@ sidebar_position: 2.45
 
 > [Kernel 优化](/part2/kernel-deep-dive)讲了"单个 kernel 怎么快"，[图编译器栈](/part2/graph-compiler-stack-deep-dive)把融合列为"图优化四类 pass 之一"，[简单算子阶梯](/part2/rmsnorm-kernel-ladder-deep-dive)在结尾埋了一句"融合是 memory-bound 算子的终极答案"。本页把这句话展开：**融合到底省的是哪一段延迟？省多少是可算的？在什么条件下融合反而更慢？**
 
-先给一个反直觉的起点：**融合不能减少 FLOP，也不能减少必须从 HBM 读写的字节总量**（权重和激活该读还得读、该写还得写）。它省的只有两样东西——**kernel launch 的固定延迟**，和**中间结果在 HBM 上的一次写+一次读**。因此融合的收益天然是"常数级"而非"数量级"，能否吃到这口收益，取决于**算子的算术强度**（arithmetic intensity）。
+先给一个反直觉的起点：融合通常不改变数学 FLOP；但它**可能减少中间张量的 HBM 写读，也可能因重计算、寄存器溢出或布局转换增加流量**。收益不能只从算子数量推断，必须同时测 kernel launch、dram bytes、occupancy 和端到端 SLO。本文把“省中间往返”作为常见路径，而不是所有融合实现的保证。
 
 ## 1. 先立账本：一次 kernel 调用付了几段延迟
 
@@ -40,7 +40,7 @@ x → GELU → Dropout(推理时=identity) → 加残差
 
 不融合：每个算子单独 launch，中间结果 `x_gelu` 写回 HBM、再读出来。一个 `batch×hidden` 张量的写+读 = `2 × batch × hidden × 2 字节`。融合成单 kernel 后，`x_gelu` 只活在寄存器/共享内存里，HBM 上只写最终结果一次。
 
-**收益量级**：把"读 1 次 + 写 N 次"变成"读 1 次 + 写 1 次"，省的是 `(N−1)` 次中间张量的写读。N 是链上算子数。这是最确定、最安全的融合——**纯逐元素，无精度风险，无边界争议**。
+**收益模型**：在中间结果确实驻留寄存器/共享内存且没有额外重排时，才可把中间张量的写读从 `N−1` 次降到更少。纯逐元素通常风险较低，但仍需检查边界、dtype、舍入顺序和寄存器压力；不能把“无精度风险”当作保证。
 
 ### 2.2 归一化 + 点积（epilogue）融合：省"读两次权重无关张量"
 
@@ -50,9 +50,9 @@ RMSNorm(x) → x @ W
 
 RMSNorm 是 memory-bound（读一次 x、写一次 x_norm），紧跟的 Linear 是 compute-bound。不融合时，`x_norm` 落 HBM，Linear 再读一次。融合后 RMSNorm 的输出直接进 GEMM 的 A 操作数寄存器。
 
-**收益量级**：省 `x_norm` 的一次写 + 一次读 = `2 × batch × hidden × 2 字节`。这笔账不大，但**每层都发生**（Transformer 每层开头都有 norm），累加起来在 decode 这种 memory-bound 场景里可观。
+**一阶收益模型**：如果 norm 输出没有被其他分支复用，且融合实现能让它直接进入 GEMM 的输入路径，理论上可少一次写和一次读，即 `2 × batch × hidden × 2 字节`（FP16/BF16示例）。实际收益取决于布局、寄存器/共享内存占用、GEMM tiling 和后端实现；必须用 dram bytes 与端到端 ITL 验证。
 
-**边界**：epilogue 融合要求"融合进去的算子必须是逐元素或归约"，且**不能改变 GEMM 的 tiling**。一旦 epilogue 里塞进需要跨 tile 归约的算子（比如再套一个 softmax），tiling 就碎了，收益归零甚至为负。
+**边界**：epilogue 融合通常要求融合算子能在既有 tile 的局部数据上完成逐元素处理或归约，并且不能让 GEMM 的 tiling、寄存器和共享内存预算失控。跨 tile 归约（例如某些 softmax）通常需要专用 online-reduction kernel；是否能融合取决于后端实现，收益可能归零甚至为负。
 
 ### 2.3 MatMul + Bias + Activation：省"写回再读"与一次 launch
 
@@ -78,7 +78,7 @@ RMSNorm 是 memory-bound（读一次 x、写一次 x_norm），紧跟的 Linear 
 
 - **RMSNorm 的平方和必须 FP32 累加**：融合进 BF16 GEMM 后，若误用 BF16 累加，长向量精度崩塌（[RMSNorm 阶梯](/part2/rmsnorm-kernel-ladder-deep-dive)第 8 节已列此边界）。
 - **softmax 的 online 重缩放不能丢**：融合后若省掉 running max 更新，会引入上溢/下溢。
-- **折叠（fold）改变量化账**：`RMSNorm 的 1/sqrt(d)` 提前乘进权重后，权重的量化校准要对不上（[图编译器栈](/part2/graph-compiler-stack-deep-dive) §1.2 的同款边界）。
+- **输入依赖项不能随意折叠**：RMSNorm 的 `1/sqrt(mean(x²)+eps)` 依赖当前输入，不能提前乘进权重；只有固定常数或经过证明的纯线性链才可折叠。若确有权重重参数化，必须重新做量化校准并过 golden 回归（[图编译器栈](/part2/graph-compiler-stack-deep-dive) §1.2）。
 
 **判据**：任何融合都要过 golden 数值回归，且**逐元素融合最安全、epilogue 融合次之、跨归约融合风险最高**。
 
@@ -108,7 +108,8 @@ def should_fuse(op_bytes: int, op_flops: int, launch_ns: int,
     """融合只省 launch 固定延迟 + 中间张量 HBM 往返，不省 FLOP 与必需流量。
     判据：算术强度越低（越 memory-bound），融合越值。"""
     arithmetic_intensity = op_flops / op_bytes          # FLOP / Byte
-    traffic_ns = (op_bytes * 2) / hbm_bw_gbps * 1e6    # 读+写一次的时间（ns 量级）
+    # hbm_bw_gbps 使用十进制 GB/s；bytes / (GB/s) 转换为 ns 时 1e9 会相消。
+    traffic_ns = (op_bytes * 2) / hbm_bw_gbps  # 读+写一次的理论时间（ns，未计有效带宽折扣）
     # 固定项占比高 → 融合"省 launch"价值大；流量项占比高 → 融合只省中间往返
     return {
         "intensity": arithmetic_intensity,
@@ -132,10 +133,28 @@ def should_fuse(op_bytes: int, op_flops: int, launch_ns: int,
 
 ## 6. 验证手段
 
-- **kernel 数对比**：`nsys` 或 `NVTX` 看融合前后 kernel 总数，融合后应显著下降、单 kernel 时长上升（[图编译器栈](/part2/graph-compiler-stack-deep-dive) §7 同款观测）。
-- **HBM 流量对比**：`ncu --metrics dram_bytes_read, dram_bytes_write` 对比融合前后中间张量流量是否消失。
-- **数值回归**：融合版 vs 未融合版，对固定输入做 `allclose`（RTOL/ATOL 与 dtype 匹配），差异只允许在浮点舍入范围。
-- **端到端吞吐**：以 TTFT/TPOT 为准，不是以单 kernel 为准——单 kernel 变快不代表端到端变快（occupancy 效应）。
+| 维度 | 最小实验 | 通过条件 |
+|---|---|---|
+| kernel 数 | 固定 shape、warmup 后用 Nsight Systems/NVTX 对比融合前后 kernel 数和 gap | 记录 kernel 数变化；不能只凭“显著下降”判定 |
+| DRAM 流量 | 用固定 Nsight Compute 版本查询 `dram__bytes_read.sum` / `dram__bytes_write.sum`（指标名先用 `ncu --query-metrics`确认） | 中间张量流量下降，或能解释重排/重计算导致的增加 |
+| 数值回归 | 同一输入、seed、dtype、shape，对比未融合 reference；检查 finite、max/percentile 误差和任务输出 | 误差在项目冻结阈值内；NaN/Inf、边界 shape 和全 mask 必须失败可见 |
+| 端到端 | 同一 ISL/OSL、并发、SLO、warmup 和重复次数测 TTFT/ITL/E2E/goodput | 端到端指标改善超过噪声带；单 kernel 变快但 ITL/goodput 变差时回滚 |
+
+示例流程（字段和指标以冻结的 CUDA/Nsight 版本为准）：
+
+```bash
+# 1) 先确认指标存在；没有匹配项必须退出，不把空结果当作 0
+ncu --query-metrics | grep -E 'dram__bytes_(read|write)\.sum' || {
+  echo 'required DRAM metrics unavailable' >&2
+  exit 2
+}
+
+# 2) 分别运行 reference/fused，保存报告；<entry> 是已固定的可执行入口
+nsys profile --force-overwrite=true -o reference_timeline python <entry> --mode reference
+nsys profile --force-overwrite=true -o fused_timeline python <entry> --mode fused
+```
+
+每次实验都要保存：环境指纹、模型/权重 revision、shape、dtype、warmup、重复次数、Nsight 报告、数值回归结果和 request-level goodput。没有这些产物时，只能称为“概念验证”，不能把单 kernel 时间写成端到端收益。
 
 ## 小结
 

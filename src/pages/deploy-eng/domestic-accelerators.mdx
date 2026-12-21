@@ -144,7 +144,7 @@ getenforce 2>/dev/null || sestatus   # SELinux 状态（会拦截设备节点访
 |---|---|---|
 | 内核版本 | 低于驱动要求，装驱动直接失败 | 升级内核或改用厂商提供的适配版驱动；**升级内核要客户审批**（生产机变更） |
 | glibc | 引擎 wheel 要求更高 glibc | 用容器交付（镜像内自带运行时），不要试图升宿主机 glibc——那是把主机搞坏的最快方式 |
-| SELinux / 安全加固 | 拦截 `/dev/nvidia*`、共享内存 | 加策略或容器用 `--security-opt label=disable`；生产上优先加策略而非关全部 |
+| SELinux / 安全加固 | 拦截 `/dev/nvidia*`、共享内存 | 优先编写最小策略并审计；`--security-opt label=disable` 只允许经过客户安全审批的临时诊断，禁止作为生产默认 |
 | 大页与 NUMA | 国产 CPU 多 NUMA 域，内存带宽差异大 | `numactl -H` 看域；引擎进程绑到卡的本地 NUMA 域；开 THP 或显式大页 |
 | 时间同步 | 多机集合通信依赖时钟 | 统一 NTP/chrony 源（客户内网常有自建源） |
 

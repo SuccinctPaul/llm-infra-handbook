@@ -52,7 +52,7 @@ LayerNorm → Linear → GELU
 
 ```text
 fold:   x @ W1 @ W2        → x @ (W1 @ W2)        （仅推理、无中间非线性时成立）
-fold:   RMSNorm 的 1/sqrt(d) → 提前乘进权重
+fold:   RMSNorm 中固定的常数项才能折叠；`1/sqrt(mean(x²)+eps)` 依赖当前输入，不能预乘进权重
 simplify: x * 1 → x，x + 0 → x，dropout(eval) → identity
 ```
 
@@ -133,17 +133,18 @@ AOTAutograd 把 forward/backward 变成函数化的图
 Inductor   生成 Triton kernel（GPU）或 C++/OpenMP（CPU）
 ```
 
-推理场景的正确用法是"编译一次、复用多次"，并把形状分桶：
+推理场景的正确用法是"编译一次、复用多次"，并把形状分桶。下面是**概念伪码**：`model` 必须替换为已经构造、加载权重并移到 CUDA 的 `torch.nn.Module`，不能直接复制运行。
 
 ```python
+# 概念伪码（不可直接运行）：model 是已构造并加载到 CUDA 的 nn.Module
 import torch
 
-model = torch.compile(model, mode="reduce-overhead", dynamic=False)
+compiled_model = torch.compile(model, mode="reduce-overhead", dynamic=False)
 
 # 形状分桶：每档预热一次，避免线上首次请求触发重编译
 for bs in (1, 8, 32, 64):
     x = torch.randint(0, 1000, (bs, 512), device="cuda")
-    model(x)
+    compiled_model(x)
 ```
 
 `mode="reduce-overhead"` 会启用 CUDA Graph，所以它同时吃到"图优化"与"图捕获"两份收益；代价是显存占用上升、动态形状支持变差。

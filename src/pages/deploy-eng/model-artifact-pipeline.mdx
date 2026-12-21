@@ -80,7 +80,7 @@ L3 结构化与边界       ：JSON schema 遵循率、长上下文截断行为�
 
 ```bash
 # 固化：校验 + 登记进模型仓库
-cd models/Qwen3-32B-FP8 && find . -type f | sort | xargs sha256sum > MANIFEST.sha256
+cd models/Qwen3-32B-FP8 && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
 # 登记：名称/版本/来源/加工记录/验收报告 索引（模型注册表，5.11）
 ```
 

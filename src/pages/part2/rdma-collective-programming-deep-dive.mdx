@@ -16,8 +16,8 @@ sidebar_position: 2.30
 
 ```text
 200 Gb/s 链路 = 25 GB/s（理论峰值，Gb ÷ 8）
-实测单流 24–26 GB/s 属于"接近线速"，不是"只跑了一半"
-IB 与 RoCE 的差别在链路层与运维，不在 verbs 接口
+单流 24–26 GB/s 只能作为某个 200G 链路、MTU、QP、perftest 版本和消息大小下的测量起点；不能当作通用健康阈值。
+IB 与 RoCE 的差别在链路层与运维，不在 verbs 接口；有效带宽必须在目标拓扑上复测。
 ```
 
 很多"RDMA 很慢"的误判来自单位换算：把 200 Gbps 当成 200 GB/s，或把多流聚合值套到单流上。
@@ -88,24 +88,23 @@ post_send(IBV_WR_RDMA_WRITE)
 有 GDR：GPU ←→ NIC（PCIe/NVLink 直连）
 ```
 
-工程上的三个前提：
+工程上的三个待验证前提：
 
 1. 驱动与内核模块支持 GDR（`nvidia-peermem` 或 DMA-BUF 路径）；
-2. 显存要能注册成 MR（通过 CUDA 的 IPC / VMM 接口）；
-3. 拓扑要对齐：GPU 与网卡挂在同一个 PCIe switch / NUMA 节点下，跨 NUMA 会明显掉带宽。
+2. 目标 CUDA/rdma-core/网卡路径允许显存注册成 MR；
+3. 拓扑会影响有效带宽：GPU 与网卡在同一 PCIe/NUMA 域通常是候选优先布局，但是否满足 SLO 必须用目标设备、消息大小和流数实测，不能由拓扑标签直接推出结论。
 
 验证方法：
 
 ```bash
-# 查看 GPU 与网卡拓扑距离
-nvidia-smi topo -m
-# 查看 GDR 是否可用（不同驱动版本命令不同，以官方文档为准）
-nvidia-smi -q | grep -i "peer" 
+# 查看 GPU 与网卡拓扑距离（先记录命令退出码和完整输出）
+set -o pipefail
+nvidia-smi topo -m | tee topo-gpu-nic.txt
+# 确认GDR驱动路径；不同驱动/内核可能使用nvidia-peermem或DMA-BUF
+lsmod | grep -E 'nvidia_peermem|nvidia_drm' | tee gdr-modules.txt || true
 ```
 
-应看到：目标 GPU 与网卡在同一 PCIe switch（`PIX`/`PXB`），而不是跨 `SYS`。
-
-若不符合：先换 PCIe 插槽或调整 GPU 绑定，再谈调参——拓扑错误不是软件能补回来的。
+应看到：目标 GPU 与网卡的拓扑标签、驱动模块状态和目标版本的GDR验证结果。`PIX`/`PXB`只是拓扑证据，不是GDR可用性或SLO的充分条件；若命令不存在、模块未加载或标签为`SYS`，先记录失败原因，再按目标驱动和网卡文档验证。
 
 ## 3. NCCL 内部：算法与协议
 
@@ -134,12 +133,19 @@ NCCL 会自动选，但自动选择基于它的拓扑探测。**当拓扑描述�
 ### 3.1 手动指定做对照实验
 
 ```bash
-# 强制算法/协议，观察带宽与延迟变化（变量名以 NCCL 文档为准）
-NCCL_ALGO=Ring NCCL_PROTO=Simple all_reduce_perf -b 8 -e 8G -f 2 -g 8
-NCCL_ALGO=Tree NCCL_PROTO=LL     all_reduce_perf -b 8 -e 8G -f 2 -g 8
+# 单节点对照示例；all_reduce_perf 的参数与输出以目标 nccl-tests 版本为准。
+# 运行前先执行：all_reduce_perf --help；保存完整日志并检查退出码与 #wrong。
+set -o pipefail
+NCCL_ALGO=Ring NCCL_PROTO=Simple all_reduce_perf -b 8 -e 8G -f 2 -g 8 2>&1 | tee nccl-ring-simple.log
+ring_rc=${PIPESTATUS[0]}
+test "$ring_rc" -eq 0 || { echo "NCCL Ring/Simple failed; inspect nccl-ring-simple.log" >&2; exit "$ring_rc"; }
+
+NCCL_ALGO=Tree NCCL_PROTO=LL all_reduce_perf -b 8 -e 8G -f 2 -g 8 2>&1 | tee nccl-tree-ll.log
+ tree_rc=${PIPESTATUS[0]}
+test "$tree_rc" -eq 0 || { echo "NCCL Tree/LL failed; inspect nccl-tree-ll.log" >&2; exit "$tree_rc"; }
 ```
 
-记录每个消息大小下的 bus bandwidth 与 #wrong，做成一览表；只有对照过，才知道默认选择是不是最优。
+多节点必须按目标 `nccl-tests` 版本使用其 launcher（如 `mpirun`/`torchrun`）在**两端同时启动**，不能把单节点 `-g 8` 命令当作双机测试。记录每个消息大小的 bus bandwidth、latency 与 `#wrong`；任一端未启动、拓扑不可见或 `#wrong>0` 都应判为失败，而不是继续比较默认算法。
 
 ## 4. PFC / ECN：RoCE 的拥塞控制
 
@@ -154,11 +160,15 @@ RoCEv2 把 IB 传输跑在以太网上，而以太网默认会丢包。RDMA 的�
 排查顺序：**先确认是否真的丢包，再查 PFC/ECN 计数**。
 
 ```bash
-# 网卡侧丢包与 PFC 计数（命令与字段随驱动版本变化，以官方文档为准）
-ethtool -S <ib_or_roce_ifname> | grep -Ei "pause|discard|ecn|cnp"
+# 网卡侧丢包与 PFC 计数（接口名/字段随驱动版本变化）
+set -o pipefail
+ethtool -S <ib_or_roce_ifname> 2>&1 | tee ethtool-stats.txt
+ethtool_rc=${PIPESTATUS[0]}
+test "$ethtool_rc" -eq 0 || { echo "ethtool failed; check interface, privilege and driver" >&2; exit "$ethtool_rc"; }
+grep -Ei "pause|discard|ecn|cnp" ethtool-stats.txt || echo "No matching counters; query the target driver documentation"
 ```
 
-应看到：`pause` 与 `discard` 计数持续增长说明拥塞或配置不当；全为 0 但仍慢，问题多半不在链路层。
+单次计数不能判断趋势：在固定时间窗采两次并计算 delta/rate，区分 pause、discard、ECN/CNP 方向；字段不存在时不能把空结果当作 0。
 
 ### 4.1 RoCE 协议栈优化的系统性视角
 
@@ -182,23 +192,32 @@ ethtool -S <ib_or_roce_ifname> | grep -Ei "pause|discard|ecn|cnp"
 任何"通信慢"的排查都应该从最底层往上走：
 
 ```bash
-# 1) 裸 RDMA 带宽/延迟（perftest 提供）
-ib_write_bw -d <dev> -F --report_gbits <peer_ip>
-ib_write_lat -d <dev> -F <peer_ip>
+# 1) 裸 RDMA 带宽/延迟（perftest；两端必须同时运行）
+# server（节点 B）
+ib_write_bw -d <dev> -F --report_gbits
+# client（节点 A，使用与目标perftest版本一致的参数）
+ib_write_bw -d <dev> -F --report_gbits <server_ip>
 
-# 2) NCCL 集合通信
+# 延迟同样需要 server/client；先执行 ib_write_lat --help 确认参数。
+# server: ib_write_lat -d <dev> -F
+# client: ib_write_lat -d <dev> -F <server_ip>
+
+# 2) NCCL 集合通信：多节点使用目标 nccl-tests 的 launcher，在两端启动。
+# 单节点示例只能验证本机，不代表跨节点结果：
 all_reduce_perf -b 8 -e 8G -f 2 -g 8
 
-# 3) 应用层（引擎的 PD 传输 / all-to-all）
-#    用引擎自带 benchmark 或 nsys 看通信 kernel 时间
+# 3) 应用层（PD/all-to-all）
+# 使用固定引擎 benchmark 或 nsys；占位命令不得直接复制到生产。
 ```
 
-判断标准：
+**命令验收**：先运行 `--help` 确认目标版本参数；server/client 两端都保存完整 stdout/stderr 和退出码，`#wrong` 非零、端口/设备不可用、无匹配计数器都判失败并停止。不要用 `head`/`tail` 截断日志后继续判断。
+
+判断标准是**测量起点而不是通用门槛**：
 
 ```text
-ib_write_bw ≈ 24–26 GB/s（200G 单流）→ 链路正常
-all_reduce_perf 的 busbw ≈ 单卡带宽 × 0.8 以上 → 集合通信正常
-应用层远低于以上两者 → 问题在应用（消息切分、并发流、同步点）
+200G 链路理论峰值 = 25 GB/s；单流有效带宽取决于消息、MTU、QP、PCIe/NUMA、协议和perftest版本。
+all_reduce_perf 的 busbw 只能与同拓扑、同消息、同NCCL版本的基线比较；0.8仅可作为项目初始告警线，不能作为通用标准。
+应用层远低于底层基线 → 进一步拆消息切分、并发流、同步点和重传/拥塞。
 ```
 
 ## 6. 推理场景的三个落点

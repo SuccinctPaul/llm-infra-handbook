@@ -16,18 +16,18 @@ sidebar_position: 2.3
 
 读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
 
-1. **选型顺序固定：先 TP 装下，装不下再 PP 跨机，MoE 走 EP，MLA 的 attention 必须走 DP-Attention** —— 因为 TP 切不动 MLA 的 KV。
-2. **「TP 通信可忽略」只在 B=1 成立：大 batch 下 all-reduce 占 19%** —— 通信与计算之比与 batch 无关，跨机换 50 GB/s 后通信成主导项。
-3. **跨机 TP 通常不划算：同一份 18.8 GB 通信量走 IB 要 376 ms，已超过 240 ms 的 prefill 计算** —— 这就是 TP 留机内、PP 跨机的定量理由。
-4. **PP 的判据是互联而非模型大小：通信量只有 TP 的 1/140，但 ITL 地板 ×P（41.8 ms 对 5.22 ms）** —— 单机 NVLink 域内 PP 没有理由。
-5. **EP 度越高越省只在带宽不降级时成立：EP 从 8 到 64，通信与计算之比从 13% 升到 107%** —— 每卡通信与计算同降 8×，带宽却掉一个数量级。
-6. **MLA 下加卡不增 KV 容量：128K 请求 TP=8 每卡仍存 8.6 GiB，DP-Attention 后降到 1.07 GiB** —— 先看 KV 能不能切开，再看通信划不划算。
+1. **并行选择先看可放置性、KV 布局和互联，再决定 TP/PP/EP/DP-Attention** —— 不同模型架构和引擎实现可能有不同可行路径。
+2. **TP 通信是否可忽略取决于计算 regime、batch、拓扑和 overlap** —— 本章的0.2%/19%是指定 Llama-3.1-70B/H100/TP=8 算例，不是普遍比例。
+3. **跨机 TP 是否划算要用有效带宽和同SLO端到端测量判断** —— 18.8GB/376ms只是无重叠的一阶上界。
+4. **PP 的收益取决于互联、stage均衡、microbatch和气泡** —— 单机NVLink下通常不占优，但不能只按模型大小下结论。
+5. **EP 扩大可能降低每卡计算也增加通信敏感性** —— EP=8/64 的13%/107%只对应本文指定模型、top-k、MFU和拓扑。
+6. **MLA 的 KV 是否能按请求/attention切分取决于目标引擎实现** —— DP-Attention、DCP或保留副本都应在固定版本和SLO下比较。
 
 | 决策 | 默认选择 | 什么时候反过来 |
 |---|---|---|
 | TP 还是 PP | 机内 NVLink 上用 TP | 跨机、层数不能被卡数整除、节点内无 NVLink 时改 PP |
-| attention 走 TP 还是 DP-Attention | GQA 且 `TP ≤ h_kv` 时用 TP | MLA（`h_kv = 1`）必须走 DP-Attention，否则每卡存全量 KV |
-| EP 度定多高 | 单 NVLink 域内 EP=8，通信与计算之比约 13% | 只在带宽不降级时上 wide-EP；跨机 IB 的 64 度会恶化到 107% |
+| attention 走 TP 还是 DP-Attention | GQA 且目标实现能按 KV 头切分时优先评估 TP | MLA（`h_kv = 1`）可评估 DP-Attention、DCP 或保留副本；是否采用由目标引擎layout、通信和SLO实测决定 |
+| EP 度定多高 | 先在单 NVLink 域内扫描 EP 度、通信与计算占比 | 只有在目标互联和 goodput 仍达标时上 wide-EP；本文 EP=8/64 数字只是指定算例 |
 
 **本章深挖**：通信 · [深挖 · 集合通信算法与拓扑](/part2/collective-communication)、[深挖 · RDMA 集合通信编程](/part2/rdma-collective-programming-deep-dive)；长序列与重叠 · [深挖 · 上下文并行（CP）](/part2/context-parallelism)、[深挖 · 计算通信 Overlap 实现](/part2/compute-communication-overlap-deep-dive)。
 
@@ -50,22 +50,24 @@ sidebar_position: 2.3
 ```text
 1. 能装下吗？不能 → TP（机内，NVLink 带宽高，延迟低）
 2. TP 到机内上限还不够 → PP 跨机（层间只传激活，量小）
-3. MoE 模型 → 专家部分走 EP；**MLA 的 attention 必须走 DP-Attention 而不是 TP**（KV 切不动，见 9.5）
-4. 长上下文 → prefill 用 CP；decode 只有 MLA 的 DCP 这一种例外（第 5 章）
+3. MoE 模型 → 先按专家布局与互联评估 EP；MLA 的 attention 再比较 DP-Attention、DCP、TP副本等目标实现支持的路径（见 9.5）
+4. 长上下文 → prefill 可评估 CP；decode 是否使用 DCP、DP-Attention 或其他切分，取决于模型布局和目标引擎支持（第 5 章）
 5. 还要更多吞吐 → 加副本（DP）
 ```
 
 ### 9.2 通信原语与开销模型
 
-NCCL 是默认后端。各原语的**每 rank 通信量**（S = 张量字节数，N = rank 数）：
+NCCL 是常见后端，但实际算法、拓扑和协议由目标版本选择。下表先明确口径：`S` 表示全局张量字节数，`N` 是 rank 数；`per-rank send/recv` 与 `aggregate bytes` 不同，且以下公式不含协议头、padding、重传和通信-计算重叠。
 
-| 原语 | 每 rank 通信量 | 典型场景 |
-|---|---|---|
-| all-reduce（ring） | 2S(N−1)/N | TP 的层输出 |
-| all-gather | S(N−1)/N | DP-Attention 进 MoE 前的 hidden state |
-| all-to-all | S(1−1/N)（发 + 收） | MoE 的 dispatch / combine |
-| reduce-scatter + all-gather | S(N−1)/N | all-reduce 的分解实现 |
-| P2P（PP） | 每 stage 一份激活 | 流水线并行 |
+| 原语 | per-rank send | per-rank recv | aggregate bytes（逻辑量） | 典型场景 |
+|---|---:|---:|---:|---|
+| all-reduce（ring） | `S(N−1)/N` | `S(N−1)/N` | `2S(N−1)` | TP 的层输出 |
+| all-gather | `S(N−1)/N` | `S(N−1)/N` | `S(N−1)` | DP-Attention 的 hidden state |
+| all-to-all | 依实现分片 | 依实现分片 | 约 `S(N−1)`（发送+接收逻辑量） | MoE dispatch/combine |
+| reduce-scatter + all-gather | 依算法分阶段 | 依算法分阶段 | 以目标实现日志为准 | all-reduce分解 |
+| P2P（PP） | 一份边界激活 | 一份边界激活 | 依 microbatch 数 | 流水线并行 |
+
+> 时间估算 `bytes / effective_bandwidth` 只是一阶下界；实际报告需同时列拓扑、有效带宽、消息大小、NCCL/通信库版本、是否重叠和 P50/P99。
 
 **通信量 × 带宽 = 时间**，再和计算时间比较，就知道并行度是不是划算。
 
@@ -81,7 +83,7 @@ NVLink 400 GB/s → 约 11 μs
 
 对比 decode step 本身的耗时（TP=8 时每卡只读 17.5 GB 权重 ÷ 3.35 TB/s ≈ 5.2 ms）——**TP 的通信开销在 decode 里可以忽略（11 μs ≈ 0.2%）**。
 
-但这个 0.2% 只在 `B = 1` 成立。激活张量 ∝ batch，而单步耗时越过脊线后也只 ∝ batch，两者抵消后**通信/计算比是一个与 batch 无关的常数**：
+这个 0.2% 是 `B = 1`、H100 SXM、NVLink有效带宽400 GB/s、权重读取主导且未计overlap的结果。随着 batch 增大，计算可能从memory-bound跨过compute/memory ridge，kernel融合、权重复用和通信重叠也会改变比例；因此**通信/计算比不能跨batch和regime视为常数**：
 
 ```text
 4L·h·2·(N−1)/N / NV  ÷  2·P_active/(P·F_eff)  = 19%     （L=80、h=8192、N=8、30% MFU）
@@ -325,10 +327,10 @@ Ray executor（vLLM 默认多机协调）、LeaderWorkerSet（K8s 多主机组�
 
 ### 9.8 案例：DeepSeek-R1 671B 生产部署解剖
 
-- 公开实践：prefill 阶段 EP32 跨 4 节点、decode 阶段 EP144 跨 18 节点，每卡承载少量路由专家 + 共享专家（V3 技术报告另有一套 decode EP320 / 40 节点口径，节点数不同不可混引）；
-- 两套配置的冗余专家都是 32 / 64 份，不是拍脑袋：它必须满足 `(E+R) % G = 0`，否则每卡槽位数不等（[MoE 服务工程](/part2/moe-serving-deep-dive) 3.2）；
-- 峰值 278 节点、日均约 227 节点；按 $2/GPU·时估算日成本约 $87k（口径还原见第 21 章）；
-- 启示：MoE 部署的核心决策是 **EP 度 × P/D 配比 × 通信带宽**三者的联合优化。
+- **案例快照（待核验）**：公开材料中可能出现 EP32/EP144/EP320 等不同配置；这些数字属于不同模型版本、阶段或部署口径，不能在没有原始报告、日期、模型revision、节点/GPU、ISL/OSL和SLO的情况下混引。
+- 冗余专家数量应由 `(E+R) % G = 0` 等布局约束和目标引擎的EPLB实现共同决定；本页不把某个公开配置写成通用推荐（[MoE 服务工程](/part2/moe-serving-deep-dive) 3.2）。
+- 公开节点数与 GPU 时价只能作为**成本算例输入**，不能直接当生产成本结论；地区、利用率、网络、电力、存储和失败重算都要单独列出。
+- 可迁移的启示是：MoE 部署需要联合优化 **EP 度 × P/D 配比 × 通信带宽**，最终以固定版本和同SLO压测裁决。
 
 **从这组数字能反推出的三条经验**：
 

@@ -6,15 +6,22 @@ sidebar_position: 7.9
 
 # 7.9 现场诊断 SOP（4 小时版）
 
-> 客户现场的 4 小时花在哪里，决定你是"专家"还是"重装工程师"。本页是计时到分钟的诊断流程。
+> 客户现场的 4 小时花在哪里，决定你是"专家"还是"重装工程师"。本页是计时到分钟的诊断流程。命令块是**参数化 SOP 模板**：执行前必须填入已确认的 context、namespace、网关地址和引擎地址；禁止把尖括号占位符直接复制到生产环境。
 
 ## 0–30 分钟：环境指纹采集（不动生产）
 
 ```bash
 # 一键采集包（只读命令，见 stack-version-matrix 的 Stack Manifest）
-nvidia-smi topo -m; nvidia-smi --query-gpu=index,uuid,temperature.gpu --format=csv
-kubectl get nodes; kubectl get pods -o wide -l app=<engine>
-curl -s <gateway>/v1/models; curl -s <vllm>:8000/metrics | grep -c '^vllm:'
+set -euo pipefail
+NAMESPACE="${NAMESPACE:?set NAMESPACE}"
+GATEWAY_URL="${GATEWAY_URL:?set GATEWAY_URL, e.g. https://gateway.example}"
+VLLM_URL="${VLLM_URL:?set VLLM_URL, e.g. http://10.0.0.8:8000}"
+nvidia-smi topo -m
+nvidia-smi --query-gpu=index,uuid,temperature.gpu --format=csv
+kubectl get nodes
+kubectl get pods -n "$NAMESPACE" -o wide -l app=vllm
+curl --fail --silent --show-error "$GATEWAY_URL/v1/models"
+curl --fail --silent --show-error "$VLLM_URL/metrics" | grep -c '^vllm:'
 # 产出：环境指纹一页（版本/拓扑/容量/指标有无），与交付基线 diff
 ```
 
@@ -22,11 +29,11 @@ curl -s <gateway>/v1/models; curl -s <vllm>:8000/metrics | grep -c '^vllm:'
 
 ```bash
 nvidia-smi topo -m            # 应该看到 NV# 矩阵；同 TP 组的卡之间是 NV12/PIX，不是 SYS（SYS=走 PCIe，多卡必慢）
-nvidia-smi --query-gpu=...    # 应该看到每卡一行；温度 > 83℃ 或看到 "SW Thermal Slowdown" 即机房层问题
+nvidia-smi --query-gpu=index,uuid,temperature.gpu,clocks_throttle_reasons.active --format=csv  # 每卡一行；按目标 GPU 官方温度/降频阈值判断
 kubectl get nodes             # 应该看到全部 Ready；NotReady 的节点上不该有 Running 的 Pod（有=调度层异常）
-kubectl get pods -o wide       # 应该看到副本数符合容量模型；Pending 数 > 0 即排队，记录在指纹里
-curl -s <gateway>/v1/models   # 应该返回 JSON 列表且含预期 served name；空列表=模型没注册上
-curl -s <vllm>:8000/metrics | grep -c '^vllm:'   # 应该看到 > 30（vLLM 指标族数量级）
+kubectl get pods -n "$NAMESPACE" -o wide       # 应该看到副本数符合容量模型；Pending 数 > 0 即排队，记录在指纹里
+curl --fail --silent --show-error "$GATEWAY_URL/v1/models"   # 应该返回 JSON 列表且含预期 served name
+curl --fail --silent --show-error "$VLLM_URL/metrics" | grep -c '^vllm:'   # 记录当前冻结版本的指标行数，不用跨版本固定阈值
                               # 接近 0 = 指标端点没开或端口不通，可观测层先修，否则后面全是盲猜
 ```
 

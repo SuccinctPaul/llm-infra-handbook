@@ -17,12 +17,11 @@ sidebar_position: 4.1
 
 读完本章应能直接回答下面六条；每条在正文都有推导，细节见文末「本章深挖」。
 
-1. **默认 vLLM；换引擎要先在四个维度上打分** —— 各打 1–5 分、goodput × 2，覆盖风险与切换成本都入账。
-2. **前缀重叠重的负载（agent、多轮、few-shot、RL rollout）优先 SGLang** —— RadixAttention 加 lpm 调度是它的设计中心。
-3. **全 NVIDIA 栈追极致性能、MoE 大规模 EP 选 TensorRT-LLM** —— 代价是模型覆盖月级、学习曲线更陡。
-4. **扩散生成走 dInfer，不能与 AR 引擎直接比数字** —— 指标口径不同，公开对比各自换引擎就说明了这点。
-5. **混合线性注意力模型优先 vLLM** —— 混合 KV 管理器让两类占用共享物理显存；须验证 CPU launch 开销。
-6. **打分接近时选团队更熟的那个** —— 引擎能力差距约 10–30%，熟练度决定能不能半夜排查。
+1. **vLLM、SGLang、TensorRT-LLM 和专用扩散引擎都只是候选起点** —— 选型必须绑定引擎 tag、模型 revision、硬件、ISL/OSL、并发和完整 SLO。
+2. **前缀重叠、全 NVIDIA MoE、扩散或混合线性注意力分别改变候选集合** —— 这些是筛选信号，不是跨版本的默认结论。
+3. **公开 benchmark 不能替代自有 goodput 对比** —— raw token/s、缓存开关、后端和 SLO 不一致时不可横比。
+4. **打分卡权重由项目 ADR 冻结** —— goodput、覆盖风险、运维复杂度和切换成本的权重不能写成全行业常数。
+5. **版本敏感能力必须在目标版本的 help、源码、日志和最小测试中确认** —— 兼容矩阵中的“未验证”不能写成“不支持”。
 
 | 决策 | 默认选择 | 什么时候反过来 |
 |---|---|---|
@@ -99,7 +98,7 @@ sidebar_position: 4.1
 | 结构化输出 | 支持 | 强项（xgrammar） | 支持 | 早期，能力有限 |
 | API | OpenAI + Anthropic + gRPC | OpenAI + 原生 DSL | OpenAI 兼容 | 以官方文档为准 |
 
-> 版本与能力随时间快速变化，选型前以官方 Release Notes 与自有压测为准。
+> **版本冻结模板（选型时必填）**：引擎与 tag/commit：`<engine>/<tag-or-commit>`；模型 revision：`<revision>`；硬件/驱动/CUDA：`<hardware/driver/CUDA>`；ISL/OSL、并发、缓存开关、backend 和 SLO：`<load-and-slo>`；核验日期：`<YYYY-MM-DD>`。下表只是候选能力索引，未知项写“未验证”，选型以官方 Release Notes、源码/`--help`和自有 goodput 压测为准。
 
 ### 18.7 选型决策树
 

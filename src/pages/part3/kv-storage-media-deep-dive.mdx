@@ -266,15 +266,22 @@ KV cache 要有效，需要 200+ 个 stream（ScaleFlux 为 NVIDIA CMX
 
 ```python
 def ssd_life(drive_tb, dwpd_rated, waf, daily_kv_write_gb):
-    """寿命（年）：盘额定耐久 vs KV 每日写入 × 写放大。"""
-    rated_gb_per_day = drive_tb * 1024 * dwpd_rated
-    actual_gb_per_day = daily_kv_write_gb * waf
-    return rated_gb_per_day / (actual_gb_per_day * 365)
+    """按一年额定写入预算估算寿命（年）。
 
-# 例：3.84 TB 盘、额定 1 DWPD、WAF=5（无 FDP、随机小写）、每日 KV 写 200 GB
-print(ssd_life(3.84, 1, 5, 200))        # → 约 2.8 年
+    这里把 DWPD 先换成一年的额定写入预算（×365），再除以实际
+    介质写入量并换回年（÷365）。这是一阶压力模型，不替代厂商
+    TBW/保修条款；实际项目应优先使用厂商给出的总TBW。
+    统一使用二进制 GB（1 TB = 1024 GB）。
+    """
+    rated_gb_per_day = drive_tb * 1024 * dwpd_rated
+    rated_write_budget_gb = rated_gb_per_day * 365
+    actual_gb_per_day = daily_kv_write_gb * waf
+    return rated_write_budget_gb / actual_gb_per_day / 365
+
+# 例：3.84 TB 盘、额定 1 DWPD、WAF=5、每日 KV 写 200 GB
+print(ssd_life(3.84, 1, 5, 200))        # → 约 3.9 年
 # 上 FDP 后 WAF 降到 1.3
-print(ssd_life(3.84, 1, 1.3, 200))      # → 约 10.7 年
+print(ssd_life(3.84, 1, 1.3, 200))      # → 约 15.1 年
 ```
 
 **应该看到什么**：同一个盘、同样的每日写入量，WAF 从 5 降到 1.3，寿命从不足 3 年拉到 10 年以上——这解释了为什么"KV cache 该用什么 SSD"不是容量问题，而是 WAF 控制问题。若你的盘撑不过目标服役期，先别急着换更大盘，先查是否上了 FDP、是否按生命周期分 stream、TRIM/UNMAP 是否生效。

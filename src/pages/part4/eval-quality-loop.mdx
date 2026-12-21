@@ -255,41 +255,89 @@ bootstrap：对两组样本分别重采样 N 次（如 2000 次），
 ## 使用示例：样本量、置信区间与门禁判定
 
 ```python
+import math
 from statistics import NormalDist
 
 def sample_size_two_proportions(p1, p2, alpha=0.05, power=0.8):
-    """两比例检验的每组样本量（质量类指标的 A/B 规划）"""
+    """两比例检验的每组样本量；输入必须是[0, 1]内的比例。"""
+    if not (0 < p1 < 1 and 0 < p2 < 1):
+        raise ValueError("p1 和 p2 必须在 (0, 1) 内")
+    if not (0 < alpha < 1 and 0 < power < 1):
+        raise ValueError("alpha 和 power 必须在 (0, 1) 内")
+    delta = abs(p2 - p1)
+    if delta == 0:
+        raise ValueError("p1 与 p2 相同；请先指定最小可检测差异 delta")
     nd = NormalDist()
     z_a = nd.inv_cdf(1 - alpha / 2)
     z_b = nd.inv_cdf(power)
     p_bar = (p1 + p2) / 2
-    delta = abs(p2 - p1)
-    return int(2 * (z_a + z_b) ** 2 * p_bar * (1 - p_bar) / delta ** 2)
+    return int((2 * (z_a + z_b) ** 2 * p_bar * (1 - p_bar) / delta ** 2) + 0.5)
 
 
-def bootstrap_ratio_ci(a, b, stat, n_boot=2000, alpha=0.05, seed=0):
-    """两组样本某个统计量的差值置信区间（延迟类指标用）"""
+def bootstrap_diff_ci(a, b, stat, n_boot=2000, alpha=0.05, seed=0):
+    """返回 stat(b) - stat(a) 的分位数 bootstrap 置信区间。"""
+    import math
     import random
+
+    if not a or not b:
+        raise ValueError("两组样本都不能为空")
+    if n_boot < 100:
+        raise ValueError("n_boot 至少为 100")
+    if not (0 < alpha < 1):
+        raise ValueError("alpha 必须在 (0, 1) 内")
+    if not callable(stat):
+        raise TypeError("stat 必须是可调用的统计函数")
+    if any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in [*a, *b]):
+        raise ValueError("样本不能包含 NaN 或无穷值")
+
     rnd = random.Random(seed)
     diffs = []
     for _ in range(n_boot):
         sa = [a[rnd.randrange(len(a))] for _ in range(len(a))]
         sb = [b[rnd.randrange(len(b))] for _ in range(len(b))]
-        diffs.append(stat(sb) - stat(sa))
+        diff = stat(sb) - stat(sa)
+        if not isinstance(diff, (int, float)) or not math.isfinite(diff):
+            raise ValueError("stat 对重采样结果返回了 NaN/无穷值")
+        diffs.append(diff)
     diffs.sort()
     lo = diffs[int(alpha / 2 * n_boot)]
     hi = diffs[int((1 - alpha / 2) * n_boot) - 1]
     return lo, hi
 
 
-def gate(per_slice, max_drop=0.01, min_fmt_rate=0.995):
-    """分层门禁判定：任一层超阈值即失败"""
+def quantile(values, q):
+    """线性插值分位数；生产实现可替换为 numpy/pandas。"""
+    if not values or not (0 <= q <= 1):
+        raise ValueError("values 不能为空，q 必须在 [0, 1] 内")
+    ordered = sorted(values)
+    pos = (len(ordered) - 1) * q
+    lo, hi = int(pos), min(int(pos) + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def gate(per_slice, max_drop=0.01, format_rate=None,
+         performance_ok=True, cost_ok=True):
+    """分层质量门禁；性能/成本护栏也必须显式传入，不能只看平均质量分。"""
+    if not per_slice:
+        raise ValueError("per_slice 不能为空")
+    if max_drop < 0:
+        raise ValueError("max_drop 不能为负")
     failures = []
     for name, base, new in per_slice:
+        if not (isinstance(base, (int, float)) and isinstance(new, (int, float))):
+            raise ValueError(f"{name}: 分数必须是数字")
+        if not (math.isfinite(base) and math.isfinite(new)):
+            raise ValueError(f"{name}: 分数不能是 NaN/无穷值")
         if base - new > max_drop:
             failures.append(f"{name}: {base:.3f} → {new:.3f}（降 {(base-new):.3f}）")
-    if min_fmt_rate < 0.995:
-        failures.append(f"格式合法率 {min_fmt_rate:.3f} < 0.995")
+    if format_rate is not None and not (0 <= format_rate <= 1):
+        raise ValueError("format_rate 必须在 [0, 1] 内")
+    if format_rate is not None and format_rate < 0.995:
+        failures.append(f"格式合法率 {format_rate:.3f} < 0.995")
+    if not performance_ok:
+        failures.append("性能护栏未通过")
+    if not cost_ok:
+        failures.append("成本护栏未通过")
     return {"passed": not failures, "failures": failures}
 
 
@@ -298,12 +346,15 @@ print(sample_size_two_proportions(0.80, 0.82))   # ≈ 6039
 print(sample_size_two_proportions(0.80, 0.81))   # ≈ 24641
 
 # 例 2：P99 TTFT 对比（bootstrap）
-# base_p99, new_p99 = bootstrap_ratio_ci(base_samples, new_samples, quantile_99)
-#   → 若 [lo, hi] 不跨 0，则差异可信
+# base_p99, new_p99 = bootstrap_diff_ci(
+#     base_samples, new_samples, lambda xs: quantile(xs, 0.99)
+# )
+# → 若 [lo, hi] 不跨 0，则差异可信
 
-# 例 3：分层门禁
+# 例 3：分层质量 + 格式 + 性能/成本护栏
 print(gate([("分类", 0.91, 0.90), ("代码", 0.78, 0.78), ("长文本", 0.84, 0.80)],
-            max_drop=0.01))
+           max_drop=0.01, format_rate=0.998,
+           performance_ok=True, cost_ok=True))
 # → 失败项：长文本 降 0.04（整体平均可能持平，但定向回归）
 ```
 

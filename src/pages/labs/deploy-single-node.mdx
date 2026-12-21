@@ -8,6 +8,8 @@ sidebar_position: 8.4
 
 > 目标：半小时内把"模型 → 服务 → 监控 → 压测"的完整链路跑起来，得到第一份属于自己的基准数据。
 
+> **可复现边界**：Compose 不使用 `latest`。启动前必须设置三个已经核验过的镜像 tag 或 digest；本实验用于教学和基线建立，不是未经替换即可上线的生产清单。
+
 ## 1. 环境与前置
 
 ```bash
@@ -16,6 +18,11 @@ docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi
 
 # 目录
 mkdir -p deploy/single-node && cd deploy/single-node
+
+# 示例：把下面三个值替换成项目批准的 tag/digest；未设置时 Compose 应直接失败。
+export VLLM_IMAGE="registry.example/vllm-openai@sha256:<digest>"
+export PROMETHEUS_IMAGE="prom/prometheus:<pinned-tag>"
+export GRAFANA_IMAGE="grafana/grafana:<pinned-tag>"
 ```
 
 ## 2. Compose 栈（模型 + 监控）
@@ -24,7 +31,7 @@ mkdir -p deploy/single-node && cd deploy/single-node
 # docker-compose.yml
 services:
   vllm:
-    image: vllm/vllm-openai:latest
+    image: ${VLLM_IMAGE:?set VLLM_IMAGE to a pinned tag or digest}
     command: >
       vllm serve Qwen/Qwen2.5-7B-Instruct
       --gpu-memory-utilization 0.90
@@ -46,14 +53,14 @@ services:
       retries: 30
 
   prometheus:
-    image: prom/prometheus:latest
+    image: ${PROMETHEUS_IMAGE:?set PROMETHEUS_IMAGE to a pinned tag or digest}
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prom_data:/prometheus
     ports: ["9090:9090"]
 
   grafana:
-    image: grafana/grafana:latest
+    image: ${GRAFANA_IMAGE:?set GRAFANA_IMAGE to a pinned tag or digest}
     environment:
       GF_SECURITY_ADMIN_PASSWORD: admin
     volumes:

@@ -14,23 +14,47 @@ sidebar_position: 9.0
 | 运维 API | Prometheus 指标 / 健康检查 / 管理端点 | SRE、平台工程师 | 高（内部契约） |
 | 集成 API | KV Connector、路由插件接口 | 平台研发 | 中（跟随引擎演进） |
 
-## 版本与兼容策略
+> **契约边界（先读）**：本页描述的是**本项目建议的 MaaS 契约**，不是 OpenAI 的保证字段，也不代表当前网关已经实现了这里列出的每个端点或字段。实际行为以部署环境的**网关版本、后端引擎版本和兼容测试结果**为准；客户端必须先探测能力，不能仅凭本页内容启用特性。
+>
+> OpenAI 官方字段和语义请以[官方 API 文档](https://platform.openai.com/docs/api-reference)为准。本项目的扩展字段、错误映射和计费字段必须在自己的 schema 与版本化兼容测试中单独定义。
+>
+> **口径声明**：本页不提供性能或收益数字；“稳定性要求”是契约设计优先级，不是性能承诺。任何性能比较都应回到固定版本、模型、硬件、负载和 SLO 的基准报告。
 
-- **对外 API 只增不改**：新能力以新字段/新端点提供，旧字段永不改变语义；破坏性变更走 `/v2` 路径；
-- **透传原则**：网关不应重写请求体语义，只做鉴权、限流、路由与计量；
-- **能力声明**：`/v1/models` 返回每个模型支持的特性（`supports_streaming`、`supports_structured_output`、`context_length`），客户端据此降级；
-- **错误语义统一**：错误码、错误结构与 OpenAI 保持一致，避免客户端为每家平台写适配分支。
+## 契约边界与版本策略
 
-## 鉴权与限流约定
+| 分类 | 本页能说明什么 | 不能据此推出什么 |
+|---|---|---|
+| **官方标准** | OpenAI 官方文档定义的请求、响应和错误语义 | 本项目网关一定完整兼容，或厂商方言一定相同 |
+| **本项目建议契约** | 版本化、能力探测、限流和计量的设计方向 | 当前部署已经实现；也不是 OpenAI 官方字段 |
+| **当前实现** | 由部署网关版本的 OpenAPI/schema、运行时 `/metrics`/健康检查和兼容测试决定 | 仅凭本页示例就认定字段、默认值或错误码存在 |
+
+以下是**建议策略**，不是当前实现的事实声明：
+
+- 对外 API 尽量保持向后兼容；需要改变语义时发布新的版本或明确的能力版本，不把“只增不改”当作已经兑现的保证；
+- 网关默认只做鉴权、限流、路由和计量。请求体字段采用**显式白名单**：未知字段按当前网关版本的策略拒绝、隔离或透传，不能无条件透传未验证字段；
+- `/v1/models` 的能力声明是本项目的**可选扩展建议**。字段是否存在、字段名、取值和更新时间必须由当前网关 schema 与兼容测试确认；客户端在字段缺失时应安全降级；
+- 错误结构可以设计为 OpenAI 兼容子集，但每个 endpoint 的状态码、重试语义和流式终止事件都必须以当前实现测试为准，不能把“兼容”理解成所有字段完全相同。
+
+## 版本、schema 与兼容测试
+
+发布或升级网关时，至少保留以下证据：
+
+1. 网关 release/tag、后端引擎 release/tag、模型 revision 和配置快照；
+2. 对外 OpenAPI/JSON Schema（包括建议扩展字段的 `required`/`optional` 状态）；
+3. 成功、鉴权失败、限流、模型不存在、schema 拒绝、流式断开和重试边界测试；
+4. 本页示例与当前 schema 的差异记录。无法在当前版本验证的字段写“未验证”，不要写成默认能力。
+
+## 鉴权与限流约定（建议契约，非已实现协议）
 
 ```text
-鉴权：Authorization: Bearer <API_KEY>；网关映射为 tenant_id → 配额桶
+鉴权：Authorization: Bearer <API_KEY>；租户映射与配额桶由当前网关实现定义
 限流响应头（建议）：
   X-RateLimit-Limit-Requests / X-RateLimit-Remaining-Requests
   X-RateLimit-Limit-Tokens   / X-RateLimit-Remaining-Tokens
   Retry-After（429 时返回）
-计量：响应体 usage 字段（prompt_tokens / completion_tokens / cached_tokens）为计费依据
 ```
+
+`usage` 字段只描述一次响应中的用量信息，**不能单独视为计费真相**。重试、流式中断、缓存折扣、失败请求和价格版本必须由独立的计量事件与账单契约定义；字段名和可用性以当前网关版本的 schema 为准。
 
 ## 子页索引
 
@@ -42,28 +66,21 @@ sidebar_position: 9.0
 | [引擎配置字典](/reference/engine-config-dictionary) | 引擎参数逐项解释与取值边界 |
 | [模型体积速查表](/reference/model-sizing-cheatsheet) | 常见模型权重 / KV / 显存速查 |
 
-## 使用示例：能力探测
+## 使用示例：能力探测（建议请求，响应字段以当前版本 schema 为准）
 
 ```bash
-curl http://gateway:8000/v1/models -H "Authorization: Bearer $API_KEY"
+set -o pipefail
+curl -fsS \
+  -H "Authorization: Bearer ${API_KEY:?set API_KEY first}" \
+  http://gateway:8000/v1/models \
+  | jq '.data[]'
 ```
 
-```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "qwen2.5-7b",
-      "object": "model",
-      "created": 1735689600,
-      "owned_by": "maas",
-      "capabilities": {
-        "context_length": 131072,
-        "supports_streaming": true,
-        "supports_structured_output": true,
-        "supports_prefix_caching": true
-      }
-    }
-  ]
-}
-```
+**应该看到什么**：命令返回 HTTP 2xx，并打印当前网关 schema 定义的模型对象。若服务返回非 2xx、`data` 缺失或 JSON 无法解析，应让脚本失败并保留响应体用于排查。这里不硬编码能力字段名、默认值或模型 ID：如果当前网关实现了能力扩展，客户端应依据该版本的 OpenAPI/JSON Schema 和兼容测试结果读取；未实现的字段必须按“缺失/未验证”安全降级。
+
+建议为每个网关版本保存一组兼容 fixture，至少覆盖：
+
+- 一个成功的 `/v1/models` 响应；
+- 鉴权失败和限流响应；
+- 模型不存在或不可用时的错误结构；
+- 能力字段缺失、字段类型变化和未知扩展字段。

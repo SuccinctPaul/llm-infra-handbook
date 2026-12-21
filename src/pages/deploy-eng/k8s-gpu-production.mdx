@@ -6,7 +6,7 @@ sidebar_position: 7.5
 
 # 7.5 K8s GPU 生产配置全解
 
-[实验 12](/labs/deploy-production-maas) 给了可跑的清单，本章讲**每个配置项为什么这么配**——交付现场客户平台团队会挑战每一个决定，你需要能答上“依据是什么”。字段语义与默认值随版本变化，配置时以官方文档为准。
+[实验 12](/labs/deploy-production-maas) 给了**版本化概念清单**，本章讲**每个配置项为什么这么配**——交付现场客户平台团队会挑战每一个决定，你需要能答上“依据是什么”。清单在替换镜像、存储类、指标和 Secret 前不可直接 apply；字段语义与默认值随版本变化，配置时以官方文档为准。
 
 > 口径说明：本页的 1.7× 引自社区 V1 案例记录，10–20% 为跨 NUMA 场景的经验区间，均为交付基线快照；现场以实测为准。
 
@@ -146,17 +146,42 @@ spec:
     spec:
       priorityClassName: inference-prod
       hostIPC: true
-      topologySpreadConstraints: [/* 上文两条 */]
-      securityContext: {/* 上文 */}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: nvidia.com/gpu.product
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: vllm-tp8}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/rack
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: vllm-tp8}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: vllm
-          image: registry.internal/vllm:0.11.x     # 与 stack manifest 一致
+          image: registry.internal/vllm@sha256:<VLLM_IMAGE_DIGEST>  # 由 stack manifest 固定
           resources:
             limits: {nvidia.com/gpu: 8}
             requests: {cpu: "48", memory: "256Gi"}
-          startupProbe: {/* 上文 */}
-          readinessProbe: {/* 上文 */}
-          livenessProbe: {/* 上文 */}
+          startupProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 15
+            failureThreshold: 6
           lifecycle:
             preStop: {exec: {command: ["sleep", "90"]}}   # 5.6：排空在途请求
           volumeMounts:

@@ -250,7 +250,12 @@ class MiniGQA(nn.Module):
         # 每个 KV 头服务 group 个 Q 头
         k = k.repeat_interleave(self.group, dim=2)
         v = v.repeat_interleave(self.group, dim=2)
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            is_causal=True,
+        )
         return self.wo(out.transpose(1, 2).reshape(B, T, -1))
 
 class MiniMoE(nn.Module):
@@ -283,6 +288,24 @@ print(MiniMoE(512, num_experts=8, top_k=2)(x).shape)        # torch.Size([2, 16,
 ```
 
 **应该看到什么**：两个 `torch.Size([2, 16, 512])`，即输入输出形状不变。注意这段 MoE 实现是**教学版**（逐专家循环），生产里要换成 GroupGEMM——见[深挖 · 推理 Kernel 优化](/part2/kernel-deep-dive)。
+
+**因果性验收**：固定位置 `t` 的输入，分别修改 `t+1` 之后的 token；位置 `t` 的输出应保持不变。若输出变化，说明 `is_causal=True` 或等价的 causal mask 未生效。
+
+可以用下面的最小测试把这条性质变成可执行判据：
+
+```python
+torch.manual_seed(0)
+attn = MiniGQA(64, num_heads=4, num_kv_heads=2).eval()
+x1 = torch.randn(1, 6, 64)
+x2 = x1.clone()
+x2[:, 4:] = torch.randn_like(x2[:, 4:])  # 只改 t=4 之后的位置
+with torch.no_grad():
+    y1, y2 = attn(x1), attn(x2)
+assert torch.allclose(y1[:, :4], y2[:, :4], atol=1e-5, rtol=1e-5), \
+    "causal mask 未生效：未来 token 改变了过去位置的输出"
+```
+
+应看到断言通过；若失败，先检查 `is_causal`、Q/K/V 的转置和测试是否误改了 `t=4` 之前的输入。这个测试只验证因果性，不证明训练稳定性、数值精度或 KV Cache 实现正确。
 
 ## 小结
 

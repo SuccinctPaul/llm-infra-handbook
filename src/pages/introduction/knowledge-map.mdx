@@ -24,7 +24,7 @@ sidebar_position: 0.03
 | **7 稳态** | 出事了怎么办？怎么值班？ | [故障排查案例库](/part3/troubleshooting)、[可靠性与容灾](/part3/reliability-and-failover)、[事故管理](/part3/incident-management)、[告警与 On-call](/part3/alerting-oncall) | [实验 7 · 故障注入](/labs/chaos-lab) |
 | **8 上线** | 灰度怎么发？质量怎么把关？ | [模型发布、灰度与回滚](/part4/model-release-canary)、[推理评测与质量闭环](/part4/eval-quality-loop) | [实验 8/9 · Capstone](/labs/capstone-moe-serving) |
 | **9 出账** | 成本怎么算？账单怎么出？ | [第 17 章](/part3/cost-optimization)、[计量计费与多租户账本](/part3/metering-billing) | — |
-| **10 进阶** | 怎么持续变强？ | [端到端性能调优手册](/part4/performance-playbook)、[论文精读](/part4/paper-readings)、[2026 前沿追踪](/part4/trends-2026)、[能力模型](/part4/engineer-competency) | [团队项目库](/labs/project-ideas) |
+| **10 进阶** | 怎么持续变强？ | [端到端性能调优手册](/part4/performance-playbook)、[RSI 工程](/part6)、[论文精读](/part4/paper-readings)、[2026 前沿追踪](/part4/trends-2026)、[能力模型](/part4/engineer-competency) | [团队项目库](/labs/project-ideas) |
 | **11 变现** | 怎么把手上的能力变成交付费与运维订阅？ | [服务商篇](/delivery)（6.1–6.10）+ [部署工程篇](/deploy-eng)（7.1–7.13） | 用 [6.2 项目 Playbook](/delivery/project-playbook) 跑一遍六阶段；用 [7.10 的四域验收测试方案](/deploy-eng/ops-documentation) 做验收签字 |
 
 **只做一件事的时候**：先做第 2 步（算账）。容量算错，后面每一步都在错误的基础上做优化。
@@ -106,7 +106,7 @@ PD 分离与 KVCache 中心化 / 部署拓扑图集 / MaaS 平台总体架构 /
 ```text
 网关与路由 / 网关性能与背压 / 多模型路由与级联 / 多租户调度公平性 /
 管理面 API / 调度弹性 / 容量规划 / SLO 体系 / 成本优化 /
-计量计费 / 模型发布灰度
+计量计费 / 模型发布灰度 / 系统迭代自动化（RSI）
 ```
 
 ### 交付与运营（服务商篇）
@@ -194,7 +194,7 @@ EPD（部署拓扑图集）/ Encoder 缓存 /
 
 主线 B（平台工程师）：
   地基层速览 → 引擎选型 → 平台层全部 → 管理面 API →
-  系统设计综合题 → 负责一个 MaaS 平台
+  系统设计综合题 → RSI 工程 → 负责一个 MaaS 平台
 
 主线 C（SRE/运维）：
   请求生命周期 → 可观测性三件套 → 告警 On-call →
@@ -227,6 +227,8 @@ EPD（部署拓扑图集）/ Encoder 缓存 /
 | 容量怎么规划？ | [容量规划方法论](/part3/capacity-planning) |
 | 国产卡怎么落地？ | [中国开源生态](/part4/china-ecosystem) |
 | 从零搭建？ | [第 22 章](/part4/build-from-scratch) + [复现手册](/part4/reproduction-lab) |
+| 建好之后怎么让迭代自动化？ | [第 24 章 RSI 工程](/part6/rsi-iteration-automation) |
+| 硬件 RSI/定制芯片可行吗？ | [深挖 · 硬件 RSI](/part6/hardware-rsi-deep-dive) |
 | 客户要私有化部署，从哪开始？ | [6.1 需求调研与方案设计](/delivery/discovery-and-design) |
 | 交付现场出技术问题翻哪里？ | [部署工程篇](/deploy-eng) 首页的问题反查表 |
 | 交付要写哪些文档、怎么验收？ | [7.10 交付文档八件套](/deploy-eng/ops-documentation) |

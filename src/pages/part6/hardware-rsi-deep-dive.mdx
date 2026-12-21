@@ -1,0 +1,397 @@
+---
+title: 深挖 · 硬件 RSI：难点、可行性与定制芯片边界
+description: 把硬件 RSI 拆成设计级、可重构级、制造级三层：逐任务可行性评分、验证/规格/表示/物理/经济难点、成本-周期模型、GPU→FPGA→MPW→ASIC/chiplet 决策树，以及"芯片像 3D 打印"的成立条件。
+sidebar_position: 24.12
+---
+
+# 深挖：硬件 RSI 难点、可行性与定制芯片边界
+
+> 定位：第 24.11 节给结论，本篇给证据、成本模型与决策树。回答三个问题：硬件 RSI 到底卡在哪；哪些任务现在可行；定制芯片会不会变成"3D 打印"。
+
+## 1. 四条回路，不要混成一条
+
+| 回路 | 改什么 | 反馈信号 | 单轮周期 | 算不算 RSI |
+|---|---|---|---|---|
+| 设计回路 | RTL、floorplan、ECO、验证 | 仿真、形式化、FPGA、PPA | 小时到天 | 部分：有经验库/策略更新才算 |
+| 可重构回路 | FPGA 比特流、可重构加速器 | 板级测试、吞吐/能耗 | 秒到分钟 | 是，但有性能/能耗代价 |
+| 制造回路 | 工艺、mask、fab、封装 | 良率、硅后测试 | 周到月 | 基本不算：资本密集、低频 |
+| 软硬飞轮 | AI 设计更好的芯片 → 芯片加速 AI → 更强的 AI 设计芯片 | 芯片性能/能效 → 模型能力 | 2–4 年 | 慢递归，不是软件式快递归 |
+
+**关键区分**：设计回路的"快"是相对的。一个 RTL 改动可以在小时级仿真，但一次流片要月级；可重构回路可以在秒级更新，但 FPGA 的能效/成本通常不如 ASIC。把三者混在一起，就会把"AI 能改 RTL"误读成"芯片能每天迭代"。
+
+## 2. 逐任务可行性评分
+
+评分维度：技术成熟度（T）、验证强度（V）、经济性（E）、证据强度（R）。● 强、◐ 中、○ 弱。
+
+| 任务 | T | V | E | R | 判定 | 主要证据 |
+|---|---|---|---|---|---|---|
+| RTL 生成 | ◐ | ◐ | ● | ◐ | L2 助手，人审后综合 | AI-HDL、VHDLBench、Learn the Interface |
+| Floorplanning | ◐ | ◐ | ● | ◐ | L2，需下游物理验证 | AlphaChip、Nova-SI |
+| 验证/测试生成 | ◐ | ● | ● | ◐ | L2，优先落地 | BTTF、SECRTL-GEN、CHORUS |
+| ECO 修复 | ◐ | ● | ● | ◐ | L2，闭环工具 | WaveletECO |
+| 模拟/RF 设计 | ○ | ◐ | ◐ | ○ | L1–L2，强人审 | RFChipAgent |
+| 全芯片设计 | ○ | ○ | ○ | ○ | L1，不能端到端自动 | AI-HDL 完成率、SpecRead |
+| 流片/制造 | ○ | ○ | ○ | ○ | L0，人负责 | 制造回路 |
+| FPGA/可重构 | ● | ● | ◐ | ● | L3（受限功能） | Tiny Tapeout/FPGA 实践 |
+
+读法：
+
+- **L2 是当前主战场**：RTL、floorplan、验证、ECO 都有"工具在环 + 人审"的可行形态；它们能显著降本，但不是自主流片。
+- **全芯片仍是 L1**：AI-HDL 的完成率、SpecRead 的规格理解、SECRTL 的安全缺口，说明端到端仍需要人。
+- **制造是 L0**：不是技术问题，是资本、工艺、良率与责任问题。
+
+### 2.1 工业采用地图
+
+| 主体 | 任务 | 成熟度 | 证据 |
+|---|---|---|---|
+| NVIDIA ChipNeMo | 工程助手、EDA 脚本、缺陷总结 | 工业内部 | 领域适配的 70B 模型在两个用例上超过 GPT-4；缺陷总结持平 |
+| Google AlphaChip | floorplanning | 生产部署，但有争议 | 作者称已用于 Alphabet 多代芯片；评测可复现性受质疑 |
+| Meta TestGen-LLM | 单元测试改进 | 工业生产 | 75% 可构建、57% 稳定通过、25% 提升覆盖率、73% 建议被接受 |
+| AI-HDL + Tiny Tapeout | 设计入口与 MPW | 教育/原型 | 604 名参与者；2 个设计在 Sky130 完成 sign-off；GDS 分钟级 |
+| Nova-SI | 工业 floorplanning | 研究/工业案例 | 质量分 57.97，通用 agent GPT-6 Astra 31.17 |
+| WaveletECO | 物理 ECO | 研究/闭环工具 | 本地 9B 策略 79.63，GPT-6 Astra 77.44；INT8 成本约 1/147 |
+| Agentic EDA 综述 | 领域地图 | 研究 | 把"AI for EDA（L2）"与"Agentic EDA（L3）"分开；指出 trustworthiness gap |
+
+### 2.2 成熟度阶梯
+
+| 级别 | 能力 | 代表工作 | 现状 |
+|---|---|---|---|
+| L1 单点 AI | 预测/优化单个 EDA 子问题 | placement/routing 的学习型求解器 | 生产可用 |
+| L2 AI for EDA | 单点工具的智能化 | AlphaChip、ChipNeMo | 生产/试点 |
+| L3 Agentic EDA | 编排 RTL→GDSII 的多工具闭环 | BTTF、Nova-SI、WaveletECO | 原型；缺 Sim-to-Silicon 基准与形式化落地 |
+| L4 自主流片 | 端到端无人流片 | 无 | 不存在 |
+
+> L3 不是"Chat with Tools"。Agentic EDA 综述把它定义为**受约束的神经-符号优化**：概率模型负责提案，工具与物理规则负责裁决；这也解释了为什么"会写 RTL"离"能流片"很远。
+
+## 3. 难点分层：技术、经济、组织
+
+### 3.1 技术难点
+
+| 难点 | 证据 | 为什么难 | 缓解方向 | 残余风险 |
+|---|---|---|---|---|
+| 验证不可逆 | BTTF：约 74.6% 的 EDA 研究集中在静态 RTL 生成，验证研究不足 | 流片后不能打补丁；形式化/DFM/DFT/安全都要过 | 形式化 + 差分 + 安全门；验证前置 | 覆盖不全、规格错 |
+| 规格理解 | SpecRead：3B 模型 33.2%，矛盾检测假阳性 51.2% | 规格歧义、跨文档、隐含约束 | 规格结构化、可执行 spec、人工确认 | 错误规格导致整芯片报废 |
+| 安全 | SECRTL-GEN：功能通过 73%–79%，安全仅 14%–35% | 安全义务常不在功能文档里；越强功能模型不一定越安全 | 安全属性库、红队、形式化安全门 | 硬件木马/侧信道 |
+| 表示/抽象 | Learn the Interface：flat RTL 44,237 token vs 配置 69 token；配置零训练 0.83 vs 直接 RTL 0.17 | 原始 RTL 又长又难验证 | 高抽象配置 + 生成器；学接口不学实现 | 生成器本身要验证 |
+| 物理下游 | Nova-SI：相同利用率可能掩盖不同局部拥塞 | 质量要等布局布线后才显现 | 下游物理验证、数字孪生 | 代理指标与真实 PPA 偏差 |
+| 数据/PDK/IP | 公开数据少，PDK/IP 多为专有 | 不能像软件那样抓 GitHub | 开源 PDK、MPW、合成数据 | 覆盖不足、许可风险 |
+| 可复现性 | AlphaChip 的评测争议；后续评估指出预训练/算力差异 | 结果依赖算力、预训练与测试集 | 固定算力/流程、公开 artifact | 论文结论不可直接复用 |
+
+### 3.2 经济难点
+
+| 难点 | 量级/证据 | 影响 | 缓解 |
+|---|---|---|---|
+| mask/tapeout | 数百万到数千万美元量级（公开行业估算，随节点变化） | 试错成本极高，不能频繁 respin | MPW 分摊、成熟节点、IP 复用 |
+| 设计周期 | 架构到量产通常 2–4 年（随复杂度/节点变化） | RSI 回路慢，人才/组织易断档 | 分阶段门禁、数字孪生、FPGA 原型 |
+| 验证成本 | 验证占芯片项目大头；BTTF 指出研究不足 | 验证比生成更贵 | 形式化、复用验证 IP、自动化 |
+| 良率/封装 | 新工艺、先进封装、测试 | 成本与进度不确定 | 成熟节点、chiplet、已知良率 IP |
+| 产量阈值 | 低产量摊不薄 NRE | 小团队做 ASIC 不经济 | FPGA/MPW/商用芯片优先 |
+
+### 3.3 组织与合规难点
+
+- **签字责任**：谁批准流片、谁对硅后缺陷负责；agent 不能签字。
+- **IP 与许可**：PDK、EDA、IP 核的许可限制，可能禁止 AI 生成/再分发。
+- **出口管制与数据主权**：先进节点、EDA 工具、IP 的跨境限制。
+- **安全认证**：汽车/医疗/工业的功能安全（ISO 26262/IEC 61508 等）需要可追溯证据链。
+- **供应链信任**：生成 RTL 的模型、第三方 IP、代工厂都可能引入风险。
+
+## 4. 成本-周期模型与决策树
+
+### 4.1 一个可算的模型
+
+```text
+T_total = T_arch + T_rtl + T_verify + T_physical + T_mask + T_fab + T_package + T_test
+C_total = NRE_design + NRE_mask + wafer_cost / yield + package_test + respin_cost
+
+ASIC 经济性条件（粗略）：
+  N × value_per_chip > C_total
+  或：战略价值（功耗/成本/供应链）足以覆盖 NRE
+```
+
+关键不是公式本身，而是**每一项都随节点/复杂度上升**；RSI 只能压缩 `T_rtl/T_verify/T_physical`，压不动 `T_mask/T_fab/T_package`。
+
+```python
+def asic_breakeven(n, value_per_chip, nre, unit_cost):
+    """粗略判断：产量能否摊薄 NRE。示例参数，不是报价。"""
+    return n * value_per_chip > nre + n * unit_cost
+
+# 示例：10 万片、每片价值 200、NRE 3000 万、单位成本 50
+print(asic_breakeven(100_000, 200, 30_000_000, 50))   # False
+print(asic_breakeven(1_000_000, 200, 30_000_000, 50)) # True
+```
+
+### 4.2 决策树
+
+```text
+需要定制硬件？
+├─ 不需要 → 商用 GPU/ASIC
+├─ 需要快速迭代、低产量 → FPGA（可重构 RSI）
+├─ 需要原型/小批量、成熟节点 → MPW（Tiny Tapeout/Sky130）
+├─ 高产量、功耗/成本敏感 → ASIC
+└─ 异构 IP、先进封装 → chiplet
+```
+
+### 4.3 四条路线的量级对比
+
+| 路线 | 周期 | NRE | 单位成本 | 能效/性能 | 适合 |
+|---|---|---|---|---|---|
+| GPU | 天到周 | 低 | 按卡时 | 通用 | 先验证 RSI 闭环 |
+| FPGA | 周到月 | 中 | 中 | 低于 ASIC | 可重构 RSI、原型 |
+| MPW | 月级 | 中低 | 中 | 成熟节点 | 小批量、教学、原型 |
+| ASIC | 1–3 年 | 高 | 低（量产） | 最高 | 高产量、明确 TCO |
+| Chiplet | 1–2 年 | 中高 | 中 | 接近 ASIC | 异构、IP 复用 |
+
+> 表中"周期/NRE"是量级判断，不是报价；实际以工艺、IP、封装与团队能力为准。
+
+## 5. "芯片像 3D 打印"：成立条件
+
+| 条件 | 3D 打印 | 芯片 | 是否成立 |
+|---|---|---|---|
+| 单件定制 | 是 | mask 级 | 仅原型/MPW |
+| 小时级交付 | 是 | 设计可分钟级，硅要月级 | 部分成立 |
+| 桌面级成本 | 是 | 领先制程不是 | 不成立 |
+| 无模具 | 是 | 需要 mask | 不成立 |
+| 失败可重来 | 是 | respin 昂贵 | 不成立 |
+| 材料/物理 | 加法 | 光刻/掺杂/沉积/CMP | 不成立 |
+| 小批量 | 是 | MPW 可 | 部分成立 |
+
+**结论**：
+
+- **成立**：设计入口、原型、教学、小批量、成熟节点。Tiny Tapeout 把 GDS 压到分钟级，AI-HDL 让学生在 Sky130 完成 sign-off 并送交流片；但"GDS 分钟级 ≠ 硅片分钟级"。
+- **不成立**：领先制程 AI 芯片。EUV、mask、良率、先进封装、长周期验证仍是资本与工艺壁垒。
+- **更准确的比喻**：**设计像 3D 打印一样民主化，制造像航空发动机一样集中化。**
+
+### 5.1 直接写入/无掩模：3D 打印类比的技术支点
+
+"3D 打印"类比并非完全没有技术支点。无掩模光刻（如 zone-plate-array lithography）与超透镜（metalens）确实可以"无 mask、直接写"，在光子器件、纳米结构和小批量研发上接近 3D 打印的定制逻辑：
+
+- 反设计超透镜在 405nm、0.6 NA 下报告 85.5% 的归一化聚焦效率，并用于无掩模光刻实验；
+- 优势是无需 mask、可快速改版、适合大面积/低成本的纳米加工；
+- 限制是吞吐、缺陷、分辨率/套刻精度与高产量逻辑；它替代不了领先制程 CMOS 的光刻产线。
+
+所以，"像 3D 打印"在**直接写入/光子/小批量**有技术支点；在**高产量数字逻辑**没有。把这两件事分开，才不会把"无掩模"误读成"无 fab"。
+
+## 6. 2026–2030 路线与门禁
+
+| 阶段 | 目标 | 门禁（G） | 不通过就停 |
+|---|---|---|---|
+| 2026–2027 | AI 辅助 RTL/验证、FPGA 原型、MPW、floorplan/ECO | G1：形式化/安全覆盖达标；G2：人审签核 | 不进入流片 |
+| 2027–2029 | 专用小模型 + 闭环 EDA、chiplet/先进封装 | G3：first-pass silicon；G4：安全/可靠性 | 不回片、不量产 |
+| 2029–2032 | AI 架构搜索 + chiplet 组装 + 数字孪生 | G5：设计-制造闭环时延/成本达标 | 不承诺领先制程 |
+| 2032+ | 设计级高度自动化；制造仍受 fab 约束 | G6：安全案例与责任链 | 不做制造级 RSI |
+
+**门禁指标**：设计周期、验证覆盖率、first-pass silicon、PPA、单位成本、安全覆盖、封装良率、责任签字。
+
+## 7. RSI 芯片：合理的形态与不合理的形态
+
+先给结论：**没有"通用 RSI 芯片"；合理的是针对 RSI 负载中某一稳定瓶颈的专用芯片/芯粒。** 把 RSI 芯片理解成"能自我改进的芯片"是概念错位——硬件不会因为叫 RSI 就获得递归能力；递归发生在软件/算法/实验闭环里。
+
+### 7.1 RSI 负载拆成四段
+
+| 段 | 典型负载 | 硬件需求 | 现有主力 |
+|---|---|---|---|
+| 控制/编排 | agent loop、工具调用、沙箱、实验调度 | 多核 CPU、低延迟、强 I/O | CPU |
+| Rollout/训练 | RL rollout、策略更新、长轨迹 | FP8/FP4、HBM、scale-up/out | GPU |
+| 推理/长会话 | 长上下文、KV 复用、decode | HBM 容量/带宽、KV 分层 | GPU/加速器 |
+| 验证/仿真 | 形式化、差分、回放、评分 | 确定性、CPU/FPGA、低抖动 | CPU/FPGA |
+
+"RSI 芯片"如果指一颗芯片同时做四段，结果通常不如异构系统：控制段要 CPU，训练段要 GPU，验证段要 FPGA/CPU，推理段要 HBM/带宽。**RSI 的硬件形态天然是异构的。**
+
+### 7.2 合理形态：异构芯粒，而不是单芯片
+
+```text
+┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+│ CPU chiplet  │   │ GPU/NPU      │   │ KV/memory    │
+│ 控制/编排     │   │ rollout/推理  │   │ HBM/CXL 池    │
+└──────┬───────┘   └──────┬───────┘   └──────┬───────┘
+       └────────── UCIe / NVLink ─────────────┘
+                          │
+              ┌───────────┴───────────┐
+              │ FPGA/验证芯粒 + RDMA NIC │
+              └───────────────────────┘
+```
+
+| 芯粒 | 职责 | 为什么单独做 |
+|---|---|---|
+| CPU 芯粒 | agent 控制、工具调用、沙箱编排 | 分支多、延迟敏感，GPU 不擅长 |
+| GPU/NPU 芯粒 | rollout、训练、长上下文推理 | 算力密集，需 FP8/FP4 与高带宽 |
+| KV/内存芯粒 | HBM/CXL、近存计算、KV 压缩 | 内存墙是长会话主瓶颈 |
+| 验证芯粒 | 形式化/差分/回放 | 要求确定性，GPU 的批处理不确定 |
+| I/O 芯粒 | UCIe/NVLink/RDMA | 异构组合的互联底座 |
+
+**为什么是芯粒而不是单片**：RSI 算法与软件栈还在快速变化；芯粒可以复用 IP、按瓶颈替换、改善良率；单片 ASIC 一旦算法变了就报废。最合理的"RSI 芯片"不是一颗，而是一套可替换的芯粒组合。
+
+### 7.3 什么时候值得做：算法寿命 vs 设计周期
+
+```text
+自研 ASIC 的经济性（粗略）：
+  N × (TCO_gpu_per_chip − TCO_asic_per_chip) > NRE + respin
+  且：算法/软件稳定期 > 设计周期 + 量产爬坡
+```
+
+| 条件 | 建议 |
+|---|---|
+| RSI 算法 6–12 个月一变 | GPU/FPGA，不做全定制 ASIC |
+| 瓶颈明确是 KV/内存 | 内存芯粒/CXL，不是新 GPU |
+| 瓶颈明确是验证/仿真 | FPGA/CPU 验证集群 |
+| 瓶颈明确是 decode 延迟 | 领域加速器/芯粒 |
+| 高产量、软件稳定 3 年以上 | ASIC 才可能划算 |
+| 低产量/原型 | MPW/FPGA |
+
+**核心判据**：RSI 芯片的经济性不是"算力多大"，而是**算法寿命是否长于设计周期**。如果算法半年一变，ASIC 在流片时就已经过时。
+
+### 7.4 路线
+
+| 时间 | 做什么 | 不做什么 |
+|---|---|---|
+| 2026–2027 | 在 GPU/FPGA 上做 RSI 负载画像与瓶颈归因；建立 benchmark | 不做全定制 RSI ASIC |
+| 2027–2029 | KV/内存芯粒、验证芯粒、CXL/近存原型 | 不承诺"一颗芯片解决 RSI" |
+| 2029–2032 | 若负载稳定、TCO 成立，做芯粒化 RSI 加速器 | 不在算法未稳定时流片 |
+| 2032+ | 设计级高度自动化；制造仍受 fab 约束 | 不做"会自我改进的芯片"叙事 |
+
+### 7.5 判断
+
+**RSI 芯片是合理的，但合理的是"为 RSI 负载的某一段做专用化"，不是"会自我改进的芯片"。** 最合理的形态是**异构芯粒 + 可编程性 + 可替换 IP**；最不合理的是在算法半年一变时做全定制 ASIC。
+
+## 8. 流片流程与降本：第一性原理
+
+### 8.1 流片的本质：信息固化 + 物理制造
+
+流片不是"把代码烧进芯片"，而是把设计信息固化到一套 mask，再用这套 mask 在 wafer 上重复制造。成本因此分成两条曲线：
+
+```text
+固定成本：设计 NRE + EDA/IP + 验证 + mask + 首轮 bring-up + respin
+可变成本：wafer 成本 / 良率 + 封装 + 测试 + 物流
+
+单颗好片成本 ≈ (NRE + mask) / 产量
+              + wafer_cost / (每片 die 数 × 良率)
+              + 封装测试
+```
+
+**第一性原理**：固定成本靠产量摊薄，可变成本靠面积/良率/封装压；流片降本不是"跟代工厂砍价"，而是改这五个变量。
+
+### 8.2 流程：从 RTL 到 bring-up
+
+| 阶段 | 关键动作 | 退出判据 | 失败代价 |
+|---|---|---|---|
+| 设计冻结 | RTL、DFT、约束、时钟/复位 | lint/CDC/RDC 清零；规格冻结 | 返工、schedule 滑 |
+| 功能验证 | 仿真、形式化、emulation、覆盖率 | 覆盖率达到门槛；形式化性质通过 | 硅后 bug、respin |
+| 物理实现 | floorplan、place、CTS、route | STA/DRC/LVS/EM/IR/热签核 | 时序/良率问题 |
+| Mask 准备 | OPC、fracture、reticle | mask DRC 通过 | mask 返工 |
+| Mask 制造 | 写掩模、检测、修复 | mask 交付 | 数周延迟 |
+| Wafer 制造 | 光刻/刻蚀/沉积/注入/CMP | 工艺窗口、CP 良率 | 整批报废 |
+| CP/封装/测试 | wafer sort、封装、final test | 良率/测试覆盖 | 召回、客诉 |
+| Bring-up | 硅后验证、corner、系统联调 | 规格达标 | respin 或降规 |
+
+> 这条链上，越往后失败越贵：RTL bug 改一行；mask 后 bug 可能重做整套 mask；硅后 bug 可能重流片。**验证左移不是流程洁癖，是成本结构。**
+
+### 8.3 降本杠杆：先改问题，再谈价格
+
+| 杠杆 | 作用 | 代价/边界 |
+|---|---|---|
+| 不流片（FPGA/商用芯片） | 消灭 mask 固定成本 | 性能/能耗/单位成本 |
+| MPW/Shuttle | 多家分摊 mask 与 wafer | 面积/引脚/档期受限 |
+| 成熟节点 | mask/wafer 更便宜、良率更成熟 | 性能/功耗不如先进节点 |
+| 缩小 die 面积 | 每片 die 数↑、良率↑ | 功能/缓存/并行度受限 |
+| 复用 IP/芯粒 | 降低 NRE 与验证量 | 接口/封装/集成成本 |
+| 验证左移/形式化 | 降低 respin 概率 | 前期人力/工具成本 |
+| DFM/冗余/ECC | 提升良率/可靠性 | 面积/功耗开销 |
+| 标准封装/少引脚 | 降低封装测试成本 | IO/散热受限 |
+| 产量摊薄 | 固定成本/颗下降 | 需求风险/库存 |
+| 政府/高校 MPW 计划 | 补贴/共享 | 资格/档期/公开发布要求 |
+
+**降本优先级**（从第一性原理排序）：
+
+| 优先级 | 先问 | 目的 |
+|---|---|---|
+| 1 | 能不能不流片？ | FPGA/商用芯片先验证需求 |
+| 2 | 能不能共享流片？ | MPW/Shuttle 分摊 mask |
+| 3 | 能不能晚流片？ | 先用 FPGA/emulation 冻结规格 |
+| 4 | 能不能小面积/成熟节点？ | 面积与良率是平方级杠杆 |
+| 5 | 能不能少 respin？ | 验证/DFM 比重新流片便宜 |
+| 6 | 能不能靠产量摊薄？ | 只有需求确定时才成立 |
+| 7 | 最后才谈封装/测试/商务 | 前六项决定大账 |
+
+### 8.4 面积与良率的数学
+
+```python
+import math
+
+def dies_per_wafer(diameter_mm, die_area_mm2):
+    """忽略边缘排除的近似；实际以 foundry 模型为准。"""
+    r = diameter_mm / 2
+    return math.pi * (r - math.sqrt(die_area_mm2 / math.pi)) ** 2 / die_area_mm2
+
+def yield_poisson(die_area_mm2, d0_per_mm2):
+    """Poisson 良率模型：Y = exp(-A * D0)。"""
+    return math.exp(-die_area_mm2 * d0_per_mm2)
+
+def cost_per_good_die(nre, mask, wafer_cost, die_area, d0, volume, pkg_test=0):
+    dpw = dies_per_wafer(300, die_area)
+    y = yield_poisson(die_area, d0)
+    good = dpw * y
+    return (nre + mask) / volume + wafer_cost / good + pkg_test
+
+# 示意参数，不是报价
+print(cost_per_good_die(30e6, 10e6, 5000, 50, 0.001, 1e6))
+print(cost_per_good_die(30e6, 10e6, 5000, 100, 0.001, 1e6))
+```
+
+两个结论：
+
+- **面积是平方级杠杆**：die 面积翻倍，每片 die 数约减半，良率按 `exp(-A·D0)` 下降；单颗成本上升快于线性。
+- **产量是固定成本的除数**：NRE/mask 不随产量变；没有量，单颗成本降不下来。
+
+### 8.5 三条路线：FPGA / MPW / ASIC
+
+| 路线 | 固定成本 | 单位成本 | 周期 | 适合 |
+|---|---|---|---|---|
+| FPGA | 极低 | 高（性能/能耗） | 天到周 | 原型、低产量、RSI 实验 |
+| MPW | 中低（分摊） | 中 | 月级 | 小批量、教学、首版验证 |
+| ASIC | 高（mask/NRE） | 低（量产） | 1–3 年 | 高产量、明确 TCO |
+| Chiplet | 中高（IP/封装） | 中 | 1–2 年 | 异构、复用已知好 die |
+
+**决策顺序**：先问"能不能不流片"，再问"能不能共享流片"，最后才问"要不要全定制"。
+
+### 8.6 结论
+
+流片降本的第一性原理只有一句话：**固定成本靠共享/摊薄，可变成本靠面积/良率，失败成本靠验证左移。** 对大多数团队，最优解不是"更便宜的流片"，而是"先不流片"——FPGA/MPW 把不确定性打掉，再决定是否值得为量产付 mask 钱。
+
+## 9. 研究空白
+
+1. **没有公开的硬件 RSI 基准**：现有工作分散在 RTL、floorplan、ECO、验证，缺端到端、可复现、带物理 sign-off 的基准。
+2. **没有标准的变更溯源**：RTL/约束/PDK/工具版本与结果的关联，缺统一格式。
+3. **没有跨 PDK/工艺的迁移保证**：一个节点/PDK 的最优策略不能直接搬。
+4. **没有可接受的安全案例**：LLM 生成 RTL 的安全责任、认证证据链仍空白。
+5. **没有硬件 RSI 税模型**：设计/验证/流片/封装成本如何分摊到"被接受的变更"，缺口径。
+6. **没有生成器的验证标准**：高抽象配置/生成器本身如何证明等价，缺方法。
+7. **没有 Sim-to-Silicon 基准**：Agentic EDA 综述明确把"从仿真到硅"的基准与形式化落地列为信任缺口。
+8. **没有硬件 RSI 的安全案例**：功能安全、网络安全与责任链的证据格式尚未建立。
+
+## 小结
+
+- 硬件 RSI 的可行性是**分层**的：设计级 L2、可重构级 L3、制造级 L0。
+- 当前瓶颈不是"模型会不会写 RTL"，而是**验证、规格、安全、表示、物理下游与经济性**。
+- 定制芯片不会整体变成 3D 打印；会变成"设计民主化 + 制造集中化 + 封装模块化"。
+- 对 MaaS 团队：先用 GPU/FPGA 验证闭环，再用 MPW 做原型；ASIC/chiplet 只在产量、功耗或成本曲线明确需要时启动。
+- 想动手：从[实验 20 · 丐版 RSI 芯片](/labs/rsi-chip-lite)开始，用 top-2 router 跑通 FPGA 闭环。
+- **RSI 芯片要按段专用化**：合理的是异构芯粒/FPGA/内存芯粒，不是"会自我改进的单芯片"。
+
+## 参考资料
+
+- [That Chip Has Sailed: A Critique of Unfounded Skepticism Around AI for Chip Design（arXiv:2411.10053）](https://arxiv.org/abs/2411.10053)
+- [An Updated Assessment of Reinforcement Learning for Macro Placement（IEEE TCAD）](https://arxiv.org/abs/2302.11014)
+- [From Prompts to Silicon: Scaling LLM-Assisted Chip Design with the AI Hardware Design League（arXiv:2610.18891，预印本）](https://arxiv.org/abs/2610.18891)
+- [Evaluating AI Agents for Industrial-Level Chip Floorplanning（arXiv:2611.12048，预印本）](https://arxiv.org/abs/2611.12048)
+- [Learn the Interface, Not the Implementation: Output Representation Dominates Training Regime in LLM-Based RTL Generation（arXiv:2610.25881，预印本）](https://arxiv.org/abs/2610.25881)
+- [Back to the Future: Rethinking EDA Infrastructure for Agentic Systems in Chip Design Verification（arXiv:2610.06790，预印本）](https://arxiv.org/abs/2610.06790)
+- [Unsaid, Unsafe? Implicit Security Obligations in LLM-Based RTL Code Generation（arXiv:2608.26588，预印本）](https://arxiv.org/abs/2608.26588)
+- [SpecRead: A Benchmark for Measuring Whether Language Models Understand Hardware Specifications（arXiv:2609.33699，预印本）](https://arxiv.org/abs/2609.33699)
+- [WaveletECO: A Closed-Loop Physical ECO Platform and a Specialized Local Language Model（arXiv:2609.23444，预印本）](https://arxiv.org/abs/2609.23444)
+- [RFChipAgent: Multi-Agentic AI Flow for Analog/RF Chip Design（arXiv:2610.10858，预印本）](https://arxiv.org/abs/2610.10858)
+- [CHORUS: Complementary Experts for High-Coverage Testbench Stimulus Generation（arXiv:2608.10090，预印本）](https://arxiv.org/abs/2608.10090)
+- [Tiny Tapeout: open shuttles for low-cost chip prototyping](https://tinytapeout.com/)
+- [ChipNeMo: Domain-Adapted LLMs for Chip Design（arXiv:2311.00176）](https://arxiv.org/abs/2311.00176)
+- [The Dawn of Agentic EDA: A Survey of Autonomous Digital Chip Design（arXiv:2512.23189，预印本）](https://arxiv.org/abs/2512.23189)
+- [Inverse Design of High-NA Metalens for Maskless Lithography（arXiv:2212.06441）](https://arxiv.org/abs/2212.06441)
+- [Automated Unit Test Improvement using Large Language Models at Meta（FSE 2024）](https://arxiv.org/abs/2402.09171)

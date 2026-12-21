@@ -6,7 +6,9 @@ sidebar_position: 8.12
 
 # 实验 12：生产级 MaaS 部署（K8s 全套）
 
-> [架构篇](/part3/production-maas-architecture)给出图纸，本实验给出**可 apply 的施工图**：一套覆盖架构篇九层的完整 K8s 清单，从单集群到 PD 分离、从探针到灰度。
+> [架构篇](/part3/production-maas-architecture)给出图纸。本实验给出**版本化的概念清单与验收步骤**；示例中的镜像、Secret、Connector、Metrics 和 HPA 字段不能直接用于生产。先替换为目标环境的固定版本、镜像 digest、密钥管理和已验证的指标 schema，再执行 `dry-run` 与逐项验收。
+
+> **版本/可复现声明**：本文不提供可直接生产的镜像或密钥。所有 `<...>` 值都必须由项目 manifest、镜像 digest、组件版本矩阵和 Secret 管理系统填入；未完成替换前禁止 `kubectl apply`。
 
 ## 1. 实验目标与验收
 
@@ -18,7 +20,7 @@ sidebar_position: 8.12
   4) 跑通发布灰度与回滚
 
 验收标准：
-  □ kubectl apply 一套清单起全部组件
+  □ 固定版本并完成替换后，`kubectl apply --dry-run=server` 校验全部清单；正式 apply 由目标环境发布流程执行
   □ 杀任一 Pod：服务不中断（错误率毛刺后恢复）
   □ HPA 按队列深度扩容（观察副本数变化）
   □ canary 发布 + 自动回滚判据生效
@@ -50,12 +52,24 @@ data:
   KV_ROLE: "kv_both"
   REDIS_URL: "redis://redis-svc:6379"
 ---
-apiVersion: v1
-kind: Secret
+# 概念占位：生产环境不要把真实 API key 写入 YAML 或 Git。
+# 选择 External Secrets Operator / 云 KMS / Secret Manager，并按目标版本补齐 secretStoreRef、remoteRef 和 RBAC。
+# 在完成密钥管理、轮换和审计配置前，不得 apply 此段。
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
 metadata: {name: maas-secrets, namespace: maas}
-type: Opaque
-stringData:
-  API_KEYS: "sk-tenant-a,sk-tenant-b"      # 生产：接 KMS/外部密钥管理
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: <SECRET_STORE_NAME>
+    kind: ClusterSecretStore
+  target:
+    name: maas-secrets
+    creationPolicy: Owner
+  data:
+    - secretKey: API_KEYS
+      remoteRef:
+        key: <SECRET_MANAGER_KEY>
 ```
 
 ### 3.2 Prefill 池（计算型配置）
@@ -80,7 +94,8 @@ spec:
           labelSelector: {matchLabels: {app: vllm-prefill}}
       containers:
         - name: vllm
-          image: vllm/vllm-openai:latest
+          # 概念占位：替换为项目锁定的 registry、tag/digest 和 CUDA/driver 组合后才能部署。
+          image: <VLLM_IMAGE_REGISTRY>/vllm-openai@sha256:<VLLM_IMAGE_DIGEST>
           args:
             - vllm
             - serve
@@ -101,7 +116,8 @@ spec:
             - {name: MODEL_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: MODEL_NAME}}}
             - {name: SERVED_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: SERVED_NAME}}}
             - {name: LMCACHE_REMOTE_URL, valueFrom: {configMapKeyRef: {name: maas-config, key: REDIS_URL}}}
-          ports: [{containerPort: 8000}]
+          ports:
+             - {name: http, containerPort: 8000}
           resources:
             limits: {nvidia.com/gpu: 4}
           startupProbe:                             # 分层探针：冷启动宽限
@@ -138,7 +154,8 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: vllm
-          image: vllm/vllm-openai:latest
+          # 概念占位：替换为项目锁定的 registry、tag/digest 和 CUDA/driver 组合后才能部署。
+          image: <VLLM_IMAGE_REGISTRY>/vllm-openai@sha256:<VLLM_IMAGE_DIGEST>
           args:
             - vllm
             - serve
@@ -159,7 +176,8 @@ spec:
             - {name: MODEL_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: MODEL_NAME}}}
             - {name: SERVED_NAME, valueFrom: {configMapKeyRef: {name: maas-config, key: SERVED_NAME}}}
             - {name: LMCACHE_REMOTE_URL, valueFrom: {configMapKeyRef: {name: maas-config, key: REDIS_URL}}}
-          ports: [{containerPort: 8000}]
+          ports:
+             - {name: http, containerPort: 8000}
           resources:
             limits: {nvidia.com/gpu: 4}
           startupProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 10, failureThreshold: 60}
@@ -170,17 +188,23 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: vllm-prefill-svc, namespace: maas}
+metadata:
+  name: vllm-prefill-svc
+  namespace: maas
+  labels: {monitoring: vllm, role: prefill}
 spec:
   selector: {app: vllm-prefill}
-  ports: [{port: 8000, targetPort: 8000}]
+  ports: [{name: http, port: 8000, targetPort: http}]
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: vllm-decode-svc, namespace: maas}
+metadata:
+  name: vllm-decode-svc
+  namespace: maas
+  labels: {monitoring: vllm, role: decode}
 spec:
   selector: {app: vllm-decode}
-  ports: [{port: 8000, targetPort: 8000}]
+  ports: [{name: http, port: 8000, targetPort: http}]
 ```
 
 ### 3.4 KV 缓存层（Redis）
@@ -257,6 +281,9 @@ spec:
 
 ```yaml
 # 40-scaling.yaml
+# 概念示例：不能直接 apply。
+# 需要 Prometheus Adapter/APIService、目标引擎 metrics schema 和映射 rule。
+# 未确认 adapter 暴露的队列指标前，不要填写或编造 metric.name。
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata: {name: vllm-decode-hpa, namespace: maas}
@@ -269,7 +296,7 @@ spec:
   metrics:
     - type: Pods
       pods:
-        metric: {name: vllm_num_requests_waiting}     # 排队深度驱动
+        metric: {name: <ADAPTER_EXPOSED_QUEUE_METRIC>}     # 占位；由 Prometheus Adapter 映射后填写
         target: {type: AverageValue, averageValue: "4"}
 ---
 apiVersion: policy/v1
@@ -287,10 +314,14 @@ spec:
 apiVersion: v1
 kind: ServiceMonitor
 metadata: {name: vllm, namespace: maas}
+# 概念示例：需要 Prometheus Operator 与目标版本的 ServiceMonitor CRD。
+# 先确认 /metrics 的实际字段、标签和分母；未完成确认前不要 apply PrometheusRule。
 spec:
-  selector: {matchLabels: {role: decode}}
+  selector: {matchLabels: {monitoring: vllm}}
   endpoints: [{port: http, path: /metrics, interval: 5s}]
 ---
+# 概念示例：以下 vllm:* 指标名仅代表查询形状，不保证存在于目标引擎版本。
+# 先从目标版本 /metrics 快照确认 metric name、labels 和分母，再生成正式 PrometheusRule。
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata: {name: maas-slo, namespace: maas}
@@ -315,9 +346,11 @@ spec:
 ## 4. 部署与验证
 
 ```bash
-# 一键部署
-kubectl apply -f 00-config.yaml -f 10-prefill.yaml -f 11-decode.yaml \
+# 仅在完成镜像 digest、ExternalSecret、Connector、Prometheus Adapter/指标映射和 CRD 版本替换后执行。
+# 第一步只做校验，不会写入集群：
+kubectl apply --dry-run=server -f 00-config.yaml -f 10-prefill.yaml -f 11-decode.yaml \
   -f 20-redis.yaml -f 30-gateway.yaml -f 40-scaling.yaml -f 50-monitoring.yaml
+# 校验通过后，再按目标环境的发布流程 apply；本页占位清单不可直接生产部署。
 
 # 观察启动（冷启动分解：镜像/权重/编译/预热——第 2.11 篇）
 kubectl -n maas get pods -w

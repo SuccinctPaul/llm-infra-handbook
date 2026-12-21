@@ -89,25 +89,41 @@ cute::grouped_gemm(problems, gmem_data, workspace);
 
 EPLB 按负载重新分配「专家 → GPU」，重排后本 GPU 的专家集合变了，token 的 permute 目标也随之改变。**重排的代价 = 重新建立 permute 映射 + 迁移专家权重**，所以 EPLB 只能低频触发。
 
-## 4. 可运行示例：Triton 动态分组 GEMM
+## 4. 概念伪码：Triton 动态分组 GEMM
+
+> 下面只表达二维 tile、边界 mask 和累加器的结构，**不是可直接运行的 Triton kernel**。真实 grouped GEMM 还需要 group offset、专家权重指针、dtype/accumulator、尾块处理和 host-side launch；目标版本以 Triton/CUTLASS 官方文档为准。
 
 ```python
-import torch, triton, triton.language as tl
-
-@triton.jit
-def grouped_gemm_single_expert(A, B, C, M, K, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    # 单个专家：A (M,K) 是分给它的 token，B (K,N) 是该专家权重
-    pid = tl.program_id(0)
-    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, K)
-    a = tl.load(A + offs_m[:, None] * K + offs_k[None, :])
-    b = tl.load(B + offs_k[:, None] * N + offs_n[None, :])
-    acc = tl.dot(a, b)
-    tl.store(C + offs_m[:, None] * N + offs_n[None, :], acc)
+# 概念伪码（不可直接运行）：A[M,K] @ B[K,N] -> C[M,N]
+# 真实实现需要 BLOCK_K、group offsets、dtype/accumulator 和 host-side launch。
+pid_m = tl.program_id(0)
+pid_n = tl.program_id(1)
+offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+for k0 in range(0, K, BLOCK_K):
+    offs_k = k0 + tl.arange(0, BLOCK_K)
+    a = tl.load(
+        A + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+        mask=(offs_m[:, None] < M) & (offs_k[None, :] < K),
+        other=0.0,
+    )
+    b = tl.load(
+        B + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
+        mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+        other=0.0,
+    )
+    acc += tl.dot(a, b)
+tl.store(
+    C + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+    acc,
+    mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+)
 ```
 
-**验证手段**：固定路由分布，跑「padding 版」（把每个专家补到 128 对齐）与「理想版」（凑整分组）对照算力利用率；再与端到端 MoE 前向的耗时拆解对账，看 permute/scatter 占了多少。三者之和才是真的 MoE 算子成本。
+> 上面保留了 `tl.store` 的结构示意，但整体仍是伪码，不能复制执行。真实 Triton 代码还必须把 `stride_*`、`BLOCK_K`、`num_warps` 和 group offset 作为 kernel 参数，并按目标版本处理编译约束。
+
+**验证手段**：固定路由分布，分别运行 padding 版和理想版，并覆盖 `M/N/K` 不是 tile 整数倍的情况。用 PyTorch `A.float() @ B.float()` 作为 reference，检查输出误差、NaN/Inf 和越界；再与端到端 MoE 前向耗时拆解对账，分别记录 permute、grouped GEMM、scatter。三者之和才是 MoE 算子成本。性能阈值必须绑定目标 GPU、Triton/CUDA 版本、dtype、seed 和重复次数。
 
 ## 5. 与 moe-serving-deep-dive 的分工
 

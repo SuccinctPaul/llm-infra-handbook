@@ -168,22 +168,70 @@ sidebar_position: 6.5
 # 输出直接贴进客户工单系统（留痕=免责，见 6.5 纪律）
 set -euo pipefail
 GW="${1:-http://ai-gw.internal}"; PM="${2:-http://prom.internal:9090}"
-q() { curl -sG "$PM/api/v1/query" --data-urlencode "query=$1" | jq -r '.data.result[0].value[1] // "无数据"'; }
+q() {
+  local query="${1:?PromQL is required}" tmp status value count
+  tmp="$(mktemp)"
+  if ! status="$(curl -sS -G --get --data-urlencode "query=${query}" \
+      -o "${tmp}" -w '%{http_code}' "${PM}/api/v1/query")"; then
+    rm -f "${tmp}"
+    echo "查询失败：Prometheus 不可达" >&2
+    return 1
+  fi
+  if [[ "${status}" != 2?? ]]; then
+    echo "查询失败：HTTP ${status}" >&2
+    cat "${tmp}" >&2
+    rm -f "${tmp}"
+    return 1
+  fi
+  if ! jq -e 'type == "object" and .status == "success" and (.data.result | type == "array")' "${tmp}" >/dev/null; then
+    echo "查询失败：响应不是 Prometheus success JSON" >&2
+    cat "${tmp}" >&2
+    rm -f "${tmp}"
+    return 1
+  fi
+  count="$(jq '.data.result | length' "${tmp}")"
+  if [[ "${count}" == "0" ]]; then
+    echo "无数据"
+    rm -f "${tmp}"
+    return 0
+  fi
+  if [[ "${count}" != "1" ]]; then
+    echo "多条结果（请按标签分组后再判读）"
+    rm -f "${tmp}"
+    return 0
+  fi
+  value="$(jq -r '.data.result[0].value[1] // empty' "${tmp}")"
+  rm -f "${tmp}"
+  if [[ -z "${value}" || "${value}" == "null" ]]; then
+    echo "无数据"
+    return 0
+  fi
+  if [[ "${value}" == "NaN" || "${value}" == "+Inf" || "${value}" == "-Inf" ]]; then
+    echo "查询结果不可判读：${value}" >&2
+    return 1
+  fi
+  printf '%s\n' "${value}"
+}
 
 echo "== 1. 网关可用性 =="
-curl -sf "$GW/health" >/dev/null && echo "OK" || echo "FAIL（立即按 P1 处理）"
+if ! curl -fsS "$GW/health" >/dev/null; then
+  printf '\033[31mFAIL：网关 health 检查失败，停止巡检（立即按 P1 处理）\033[0m\n' >&2
+  exit 1
+fi
+echo "OK"
 echo "== 2. 错误率近 1h（> 1% 记原因）=="
-q 'sum(rate(http_requests_total{code=~"5.."}[1h])) / sum(rate(http_requests_total[1h]))'
+q 'sum(rate(http_requests_total{code=~"5.."}[1h])) / clamp_min(sum(rate(http_requests_total[1h])), 1e-9)'
 echo "== 3. GPU 利用率峰值近 24h（对比基线，突降查降频/XID）=="
-q 'max(DCGM_FI_DEV_GPU_UTIL[24h])'
+q 'max_over_time(DCGM_FI_DEV_GPU_UTIL[24h])'
 echo "== 4. KV 池使用率（> 85% 容量预警）=="
-q 'max(vllm:gpu_cache_usage_perc[1h])'
+q 'max_over_time(vllm:gpu_cache_usage_perc[1h])'
 echo "== 5. 前缀命中率（环比掉 10 个百分点查原因）=="
-q '1 - (sum(rate(vllm:prefix_cache_hits_total[1h])) / sum(rate(vllm:prefix_cache_queries_total[1h])))'
+echo "# 先确认目标版本 /metrics 中 queries_total 的分母语义；下面假定它是总查询数。"
+q 'sum(rate(vllm:prefix_cache_hits_total[1h])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total[1h])), 1e-9)'
 echo "== 6. TTFT P99 近 1h（连续两天劣化升级 P3；多模型客户按 model_name 分组看）=="
 q 'histogram_quantile(0.99, sum(rate(vllm:time_to_first_token_seconds_bucket[1h])) by (le, model_name))'
 echo "== 7. Redis 内存使用率（> 80% 清理计划）=="
-q 'redis_memory_used_bytes / redis_memory_max_bytes'
+q 'redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1)'
 ```
 
 应看到：七节各输出一个数值或 `无数据`——`无数据` 本身是信号（指标断了比指标超限更危险）。脚本只覆盖可结构化的部分；剩余项（磁盘余量、投机解码接受率、慢客户端数）按清单人工过。多客户场景把循环套在脚本外，异常客户才下钻（6.6 的巡检批处理）。

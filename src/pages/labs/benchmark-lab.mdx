@@ -96,7 +96,10 @@ async def one(client, cfg, i, results):
                             cached=usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
                             prompt=usage.get("prompt_tokens", 0)))
     except Exception as e:
-        results.append(dict(i=i, ok=False, err=str(e)[:80]))
+        response = getattr(e, "response", None)
+        results.append(dict(i=i, ok=False,
+                            status=getattr(response, "status_code", None),
+                            err=str(e)[:160]))
 
 async def main_async(cfg: Config):
     results = []
@@ -104,9 +107,12 @@ async def main_async(cfg: Config):
     async with httpx.AsyncClient(limits=limits) as client:
         if cfg.qps:                                          # 开环
             interval = 1.0 / cfg.qps
+            tasks = []
             for i in range(cfg.prompts):
-                asyncio.create_task(one(client, cfg, i, results))
+                tasks.append(asyncio.create_task(one(client, cfg, i, results)))
                 await asyncio.sleep(interval)
+            # 等待所有已发请求完成，避免退出 AsyncClient 时截断请求。
+            await asyncio.gather(*tasks, return_exceptions=True)
         else:                                                # 闭环
             sem = asyncio.Semaphore(cfg.concurrency)
             async def guarded(i):
@@ -117,7 +123,12 @@ async def main_async(cfg: Config):
 def pctl(xs, q): return sorted(xs)[min(int(len(xs) * q), len(xs) - 1)] if xs else None
 
 def report(results, cfg, path="report.md"):
+    if not results:
+        raise ValueError("压测没有产生任何请求结果")
     ok = [r for r in results if r.get("ok")]
+    if not ok:
+        errors = "; ".join(str(r.get("err", "unknown")) for r in results[:3])
+        raise RuntimeError(f"压测全部失败（{len(results)} 请求）：{errors}")
     ttfts = [r["ttft"] for r in ok]; itls = [r["itl"] for r in ok]
     eligible = [r for r in ok if r["ttft"] <= cfg.ttft_slo and r["itl"] <= cfg.itl_slo]
     starts = [r["start"] for r in ok if "start" in r]
@@ -193,15 +204,28 @@ def load_trace(path):
 
 async def replay(trace_path, url, model, speed=1.0):
     trace = load_trace(trace_path)
+    if not trace:
+        raise ValueError("trace 为空")
     t0 = time.time()
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=120) as client:
+        tasks = []
         for i, row in enumerate(trace):
             target = t0 + row["ts"] / speed
             delay = target - time.time()
             if delay > 0: await asyncio.sleep(delay)
-            asyncio.create_task(client.post(f"{url}/v1/chat/completions", json={
-                "model": model, "messages": row["messages"],
-                "max_tokens": row["osl"], "temperature": 0}))
+            tasks.append(asyncio.create_task(client.post(
+                f"{url}/v1/chat/completions",
+                json={"model": model, "messages": row["messages"],
+                      "max_tokens": row["osl"], "temperature": 0})))
+        responses = await asyncio.gather(*tasks, return_exceptions=True)
+    failures = []
+    for i, response in enumerate(responses):
+        if isinstance(response, Exception):
+            failures.append((i, str(response)))
+        elif response.is_error:
+            failures.append((i, f"HTTP {response.status_code}: {response.text[:160]}"))
+    if failures:
+        raise RuntimeError(f"回放失败 {len(failures)}/{len(trace)}：{failures[:3]}")
     print(f"回放完成：{len(trace)} 请求，用时 {time.time()-t0:.1f}s")
 
 # 生产 trace 格式（脱敏后）：{"ts": 0.0, "isl": 1200, "osl": 300, "messages": [...]}

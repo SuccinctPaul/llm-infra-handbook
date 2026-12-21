@@ -2,7 +2,7 @@ import { defineConfig } from 'vocs/config'
 
 export default defineConfig({
   title: '云端大模型推理手册',
-  description: '从模型原理到 MaaS 平台，再到平台交付与私有化施工：系统讲解云端大模型推理的地基层、引擎层、平台层、生态实践层与三个交付篇。',
+  description: '从模型原理到 MaaS 平台，再到平台交付与私有化施工：系统讲解云端大模型推理的地基层、引擎层、平台层、生态实践层、RSI 自动化与三个交付篇。',
   // 生产部署时取消注释并改为真实域名（sitemap.xml / robots.txt 需要 baseUrl）
   // baseUrl: 'https://llm-inference-handbook.example.com',
 
@@ -11,6 +11,7 @@ export default defineConfig({
     { text: '理论基础 · 0.x', link: '/part0' },
     { text: '调优手册', link: '/part4/performance-playbook' },
     { text: '第五部分 · 自建机房 MaaS', link: '/part5' },
+    { text: '第六部分 · RSI 自动化', link: '/part6' },
     { text: '服务商篇 · 6.x', link: '/delivery' },
     { text: '部署工程篇 · 7.x', link: '/deploy-eng' },
     { text: '实战实验室', link: '/labs' },
@@ -104,6 +105,7 @@ export default defineConfig({
             { text: '深挖 · 投机解码的数学', link: '/part1/spec-decoding-math' },
             { text: '深挖 · 半自回归投机解码：DFlash 与 DSpark', link: '/part1/half-autoregressive-spec-decoding-deep-dive' },
             { text: '深挖 · 扩散语言模型（dLLM）推理', link: '/part1/diffusion-llm-inference' },
+            { text: '深挖 · 世界模型与推理服务', link: '/part1/world-model-inference-deep-dive' },
           ],
         },
         {
@@ -336,6 +338,15 @@ export default defineConfig({
       ],
     },
     {
+      text: '第六部分 · RSI 自动化（第 24 章）',
+      collapsed: false,
+      items: [
+        { text: '导言：为什么把 RSI 单独成篇', link: '/part6' },
+        { text: '24. RSI 工程：让 MaaS 的系统迭代自动化', link: '/part6/rsi-iteration-automation' },
+        { text: '深挖 · 硬件 RSI：难点、可行性与定制芯片边界', link: '/part6/hardware-rsi-deep-dive' },
+      ],
+    },
+    {
       text: '服务商篇 · 平台交付与代运营（第 6 章）',
       collapsed: false,
       items: [
@@ -396,6 +407,7 @@ export default defineConfig({
         { text: '17. 引擎特性落地', link: '/labs/engine-feature-lab' },
         { text: '18. 计算通信 Overlap 微基准', link: '/labs/overlap-benchmark-lab' },
         { text: '19. 低比特与稀疏 Kernel 验收', link: '/labs/lowbit-sparse-kernel-lab' },
+        { text: '20. 丐版 RSI 芯片：从 Verilog 到 FPGA', link: '/labs/rsi-chip-lite' },
       ],
     },
     {

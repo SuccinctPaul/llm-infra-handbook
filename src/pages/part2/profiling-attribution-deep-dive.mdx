@@ -47,29 +47,27 @@ I > I*  → compute-bound：上限 = 峰值算力
 FP16 权重下，仅权重部分 I ≈ 2 FLOP/Byte
 ```
 
-H100 SXM 的量级是 3.35 TB/s HBM 与 989 TFLOPS（BF16 稀疏口径；稠密 495 TFLOPS），平衡点约 150–300 FLOP/Byte。**decode 的算术强度只有个位数，比平衡点低两个数量级**——所以 decode 几乎必然是 memory-bound，优化方向是"少读字节"（量化、GQA/MLA、更大 batch 摊薄权重读取），而不是"多算"。
+H100 SXM 的量级是 3.35 TB/s HBM 与 **989 TFLOPS BF16/FP16 dense**；启用结构化稀疏时厂商还会公布另一套峰值口径，但不能把 sparse 峰值用于 dense kernel 的 roofline。以下只用 dense 峰值计算，平衡点约 `989e12 / 3.35e12 ≈ 295 FLOP/Byte`；实际有效算力和带宽应由目标 kernel 的 Nsight/benchmark 校准。**decode 的算术强度只有个位数，比平衡点低两个数量级**——在本页权重未驻留、给定 KV 布局的近似下，优化方向是少读字节，而不是盲目增加算力。
 
 prefill 则相反：一个 2k token 的序列做一次前向，权重读一次、计算量随 token 数增长，算术强度可以到数百，进入 compute-bound 区间。**同一台机器、同一个模型，两个阶段的瓶颈不同**，这是 PD 分离的第一性理由。
 
 ## 3. 用 Little 定律判断"是否喂饱了 GPU"
 
-GPU 靠并发隐藏时延。设单次访存时延为 L、同时可发的请求数为 C、系统吞吐为 X，则：
+Little 定律只在同一类对象、同一时间窗口和稳定状态下成立。请求级容量应写成：
 
 ```text
-C = X × L          （Little 定律）
+N_requests = λ_requests × R_request
 ```
 
-这里的并发单位是 warp（GPU 的线程调度单位，通常 32 个线程一组）；"占用率"（occupancy）指常驻 warp 数占硬件上限的比例。
+其中 `λ_requests` 是请求/s，`R_request` 是请求从进入系统到完成的平均秒数；两者相乘的单位才是请求数。**不要把系统请求吞吐直接当成 warp 吞吐。** GPU 内部的 warp 常驻数、occupancy 和 memory latency hiding 是另一套 SM 级模型，应由 NCU 计数器和 kernel shape 判断。
 
-代入 decode：每个 SM 要同时挂足够多的 warp 才能把 HBM 时延藏住。若 `warps_active` 远低于硬件上限，而 stall 原因集中在 `long_scoreboard`（等全局内存），说明**不是带宽不够，而是并发不够**——此时提高 occupancy（更小的寄存器占用、更多 block）比换带宽更有效。
-
-反过来，若 `warps_active` 已接近上限、DRAM 吞吐也接近峰值，说明带宽真的被打满了，只能减少字节数或换硬件。
+对 decode 的诊断顺序是：先确认请求级到达率/在途数，再看每个 SM 的 `warps_active`、stall 原因和实际 memory throughput。若 `warps_active` 远低于硬件上限且 `long_scoreboard` 高，说明并发不足；若 `warps_active` 已接近上限且 DRAM throughput 也接近目标版本的有效峰值，才有理由把瓶颈归因于带宽。单个计数器不能单独证明结论。
 
 ## 4. 计数器怎么读：一张判读表
 
-NCU（Nsight Compute，NVIDIA 的 kernel 级分析器）的计数器有上百个，归因只需要一组：
+NCU（Nsight Compute，NVIDIA 的 kernel 级分析器）的计数器有上百个。下表只列**诊断类别和常见查询线索**，不是稳定 API；具体名称、后缀和可用性必须先用目标版本 `ncu --query-metrics` 确认。
 
-| 指标（示意名，版本可能变化） | 含义 | 判读 |
+| 指标（常见名称，版本可能变化） | 含义 | 判读 |
 |---|---|---|
 | `sm__throughput.avg.pct_of_peak_sustained_elapsed` | SM 管线利用率 | 接近 100% → 计算侧饱和 |
 | `gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed` | DRAM 带宽利用率 | 接近 100% → 访存侧饱和 |
@@ -125,25 +123,33 @@ p = 被优化部分占比，s = 该部分的加速倍数
 ```python
 import random, statistics
 
-def bootstrap_ci(a, b, n=5000, alpha=0.05):
-    """返回 (a 的均值 - b 的均值) 的置信区间；不跨 0 才认为有差异。"""
-    diffs = []
-    for _ in range(n):
-        sa = [random.choice(a) for _ in a]
-        sb = [random.choice(b) for _ in b]
-        diffs.append(statistics.mean(sa) - statistics.mean(sb))
-    diffs.sort()
-    lo = diffs[int(n * alpha / 2)]
-    hi = diffs[int(n * (1 - alpha / 2))]
-    return lo, hi
+def paired_bootstrap_ci(base, opt, n_boot=5000, alpha=0.05, seed=7):
+    """配对样本的均值差 CI；要求两侧按相同请求/顺序配对。"""
+    if len(base) != len(opt) or len(base) < 30:
+        raise ValueError("A/B 必须使用相同请求配对，且每侧至少 30 个稳态样本")
+    if not (0 < alpha < 1) or n_boot < 1000:
+        raise ValueError("alpha 必须在 (0,1)，n_boot 至少 1000")
+    diffs = [float(o) - float(b) for b, o in zip(base, opt)]
+    if not all(map(lambda x: x == x and abs(x) != float("inf"), diffs)):
+        raise ValueError("样本不能含 NaN/Inf")
+    rng = random.Random(seed)
+    boot = []
+    for _ in range(n_boot):
+        sample = [rng.choice(diffs) for _ in diffs]
+        boot.append(statistics.mean(sample))
+    boot.sort()
+    lo = boot[int(n_boot * alpha / 2)]
+    hi = boot[int(n_boot * (1 - alpha / 2))]
+    return statistics.mean(diffs), lo, hi
 
-base = [101, 99, 100, 102, 98, 100, 101, 99]
-opt  = [96, 95, 97, 96, 94, 95, 96, 95]
-lo, hi = bootstrap_ci(opt, base)
-print(f"差值 95% CI = [{lo:.2f}, {hi:.2f}] → {'显著' if hi < 0 or lo > 0 else '不显著'}")
+# 示例仅展示接口；生产应使用同一请求/shape/环境的 >=30 个稳态样本。
+base = [101 + (i % 3) for i in range(30)]
+opt = [96 + (i % 3) for i in range(30)]
+diff, lo, hi = paired_bootstrap_ci(base, opt)
+print(f"优化-基线均值差={diff:.2f}，95% CI=[{lo:.2f}, {hi:.2f}]")
 ```
 
-**应该看到什么**：差值区间不跨 0，才可以说"这次改动有效"。若区间跨 0，先增加样本或降低环境噪声，而不是换一个更漂亮的指标。
+**应该看到什么**：先确认配对关系、warmup、锁频/温度、shape 和样本窗口一致；CI 不跨 0 只是统计信号，不等于满足业务 SLO。若 CI 跨 0，先增加样本或降低环境噪声，不能换一个更漂亮的指标。
 
 ## 7. 三个完整案例
 
@@ -169,20 +175,25 @@ print(f"差值 95% CI = [{lo:.2f}, {hi:.2f}] → {'显著' if hi < 0 or lo > 0 e
 ## 9. 验证手段
 
 ```bash
-# 1) 先确认有哪些指标可用（名称以本机 NCU 版本为准）
-ncu --query-metrics | grep -E "dram_throughput|warps_active" | head
+set -euo pipefail
+# 0) 固定工具版本并确认指标存在；名称以本机 NCU 版本为准
+ncu --version
+ncu --query-metrics > ncu-metrics.txt
+# 先从 ncu-metrics.txt 选择目标架构实际存在的 throughput/warps 指标；无匹配时停止排查
 
-# 2) 抓一组关键指标
-ncu --metrics \
-  sm__throughput.avg.pct_of_peak_sustained_elapsed,\
-  gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,\
-  smsp__warps_active.avg.pct_of_peak_sustained_active \
+test -s ncu-metrics.txt
+
+# 1) 使用已确认存在的指标；<METRIC_*> 不可直接复制，需替换为上一步结果
+ncu --metrics <METRIC_SM>,<METRIC_DRAM>,<METRIC_WARPS> \
   --kernel-name regex:<kernel> --launch-count 1 python bench.py
 
-# 3) 抓时间线，看 GPU 空洞
+# 2) 抓时间线，看 GPU 空洞
+nsys --version
 nsys profile -t cuda,nvtx -o timeline --force-overwrite true python bench.py
 nsys stats --report cuda_gpu_kern_sum timeline.nsys-rep
 ```
+
+**命令验收**：`ncu` 报告文件和 `timeline.nsys-rep` 必须存在；指标不存在、bench 退出非零或报告为空时返回失败，不把空结果当作“未饱和”。
 
 **应该看到什么**：第 2 步输出里两个 throughput 至少有一个接近 100%，否则说明既没打满算力也没打满带宽，瓶颈在并发、同步或调度；第 3 步的 kernel 汇总应能解释端到端时间的绝大部分，剩余部分回到时间线找空洞。
 

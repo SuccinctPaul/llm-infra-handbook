@@ -23,14 +23,15 @@ sidebar_position: 7.2
 ## 多阶段构建：生产镜像模板
 
 ```dockerfile
-# ---------- Stage 1: builder（编译依赖，不进入最终镜像） ----------
-FROM nvcr.io/nvidia/pytorch:25.10-py3 AS builder
+# ---------- Stage 1: builder（概念模板；版本由 stack-version-matrix 冻结） ----------
+# 不要直接复制：先替换 <BASE_IMAGE>@<DIGEST>、<VLLM_VERSION> 和内部wheel源。
+FROM <APPROVED_BASE_IMAGE>@<BASE_IMAGE_DIGEST> AS builder
 WORKDIR /build
-RUN pip wheel --no-cache-dir --wheel-dir /wheels vllm==0.11.* \
+RUN pip wheel --no-cache-dir --wheel-dir /wheels vllm==<VLLM_VERSION> \
  && find /wheels -name "*.dist-info" -prune -o -name "*.whl" -print | xargs -I{} sh -c 'true'
 
 # ---------- Stage 2: runtime（只留运行必需） ----------
-FROM nvcr.io/nvidia/pytorch:25.10-py3
+FROM <APPROVED_BASE_IMAGE>@<BASE_IMAGE_DIGEST>
 COPY --from=builder /wheels /wheels
 RUN pip install --no-cache-dir --no-index --find-links=/wheels vllm \
  && rm -rf /wheels /root/.cache /tmp/*
@@ -53,18 +54,24 @@ ENTRYPOINT ["python3", "-m", "vllm.entrypoints.openai.api_server"]
 | docker save/load | 客户完全没有仓库、一次性交付 | `docker save \| gzip` 分卷 + SHA256；导入脚本 |
 | **模型作为 OCI artifact** | 想把权重也纳入版本管理 | `oras push` 模型 tar + manifest，与镜像同仓库版本对齐 |
 
-Harbor 关键配置（交付时帮客户建好）：
+Harbor 的项目、代理缓存、漏洞扫描、垃圾回收和阻断策略必须按**目标 Harbor 版本与部署方式**配置；下面只列交付字段，不是可直接粘贴的 `harbor.yml`（Harbor 配置字段并非跨版本稳定 API）：
 
 ```yaml
-# harbor.yml 要点
-proxy:                      # 内网拉公网镜像的代理缓存（构建期用，运行期不需要）
-  core_url: https://harbor.internal
-project: inference          # 按项目隔离：inference-prod / inference-test
-vulnerability:
-  severity: high            # 高危漏洞阻断拉取（安全评审的硬指标）
-garbage_collection:         # 定期 GC，否则磁盘被旧 layer 吃满
-  schedule: weekly
+# 概念清单：先对照目标 Harbor 官方 schema/安装器，再生成实际配置。
+external_url: https://<harbor-fqdn>
+projects:
+  - name: <project-name>
+    robot_account: <managed-secret-reference>
+    pull_policy: <policy-from-target-version>
+proxy_cache:
+  enabled: <approved-by-security>
+scanner:
+  severity_gate: <approved-threshold>
+garbage_collection:
+  schedule: <approved-window>
 ```
+
+验收必须包括：项目/机器人账号最小权限、TLS/ACL、扫描器版本和严重度阻断策略、GC dry-run 后的回收清单、审计日志以及失败回滚。不要把 registry root 密码或机器人 token 写进仓库；用外部 Secret/KMS 注入。
 
 ## 模型制品：结构与校验
 
@@ -146,10 +153,11 @@ curl -s -o /dev/null -w '%{http_code}\n' http://minio1:9000/minio/health/live   
 ## SBOM 与安全评审物料
 
 ```bash
-# 镜像 SBOM（安全评审常规索要项）
-syft packages vllm:0.11 -o spdx-json > sbom-vllm.spdx.json
-# 漏洞扫描（Harbor 内置 Trivy，或手动）
-trivy image --severity HIGH,CRITICAL vllm:0.11
+# 概念命令：先替换已签名的镜像 digest，并固定 syft/trivy 版本。
+IMAGE='<REGISTRY>/<PROJECT>/vllm@sha256:<IMAGE_DIGEST>'
+syft packages "$IMAGE" -o spdx-json > sbom-vllm.spdx.json
+# 漏洞扫描（flag、severity policy 和 exit code 以目标 Trivy/Harbor 版本为准）
+trivy image --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
 ```
 
 应该看到什么（写进交付清单，避免"扫了但没扫对"的返工）：

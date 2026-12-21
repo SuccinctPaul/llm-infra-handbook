@@ -7,6 +7,8 @@ sidebar_position: 9.4
 # 引擎配置参数词典
 
 > 参数随版本演进，**以官方文档为准**；本篇按"决策意图"组织，而非按字母序——先想清楚要解决什么，再查参数。
+>
+> **部署冻结模板（复制后填写，不要猜版本）**：引擎/组件：`<vLLM|SGLang|其他>`；版本 tag/commit：`<tag-or-commit>`；模型 revision：`<model-revision>`；硬件/驱动/CUDA：`<hardware/driver/cuda>`；核验日期：`<YYYY-MM-DD>`；参数快照：`<--help/docs URL or artifact path>`。下表的默认值、支持范围和行为只表示候选检查项；上线前必须用该冻结版本的官方文档、`--help`、启动日志和实测确认，未知项写“未核验”。
 
 ## 0. 怎么用这一页
 
@@ -24,13 +26,13 @@ sidebar_position: 9.4
 
 | 参数 | 引擎 | 作用 | 调大/调小的后果 |
 |---|---|---|---|
-| `--gpu-memory-utilization` | vLLM | KV 池占显存比例（默认约 0.9） | 大：并发↑、OOM 风险↑ |
+| `--gpu-memory-utilization` | vLLM | KV/运行时显存预算比例（默认值以冻结版本文档与 `--help` 确认） | 大：并发↑、OOM 风险↑ |
 | `--mem-fraction-static` | SGLang | 权重 + KV 池占比 | 同上 |
 | `--max-model-len` | vLLM | 上下文上限 | 大：单请求 KV 峰值↑ |
 | `--max-num-seqs` | vLLM | 最大并发序列 | 大：并发↑、抢占风险↑ |
 | `--max-running-requests` | SGLang | 同上（SGLang 侧） | 同上 |
-| `--kv-cache-dtype` | vLLM | KV 精度（fp8 等） | fp8：KV 减半、需精度验收；**默认 scale 全为 1.0，不等于校准过** |
-| `--calculate-kv-scales` | vLLM | 预热期在线估 KV 的 scale | 与 `fp8` 搭配；per-head 粒度需走 llm-compressor 校准（见第 6 章 6.5） |
+| `--kv-cache-dtype` | vLLM | KV 精度（fp8 等；支持范围以冻结版本确认） | 低位宽通常减少存储，但收益/精度/scale 行为必须按目标版本与模型验收；不要假定默认 scale 或固定压缩比 |
+| `--calculate-kv-scales` | vLLM | 某些版本提供的 KV scale 估计入口（以冻结版本确认） | 是否存在、何时估计及粒度支持以官方文档/`--help`和实测为准；校准流程见第 6 章 6.5 |
 | `--max-total-tokens` | SGLang | KV 池 token 总量 | 直接决定并发上限 |
 
 > 经验判据：`utilization × 显存 − 权重 − 激活峰值 − NCCL 缓冲` 才是可用 KV 池。把 utilization 顶到 1.0 时，最先崩的是大 batch 的激活峰值，不是 KV。
@@ -41,7 +43,7 @@ sidebar_position: 9.4
 |---|---|---|---|
 | `--max-num-batched-tokens` | vLLM | 每步 token 预算 | 大：TTFT↓、ITL↑；**上界就是单步耗时，见下注** |
 | `--chunked-prefill-size` | SGLang | 分块预填充大小 | 同上 |
-| `--enable-chunked-prefill` | vLLM | 分块开关（V1 默认开） | 关闭：长 prompt 独占 step |
+| `--enable-chunked-prefill` | vLLM | 分块开关（默认值以冻结版本确认） | 关闭时长 prompt 可能独占 step；需按目标版本和SLO实测 |
 | `--schedule-policy` | SGLang | `lpm`（最长前缀优先）/ `fcfs` | lpm：命中率↑、饥饿风险 |
 | `--schedule-conservativeness` | SGLang | 调度保守度 | 影响批处理激进程度 |
 | `--enable-dp-attention` | SGLang | DP 注意力（KV 按请求切分） | 开：KV 不重复；需要足够请求数才划算 |
@@ -55,7 +57,7 @@ sidebar_position: 9.4
 
 | 参数 | 引擎 | 作用 | 备注 |
 |---|---|---|---|
-| prefix caching | vLLM | V1 默认开启（无需配置） | 老版本用 `--enable-prefix-caching` |
+| prefix caching | vLLM | 是否默认开启、开关名称和缓存范围以冻结版本确认 | 不要从 V1/旧看板推断默认；用官方文档、`--help`、启动日志和命中指标核验 |
 | `--enable-hierarchical-cache` | SGLang | 淘汰 KV 溢写主机内存 | 需要足够的 host DRAM 与 PCIe 带宽 |
 | `--hicache-ratio` / `--hicache-size` | SGLang | 分层缓存占比 / 绝对容量 | 二选一，语义不同（以官方文档为准） |
 | `--page-size` / `--block-size` | SGLang / vLLM | KV 页大小（小：命中率高、开销大） | 长上下文与高并发场景影响明显 |
@@ -67,12 +69,12 @@ sidebar_position: 9.4
 
 | 参数 | 引擎 | 作用 | 约束 |
 |---|---|---|---|
-| `--tensor-parallel-size` | vLLM | TP 度 | 应在 NVLink 域内；跨机 TP 延迟不可接受 |
+| `--tensor-parallel-size` | vLLM | TP 度 | 通常优先放在高带宽互联域内；跨机是否可接受取决于拓扑、有效带宽和SLO实测 |
 | `--pipeline-parallel-size` | vLLM | PP 度（跨机） | `TP × PP = 总卡数`，单请求延迟 ×PP |
 | `--data-parallel-size` | vLLM | DP 副本数 | 与 TP 组合决定显存冗余系数 |
 | `--enable-expert-parallel` | vLLM | MoE 专家并行 | 小 batch 下 all-to-all 可能反超收益 |
 | `--tp-size` / `--ep-size` | SGLang | TP / EP 度 | EP 度越大大规模 MoE 越省显存 |
-| `--moe-a2a-backend` / `--deepep-mode` | SGLang | all-to-all 后端与模式（normal/low_latency） | low_latency 适合 decode，normal 适合大 batch |
+| `--moe-a2a-backend` / `--deepep-mode` | SGLang | all-to-all 后端与模式（候选值以冻结版本确认） | 不同模式的适用 regime 以该版本文档和 batch×EP 压测确认 |
 | `--context-parallel-size` | vLLM | 上下文并行 | 超长序列 prefill 才需要 |
 
 **常见误配**：把 TP 开到跨机，延迟与通信开销吞掉全部收益；或在小模型上用 EP，通信量比省下的显存更贵。并行策略的推导见第 9 章 9.1 与 9.4。
@@ -152,12 +154,18 @@ sidebar_position: 9.4
 ## 11. 版本敏感声明
 
 ```text
-本篇参数基于 2026 年主流版本（vLLM V1 系、SGLang v0.5.x）整理；
-V0→V1 的迁移中部分参数已移除或改名（如 swap 相关）；
-每次引擎升级前对照官方 release notes 核对参数变更。
+本页不绑定一个永久有效的引擎版本。部署冻结时请填写：
+  engine/component: <name>
+  version tag/commit: <tag-or-commit>
+  model revision: <revision>
+  hardware/driver/CUDA: <environment>
+  verification date: <YYYY-MM-DD>
+  --help/docs snapshot: <artifact path or URL>
+
+冻结后，以该版本的官方 release notes、参数帮助、启动日志和实测行为为准；升级前后保存快照并做参数/默认值/指标 schema diff。
 ```
 
-参数名的稳定性低于语义：同名参数在不同版本可能改变默认值与作用范围。因此**部署契约里要记版本，而不只记参数值**。
+参数名的稳定性低于语义：同名参数在不同版本可能改变默认值与作用范围。因此**部署契约里要记版本，而不只记参数值**。无法在冻结版本中确认的默认值或支持范围，写“未核验”，不要猜测。
 
 ## 参考资料
 

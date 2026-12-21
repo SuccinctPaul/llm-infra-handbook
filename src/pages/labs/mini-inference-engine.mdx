@@ -64,28 +64,29 @@ class MiniGPT(nn.Module):
 class BlockPool:
     """物理块池：空闲栈 + 引用计数（前缀共享的正确性来源）"""
     def __init__(self, n_blocks: int):
-        self.free = list(range(n_blocks))
+        self.free_blocks = list(range(n_blocks))
         self.ref = [0] * n_blocks
         self.n_blocks = n_blocks
         self.stats_alloc = self.stats_free = 0
 
     def alloc(self, n: int) -> list[int]:
-        if len(self.free) < n:
-            raise MemoryError(f"KV OOM: 需要 {n} 块，剩余 {len(self.free)}")
-        out = [self.free.pop() for _ in range(n)]
+        if len(self.free_blocks) < n:
+            raise MemoryError(f"KV OOM: 需要 {n} 块，剩余 {len(self.free_blocks)}")
+        out = [self.free_blocks.pop() for _ in range(n)]
         for b in out: self.ref[b] += 1
         self.stats_alloc += n
         return out
 
-    def free(self, blocks: list[int]):
+    def release(self, blocks: list[int]):
+        """释放块；引用计数归零后才回收到 free_blocks。"""
         for b in blocks:
             self.ref[b] -= 1
             if self.ref[b] == 0:
-                self.free.append(b)
+                self.free_blocks.append(b)
         self.stats_free += len(blocks)
 
     def usage(self):
-        return 1 - len(self.free) / self.n_blocks
+        return 1 - len(self.free_blocks) / self.n_blocks
 
 @dataclass
 class Request:
@@ -111,7 +112,9 @@ class KVCacheManager:
 
     @staticmethod
     def _hash(tokens: list[int]) -> bytes:
-        return hashlib.sha256(bytes(t % 251 for t in tokens)).digest()
+        # 教学 toy hash：定长编码避免 bytes(token % 251) 的碰撞；不等同生产协议。
+        payload = b"".join(int(t).to_bytes(4, "little", signed=False) for t in tokens)
+        return hashlib.sha256(payload).digest()
 
     def allocate(self, req: Request):
         """分配块；已缓存的完整块直接复用（引用计数 +1）"""
@@ -131,13 +134,14 @@ class KVCacheManager:
                 self.block_tokens[blk] = list(chunk)
                 req.blocks.append(blk)
         req.n_prefix_hit = reused * BLOCK
+        req.n_computed = req.n_prefix_hit
         # 剩余需要新分配的块
         remaining = n_blocks - reused
         if remaining > 0:
             req.blocks += self.pool.alloc(remaining)
 
     def release(self, req: Request):
-        self.pool.free(req.blocks); req.blocks = []
+        self.pool.release(req.blocks); req.blocks = []
 
 # ---------------- 引擎 ----------------
 class MiniEngine:

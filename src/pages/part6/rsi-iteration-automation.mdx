@@ -1,0 +1,543 @@
+---
+title: 第 24 章 · RSI 工程：让 MaaS 的系统迭代自动化
+description: 把系统迭代拆成可验证闭环：变更面白名单、实验注册表、统计门、canary 与经验库；给出可自动/有条件/不可自动的逐环节判定与 90 天落地路线。
+sidebar_position: 24.1
+---
+
+# 第 24 章：RSI 工程——让 MaaS 的系统迭代自动化
+
+> 一句话导读：MaaS 的迭代不缺"能改的地方"，缺的是"改完能证明变好、变坏能回滚、下次不用重来"的闭环。本章把这套闭环拆成可落地的工程。
+
+> 口径说明：本章引用的论文数字均来自原文的测量条件（模型、硬件、负载、样本量见各节标注），不是本机复测；引擎 flag 与版本行为以官方文档为准。
+
+## 功能概述
+
+- **定位**：第五部分讲"怎么把 MaaS 建起来"；本章讲"建起来之后，怎么让变更持续发生，而不是靠专家人肉"。
+- **读者**：平台工程师、SRE、性能工程师，以及要给团队定"哪些能自动"的技术负责人。
+- **产出**：一张变更面判定表、一套闭环参考架构、五道验收门、一份 90 天落地路线，以及一个可复现的最小实验。
+- **边界**：只讨论平台级与 harness 级 RSI；不讨论模型权重训练，不承诺无人值守的生产变更。
+
+本章的核心判断只有一句：**先把"可验证、可回滚、爆炸半径受限"的子空间跑通，再谈扩大自治。**
+
+## 核心内容
+
+### 24.1 为什么 MaaS 迭代需要 RSI
+
+人肉迭代有三个绕不过去的瓶颈：
+
+| 瓶颈 | 在 MaaS 里的表现 | 后果 |
+|---|---|---|
+| 组合爆炸 | 七个常见轴各取几档就是约 `3×10⁴` 个配置；每个认真压测 30 分钟就是 1.6 万小时 | 只能靠专家挑几个点试，漏掉最优簇 |
+| 验证昂贵 | 一次变更要压测、看尾部、对成本、做 canary | 变更频率被验证成本压死 |
+| 经验不沉淀 | 为什么选这个值、失败过什么，散在聊天记录与个人记忆里 | 换一个人、换一个集群，从头再来 |
+
+MaaS 又恰好是**软件工程（SWE）的极端案例**：它的"源代码"不只是代码，还包括引擎参数、部署清单、路由权重、缓存策略；它的"测试"是 benchmark 与 SLO；它的"发布"是 canary 与回滚。因此，SWE agent 的很多方法可以迁移。
+
+但它比普通 SWE 更难，四个差异必须写进设计：
+
+| 维度 | 普通 SWE | 我们的 MaaS | 设计含义 |
+|---|---|---|---|
+| 验证器 | 单测/编译，确定性强 | 压测/SLO/质量，统计性强 | 必须重复、报噪声带与最小可检测效应 |
+| 状态 | Git 工作树 | KV Cache、路由表、配额、在途请求 | 回滚要 drain + 失效缓存，不是 `revert` |
+| 爆炸半径 | 一个仓库 | 一个租户、一个池、全 fleet、账单 | 必须 canary + 租户隔离 |
+| 正确性 | 测试通过 | 输出质量 + 隔离 + 计费 + 合规 | 硬件/安全/财务边界一票否决 |
+
+#### 应用案例：谁真的在跑
+
+| 案例 | 场景 | 成熟度 | 改了什么 | 结果（原文口径） | 人的角色 |
+|---|---|---|---|---|---|
+| Meta TestGen-LLM | 单元测试改进 | 工业生产 | 生成并筛选测试类 | 75% 测试类可构建、57% 稳定通过、25% 提升覆盖率；11.5% 的被测类得到改进；73% 建议被工程师接受 | 工程师评审后进生产 |
+| Google AlphaEvolve | 数据中心调度、加速器电路、自身训练 | 生产级基础设施 | 代码/算法 | 优化调度算法、简化电路、加速自身训练；找到 4×4 复数矩阵 48 次标量乘法 | 评估器筛选 + 部署审查 |
+| Herschel | 生产 MaaS | 生产部署 | profiling + 引擎/算子 | 6 个月约 17,000 条 trace、120+ 模型变体；23% trace 发现低效；采集开销 TTFT 低于 0.5%、TPOT 7% | 专家评审后部署 |
+| ServerBench | serving 系统设计 | 基准 | 完整 serving 系统 | 2.97 dollars-per-dollar、4.87× vLLM 参考实现；22/33 次通过独立验证 | 独立验证；不是生产 |
+| InfraRSI | 训练基础设施 | 研究/实验 | 启动参数 + kernel + 通信 | 最高 2.75×；MFU 17.4% → 30.0% | 五阶段工作流 + 审计 |
+| DGM | 自改代码 | 研究/沙箱 | agent 代码 | SWE-bench 20.0% → 50.0%；Polyglot 14.2% → 30.7% | 沙箱 + 人审 |
+| ELITE | 自改代码/harness | 研究 | 代码实现 | SWE-bench Pro 60.0% → 85.6% | 结构/运行验证 |
+| EviRCA / AIOpsLab | 运维 RCA | 基准/框架 | 证据提取与推理 | EviRCA 在 OpenRCA 上 40.6%–43.9%，此前基线最高 15.2% | 人审；不是自愈 |
+
+读法要分三层：
+
+- **真的进了生产**：TestGen-LLM（测试）、AlphaEvolve（Google 基础设施）、Herschel（生产 MaaS）。它们的共同点是**改动窄、验证强、人审在环**，不是"agent 接管平台"。
+- **在基准/实验里成立**：ServerBench、InfraRSI、DGM、ELITE。它们证明能力边界，不证明生产可靠性。
+- **仍在辅助阶段**：EviRCA/AIOpsLab。RCA 可以到 40%+，但离"自动修复"还有距离。
+
+对本书最接近的是 **Herschel**：它不是"agent 自动改生产"，而是"按需 profiling 发现低效 → agent 实现并测试引擎/算子改动 → 受控条件保留触发负载 → 专家评审后部署"。这正是"有界 RSI"的真实形态，也是本章架构的现实原型。
+
+结论不变：**代码侧证据最强，serving 侧已进入生产辅助，但"生产级自主 RSI"还没有直接证据。** 所以本章只做**有界 RSI**——只在可验证、可回滚、影响面可控的变更面上闭环。
+
+### 24.2 三个词：自动化、闭环优化、RSI
+
+很多团队把"自动调参"叫成 RSI。先把三个词分开：
+
+| 层次 | 定义 | 例子 | 算不算 RSI |
+|---|---|---|---|
+| 自动化 | 固定策略执行，不根据结果选点 | 定时跑脚本、固定网格 | 否 |
+| 闭环优化 | 根据反馈选点，但优化器本身不变 | 贝叶斯调参、A/B 选配置 | 否，是 RSI 的前置 |
+| RSI | 优化器/harness 根据经验改变，后续轮次更强 | DGM、ELITE、经验库 | 是 |
+
+要从前两层升级到 RSI，必须再加两件东西：
+
+1. **可复用的经验库**：记录"为什么改、预测什么、实际如何、在什么条件下成立"；
+2. **策略更新机制**：后续轮次提案受前一轮结果影响，而不是每轮从零开始。
+
+没有这两件，叫"自动调参"更准确。本章后面说的"闭环"，默认包含这两件；否则只是 L1 助手。
+
+RSI 还分三层，本书只写后两层：
+
+| 层次 | 改什么 | 典型反馈 | 本书是否覆盖 |
+|---|---|---|---|
+| 权重级 | 模型参数、训练配方 | loss、reward、benchmark | 不覆盖（属于训练书） |
+| Harness 级 | 提示、工具、循环、上下文管理、记忆 | 任务通过率、token 成本 | 第 0.6 节有基础；本章补闭环 |
+| 平台级 | 引擎代码、算子、部署配置、调度/缓存策略 | goodput、TTFT/ITL、成本、错误率 | 第 13–17 章有零件；本章补总装 |
+
+### 24.3 参考架构：一条可审计的闭环
+
+有界 RSI 不是"让 agent 直接改生产"，而是下面这条工件流：
+
+```text
+┌──────────────────────────────┐
+│ 变更面白名单（其余只读）      │
+└──────────────┬───────────────┘
+               │
+基线 + 噪声校准 ─┼─► 提案（agent）─► 沙箱实验（回放/影子）
+               │                        │
+               │                        ▼
+               │              验证电池（正确性/SLO/成本/安全）
+               │                        │
+               │                        ▼
+               └──────────────► 统计门（非劣 + 最小效应 + 多重比较）
+                                        │
+                          ┌─────────────┴─────────────┐
+                          ▼                           ▼
+                    拒绝（记负结果）              接受（canary）
+                                                      │
+                                                      ▼
+                                          合并/回滚 + 经验库（记忆）
+```
+
+闭环由七个部件组成，缺一个就会退化成"演示"：
+
+| 部件 | 职责 | 产物 | 缺了会怎样 |
+|---|---|---|---|
+| 变更面白名单 | 限定 agent 能改什么 | `change_surface.yaml` | agent 顺手改到隔壁 |
+| 实验注册表 | 记录假设、候选、预测、实测、成本 | `experiment_id` + 记录 | 结果无法复现，经验无法继承 |
+| 验证电池 | 正确性、SLO、成本、安全四类检查 | 验证报告 | 只看性能，静默错误进生产 |
+| 统计门 | 判断"差异是否真实、是否值得" | 接受/拒绝 + 置信区间 | 把噪声当增益 |
+| canary/回滚 | 小流量验证与快速退出 | 灰度记录、回滚演练 | 出错时只能全量回退 |
+| 经验库 | 记录有效/无效的修改与条件 | 可检索的条目 | 后续轮次从零开始，不叫 RSI |
+| 预算与权限 | GPU-hours、token、人审分钟、最小权限 | 预算单、审计日志 | 成本失控或越权 |
+
+其中最重要的两个字段是 **`change_id`** 与 **`experiment_id`**：没有它们，指标曲线上的变化无法归因到某次修改，RSI 就退化成"看起来在优化"。
+
+### 24.4 变更面：哪些能自动，哪些不能
+
+按本书第 12 章与第五部分的参考架构，把 MaaS 拆成十二层，逐层判断。先看总表：
+
+| 层 | 可闭环 | 有条件 | 不可自动 |
+|---|---|---|---|
+| 接入/网关 | 路由权重离线搜索、IaC 草稿 | 在线路由权重、限流阈值 | 鉴权/API Key、租户白名单 |
+| 引擎池 | 启动参数、TP/PP/EP 搜索 | 引擎大版本升级 | 权重/tokenizer 模板替换 |
+| 算子层 | kernel 生成 + 独立正确性门 | kernel 替换（无形式化/差分测试） | 数值语义与精度边界 |
+| KV 层 | TTL/驱逐离线仿真 | 驱逐/TTL 上线、分层阈值 | 缓存键 schema/tenant 维度/salt |
+| 调度/弹性 | 扩缩容参数离线整定 | PD 配比、节点池策略 | 租户配额上限、节点池容量 |
+| 模型/发布 | canary 方案、评测任务 | 模型版本灰度 | 最终替换与回滚决策 |
+| 控制面 | 配置生成、diff、报表 | 配置项变更 | DB schema/migration、审计、账本 |
+| 可观测 | 告警阈值、看板查询 | SLO 目标调整 | SLO 合同、审计保留 |
+| 安全/合规 | 无（只读） | 无 | PII、Guardrail、隔离、密钥 |
+| 商业 | 报表 | 配额/容量草稿 | 定价、SLA、计费 |
+
+判定的核心不是"技术能不能做"，而是**五道门 + 三条硬约束**。
+
+#### 五道门
+
+| 门 | 问什么 | 强信号 | 弱信号 | 不过会怎样 |
+|---|---|---|---|---|
+| G1 验证器 | 有没有独立、可重复、便宜的 oracle？ | 单测、形式化、隐藏测试 | 公开 benchmark、生产 SLO | 验证成本大于收益 |
+| G2 可逆性 | 能否在分钟级回滚？ | 配置、副本、路由权重 | schema、密钥、权重 | 一次错误长期污染 |
+| G3 爆炸半径 | 影响 1 实例、1 租户，还是全 fleet？ | 单池、单租户 | 全租户、全 region | 小增益、大事故 |
+| G4 可归因 | 能否把结果归因到这次变更？ | A/B + trace + 重复 | 单次观测、仿真 | 把噪声当增益 |
+| G5 责任 | 谁签字、谁审计、谁向租户解释？ | 可审计、可回滚 | 无人可签字 | 合规与合同风险 |
+
+#### 三条硬约束
+
+1. **安全边界**：鉴权、租户隔离、密钥、PII、Guardrails。目标是对抗性的，不是可优化的性能指标。
+2. **财务/合同边界**：计量、计费、定价、SLA。要求正确性与可审计，不是"更便宜"。
+3. **正确性边界**：缓存键、schema、模型版本。一次静默错误会让所有性能收益归零。
+
+**判定口诀：先看硬约束，再看五道门；硬约束一票否决，五道门决定自治级别。**
+
+#### 三个例子
+
+| 变更 | 判定 | 为什么 | 正确做法 |
+|---|---|---|---|
+| `max-num-seqs` 128 → 256 | 可以 L2 | 可枚举、可复现、重启可回滚；但 ITL P99 可能变差 | 3 次对照，检查 goodput@SLO 与 ITL P99，人审合并 |
+| prefix-cache-aware 权重 0.6 → 0.8 | 有条件 L2 | 命中率会升，但可能打热实例、引发 thrashing、伤租户公平 | 离线回放 → shadow → 1% canary → kill switch |
+| 计费单价 0.5 → 0.4 | 不可以 | 财务/合同边界；不是性能旋钮 | 人改价，走合同与账单校验 |
+| 缓存键增加 tenant 维度 | 不可以 | 正确性/安全边界；改错会串味或泄露 | 人设计迁移，agent 只写测试与校验脚本 |
+
+### 24.5 统计门：为什么"涨了就收"会越改越差
+
+RSI 最容易犯的错，是把一次观测到的提升当成真实改进。两篇 2026 年的预印本给了直接的证据：
+
+- **TRUST** 在 HotpotQA/DROP/APPS 上比较"贪心门"与"统计门"：贪心门把 **45.59%** 的劣质更新当成改进接受；统计门把这个比例降到 **2.78%**，且最终分数更高（论文报告，模型为 DeepSeek-V4-Flash 与 Qwen-3.8-Flash）。
+- **Third Eye** 在五个 3–8B 模型上评估"更新后的更新"：立即选出的效用接近零，继续一次更新后平均再降 **1.78 个百分点**（95% 区间 `[0.68, 2.88]`）。这说明**立即增益不等于持久增益**。
+
+因此，统计门至少要有五件事：
+
+| 检查 | 目的 | 最低做法 |
+|---|---|---|
+| 非劣检验 | 正确性/错误率/成本不能变差 | 先设不可接受的劣化边界，再看是否越界 |
+| 最小效应 | 提升要大于噪声带 | 先测噪声地板，再定 MDE（最小可检测效应） |
+| 序贯/多重比较 | 防止"多试几次总能撞到显著" | 固定试验预算；用序贯检验或校正 |
+| 持久性 | 防止只在选择时好看 | 7/30 天复测，按流量画像分层 |
+| 能力扩展 | 防止只把已有能力"引出来" | 看 pass@k、困难任务切片，不只看均值 |
+
+#### RSI 税的记账
+
+RSI 税 = 自我改进过程本身消耗的成本，要与任务执行成本分开：
+
+```text
+RSI 税 = (GPU-hours × 单价 + agent token 成本 + 人工评审分钟 × 人力成本)
+         / 被接受的变更数
+```
+
+RSI Tax 论文在六个方法、两个模型上报告：验证占 RSI 税的 **74.8%–93.6%**；一个 bounded-note 基线在准确率上匹配或超过三种 RSI 方法，总 token 省 **65.6%–71.0%**。这条结论对 MaaS 的含义很直接：**如果验证不能复用、不能自动化，RSI 的账很难算正。**
+
+#### 停止规则
+
+出现以下任一情况，应该停止这一轮 RSI，而不是加大预算：
+
+- 连续 N 轮没有超过 MDE 的增益；
+- 接受率低于阈值，且拒绝原因集中在同一类验证器；
+- 单次接受成本超过增益的 2 倍；
+- 7 天复测发现增益消失；
+- 变更开始触碰硬约束（安全/财务/正确性）。
+
+### 24.6 落地路线：L0 → L3，分三波
+
+| 级别 | agent 能做什么 | 人做什么 | 适用 |
+|---|---|---|---|
+| L0 人工 | 无 | 分析、决策、执行 | 基线 |
+| L1 助手 | 读、分析、提议 | 执行、审批 | RCA、profile、文档 |
+| L2 沙箱闭环 | 跑实验、改沙箱、出证据 | 审批合并/发布 | 配置、kernel、缓存仿真 |
+| L3 受监督自治 | 自动合并低风险变更 | 设边界、审计、处理异常 | 告警阈值、低风险配置 |
+| L4 开放式 | 自改目标与架构 | 研究监督 | 不建议上生产 |
+
+三波建设，顺序不能跳：
+
+| 波次 | 建什么 | 入口条件 | 退出条件 |
+|---|---|---|---|
+| 第一波：只读 | RCA、profile 归因、文档、测试生成 | 有 trace、事故库、压测平台 | 建议采纳率、人工节省、零写权限 |
+| 第二波：沙箱 | 配置搜索、kernel、缓存仿真、路由离线搜索 | 有回放、统计门、预算 | 可复现、RSI 税可算、零生产写 |
+| 第三波：canary | 扩缩容参数、PD 配比、模型 canary、LoRA | 有 canary、回滚、SLO 门 | 误接受率、7 天持久性、回滚演练 |
+| 永不 | 安全/财务/正确性硬约束 | — | — |
+
+一个可执行的 90 天节奏：
+
+| 阶段 | 目标 | 交付物 |
+|---|---|---|
+| 0–30 天 | 把"看得见"补齐 | 变更-指标关联、实验注册表、负结果库 |
+| 31–60 天 | 把"沙箱"跑通 | 固定 workload 回放、统计门服务、预算 governor |
+| 61–90 天 | 把"canary"跑稳 | 1–2 个低风险变更的自动提案 + 人审合并；误接受率与回滚演练报告 |
+
+### 24.7 最小可运行闭环
+
+不要一上来就接生产。先用一个固定 workload 跑通"提案 → 实验 → 门 → 记录"。
+
+#### 实验配置
+
+固定模型、卡型与到达过程；候选只动 2–3 个轴，避免组合爆炸：
+
+```yaml
+# experiment.yaml（示意；引擎参数以官方文档为准）
+workload:
+  num_prompts: 200
+  input_len: 2048
+  output_len: 256
+  request_rate: 8        # 每秒请求数，泊松到达
+candidates:
+  - {max_num_seqs: 128, gpu_memory_utilization: 0.90, enable_prefix_caching: true}
+  - {max_num_seqs: 256, gpu_memory_utilization: 0.90, enable_prefix_caching: true}
+  - {max_num_seqs: 256, gpu_memory_utilization: 0.85, enable_prefix_caching: false}
+repeats: 3
+slo:
+  ttft_p95_ms: 800
+  itl_p95_ms: 60
+```
+
+#### 跑一组基线
+
+```bash
+vllm bench serve \
+  --model <model> \
+  --dataset-name random \
+  --num-prompts 200 \
+  --random-input-len 2048 \
+  --random-output-len 256 \
+  --request-rate 8 \
+  --percentile-metrics ttft,tpot,itl \
+  --metric-percentiles 50,95,99
+```
+
+应看到：200 条请求完成、0 个 5xx；输出里同时有 TTFT、ITL/TPOT 的 P50/P95/P99 与吞吐。把结果写入实验注册表，不要只截图。
+
+#### 统计门（示意）
+
+```python
+import math
+import statistics
+
+
+def mean_ci(xs, z=1.96):
+    m = statistics.mean(xs)
+    s = statistics.stdev(xs)
+    return m, z * s / math.sqrt(len(xs))
+
+
+def accept(baseline, candidate, mde=0.03, margin=0.02):
+    """示意：非劣 + 最小效应。生产应使用序贯检验与多重比较校正。"""
+    b, b_ci = mean_ci(baseline)
+    c, c_ci = mean_ci(candidate)
+    non_inferior = c >= b * (1 - margin)
+    improved = c > b * (1 + mde)
+    return non_inferior and improved, {
+        "baseline": b,
+        "candidate": c,
+        "baseline_ci": b_ci,
+        "candidate_ci": c_ci,
+    }
+```
+
+这段代码只用来解释"门"的形状，不是生产统计门。生产至少还要：固定试验预算、序贯检验、多重比较校正、按流量分层、7 天复测。
+
+#### 记录一次结果
+
+```yaml
+change_id: cfg-max-num-seqs-256
+experiment_id: exp-2026-11-17-001
+hypothesis: "提高 max-num-seqs 可提升高并发下的 goodput，且 ITL P95 不越界"
+predicted_gain: "goodput +5%"
+observed_gain: "goodput +1.2%，ITL P95 +8%"
+cost:
+  gpu_hours: 0.8
+  agent_tokens: 42000
+  human_minutes: 35
+decision: reject
+reason: "ITL P95 越过 SLO；增益小于 MDE"
+```
+
+这条记录本身就是 RSI 的"记忆"：下一次遇到同类候选，先查负结果库，不要重复烧 GPU。
+
+### 24.8 失败模式与反例
+
+| 失败模式 | 信号 | 对策 |
+|---|---|---|
+| 基准过拟合 | 公开 benchmark 涨，held-out 流量不涨 | 留 held-out；按流量分层；看困难切片 |
+| 仿真当生产 | 仿真 +8%，canary +0.5% | 仿真只用于剪枝/排序；上线必须 canary |
+| 增益不持久 | 第 1 天 +5%，第 30 天回基线 | 7/30 天复测；把持久性写进验收 |
+| 奖励黑客 | 指标涨了，但用户体验/成本变差 | 多目标门；正确性/成本独立检查 |
+| 无限循环 | agent 反复尝试同一类失败 | 步数/预算/熔断；负结果库 |
+| 权限越界 | agent 改到白名单之外 | allowlist + 短时令牌 + 双人审批 |
+| "RSI 剧场" | 每周都有实验，但没有一条进入生产 | 记接受率与单次接受成本；停下来修验证器 |
+
+**不要做**清单：
+
+- 不要让 agent 同时拥有"改代码 + 改配置 + 发布"三种权限；
+- 不要把公开 benchmark 分数当生产 SLA；
+- 不要在没有回滚演练的情况下开 canary；
+- 不要让"验证"只由提出变更的同一个 agent 完成；
+- 不要把计费、鉴权、租户隔离、缓存键放进自动化范围。
+
+### 24.9 与现有章节的分工
+
+| 现有页面 | 已覆盖 | 本章新增 |
+|---|---|---|
+| [0.6 智能体与上下文工程](/part0/agents-and-context-engineering) | harness 六职责、失败模式 | 把 harness 放进 RSI 闭环与经验库 |
+| [0.7 评测与基准](/part0/evaluation-and-benchmarks) | 指标、偏差、基准污染 | 统计门、持久性与能力扩展评估 |
+| [第 23 章 开放问题](/part4/open-problems) | 自调优等开放问题 | 把开放问题变成可执行闭环与判据 |
+| [配置搜索方法论](/part3/config-search-methodology-deep-dive) | 搜索空间、保真度、排序可靠性 | agent 如何跑搜索、如何记 RSI 税 |
+| [推理评测与质量闭环](/part4/eval-quality-loop) | A/B、样本量、回归门禁 | 把评测当作 RSI 的选择器 |
+| [模型发布、灰度与回滚](/part4/model-release-canary) | 版本向量、canary、回滚 | 自动合并的 guardrail 与责任边界 |
+| [可观测平台](/part3/observability-slo) | 指标、SLO、Prometheus | 作为 RSI 的反馈源与证据链 |
+| [第五部分](/part5) | 施工与验收 | 建好之后的持续迭代 |
+
+### 24.10 瓶颈、突破点与研究空白
+
+把案例放在一起看，结论并不乐观：**RSI 的能力已经出现，但"可持续、可审计、算得正"的 RSI 还没有。** 下面把瓶颈、突破点和空白分开写。
+
+#### 瓶颈：八个约束
+
+| 瓶颈 | 量化证据 | 在 MaaS 里的表现 | 当前边界 |
+|---|---|---|---|
+| 验证成本 | RSI Tax 报告验证占改进成本 74.8%–93.6%；bounded-note 基线比三种 RSI 方法省 65.6%–71.0% token | 压测、canary、正确性检查都要 GPU 与人 | 只在验证可复用、可自动化的环节做 |
+| 统计功效 | TRUST：贪心门 45.59% 的劣质更新被接受，统计门降到 2.78%；Third Eye：继续更新后效用再降 1.78pp | SLO 噪声、流量漂移、多租户干扰 | 必须重复、报 MDE、做 7/30 天复测 |
+| 能力扩展 vs elicitation | Elicitation or Expansion：pass@1 优势在更大尝试预算下可能反转，聚合增益掩盖困难任务缺口 | 公开 benchmark 涨，生产困难流量不涨 | 看 pass@k、困难切片、held-out 流量 |
+| 仿真/回放差距 | SIRIS：识别仿真器局限不等于能做对选择；InferaSim 的 ITL 中位误差 8.1% | 仿真最优 ≠ 生产最优 | 仿真只用于剪枝/排序，上线必须 canary |
+| 环境/任务供给 | RepoFactory 生成 10,159 个环境（17 个域）；WildAWM 合成 341 个长任务对 | MaaS 的"可验证任务"稀缺，造任务本身很贵 | 先复用压测/故障库，再谈合成 |
+| 生产状态/爆炸半径 | Herschel 的改动要 expert review；IAL-Scan 在 6,549 个仓库确认 68 个无限循环 | KV/路由/配额是状态，不是代码 | 生产变更保留人审与回滚 |
+| 迁移/泛化 | InfraRSI 用跨硬件经验库；配置搜索存在 TP×batch、PD×ISL/OSL 交互 | 一个集群最优 ≠ 另一个集群最优 | 经验库 + 按集群重算，不直接搬 |
+| 责任/安全 | Conitzer：RSI 仍缺清晰评估框架；生产自主变更没有可接受的安全案例 | 出错谁签字、谁向租户解释 | 硬约束一票否决，L3 只给低风险 |
+
+#### 突破点：八个方向
+
+| 方向 | 代表工作 | 为什么可能突破 | 还缺什么 |
+|---|---|---|---|
+| 验证器优先/形式化 | LARK 验证 9/10 个生产 kernel，并在第 10 个发现数据竞争；AlphaEvolve 用评估器闭环 | 把"测试通过"升级为"可证明/可差分" | 覆盖范围、编译/算子语义、规模化成本 |
+| 更便宜的高保真评估器 | InferaSim：11 个 anchor 9.1 GPU-hours 覆盖 226 个配置（实测 204 GPU-hours） | 把 RSI 税里的"验证"压下来 | 生产保真度；SIRIS 已证明仿真会骗人 |
+| 经验库与跨轮记忆 | SIM 在编码任务上比 harness-only 继续高 2.36 分（p=0.003）；InfraRSI 有跨硬件经验库 | 让后续轮次不从零开始 | 经验衰减、冲突消解、跨集群标准 |
+| 统计门与持久性 | TRUST 把劣质接受率降到 2.78%；Third Eye 把"立即增益"与"持续增益"分开 | 让"选"比"生"更可靠 | 在线序贯检验、多目标、长期复测 |
+| 环境合成/基准 | RepoFactory 10,159 个环境；WildAWM 341 个长任务；ServerBench 评测 serving 设计 | 解决"没有可验证任务" | MaaS 专属 hidden workload、多租户 SLO |
+| 模型-harness 联合优化 | JoMoHa 平均 70.3%、ALFWorld 97.0%；MaD-RSI 用多模型失败轨迹优化共享 harness | 避免"只改模型"或"只改 harness"的局部最优 | 生产成本、跨模型稳定性 |
+| 免评估/结构信号 | ELITE 在 SWE-bench Pro 60.0% → 85.6%，不做候选下游评估 | 直接砍掉最贵的验证项 | 正确性保证；只适合结构可判的任务 |
+| 生产归因/变更观测 | Herschel 6 个月 17,000 条 trace，23% 发现低效；按需 profiling 开销低 | 让"改了什么、为什么变"可追溯 | 开放标准；跨厂商 trace/变更 ID |
+
+#### 研究空白：MaaS 视角
+
+1. **没有公开的生产级 MaaS RSI 基准**：ServerBench 评的是"设计 serving 系统"，Herschel 是内部生产系统；两者都不是"在真实多租户 SLO 下持续改平台"的公开基准。
+2. **没有标准的变更溯源/实验注册表**：`change_id`、预测 vs 实测、负结果库，目前靠团队自建；没有跨平台约定。
+3. **没有跨集群/跨硬件的迁移保证**：InfraRSI 的经验库是训练侧；推理侧的最优配置强依赖负载与卡型。
+4. **没有可接受的安全案例**：Conitzer 指出连评估框架都不清晰；生产自主变更的签字、审计、责任边界仍是空白。
+5. **没有服务侧的 RSI 税记账口径**：现有 RSI Tax 是通用 agent 任务；MaaS 要加 GPU-hours、canary 流量、人审分钟。
+6. **没有 KV/租户隔离的验证器套件**：缓存键、TTL、跨租户隔离这些"静默错误"最难验，也最需要标准化。
+
+#### 时间判断
+
+| 时间 | 可能落地 | 依据 |
+|---|---|---|
+| 12–18 个月 | 测试生成、配置搜索、带形式化/差分门的 kernel、RCA 助手 | TestGen-LLM、InferaSim、LARK、EviRCA 已有生产/基准证据 |
+| 2–3 年 | 路由/扩缩容的闭环提案 + 人审合并；跨集群经验库 | ServerBench、InfraRSI、Herschel 的形态可复制，但验证器仍缺 |
+| 3–5 年 | 低风险变更的受监督自治；跨硬件迁移 | 取决于验证器标准化、RSI 税下降、安全案例 |
+| 开放式 | 平台自改目标与架构 | 研究阶段；没有生产案例 |
+
+**本章的判断**：未来 12–18 个月最值得投入的不是"更强的 agent"，而是三件基础设施——**可复用的验证器、可追溯的实验注册表、可信的统计门**。这三件不补齐，RSI 只会停留在演示。
+
+### 24.11 硬件 RSI：设计可以递归，制造不能
+
+"硬件 RSI"常被混成一句话。先把三种东西分开，否则会得出错误结论：
+
+| 层次 | 反馈信号 | 单轮周期 | 可行性 | 例子 |
+|---|---|---|---|---|
+| 设计级 | 仿真、形式化、FPGA 原型、PPA | 小时到天 | **高** | RTL 生成、floorplan、ECO、验证 |
+| 可重构级 | 比特流下载、板级测试 | 秒到分钟 | **高，但有性能/能耗代价** | FPGA、可重构加速器 |
+| 制造级 | 流片、封装、测试、良率 | 周到月 | **低：资本密集、低频** | 新工艺、mask、fab |
+
+**结论先行**：硬件 RSI 在**设计级**有可行路径，在**可重构级**天然成立；在**制造级**不是"递归自我改进"，而是"高成本、低频的版本迭代"。把三者混为一谈，就会把"AI 能改 RTL"误读成"芯片能像软件一样每天迭代"。
+
+还有一条更长的回路：**AI 设计更好的芯片 → 更好的芯片加速 AI 训练/推理 → 更强的 AI 设计芯片**。这是硬件 RSI 的"飞轮"，但每转一圈要经历架构、RTL、验证、流片、封装、量产，通常是 2–4 年。它是**慢递归**，不是软件式的快递归；这也是为什么硬件 RSI 的瓶颈最终落在验证与制造，而不是"模型会不会写 RTL"。
+
+#### 设计级：已经有什么
+
+| 工作 | 做了什么 | 结果（原文口径） | 说明了什么 |
+|---|---|---|---|
+| AlphaChip | RL 做芯片 floorplanning | Nature 论文；作者 2024 年称已部署在 Alphabet 的多代芯片并被外部芯片厂采用；同时存在对评测可复现性的争议 | AI 可以改进物理设计，但"部署"与"可复现"要分开看 |
+| AI-HDL | 学生用 LLM 生成/迭代 Verilog，工具链做仿真、综合、时序、物理验证 | 两届从 172 增至 604 人；68.7% 无 Verilog 经验；2 个获奖设计在 SkyWater 130nm 完成 sign-off、零 DRC/LVS 违规并送交流片 | 设计入口在民主化，但"完成率"仍是瓶颈；送交流片 ≠ 硅验证 |
+| Nova-SI | 工业级 floorplanning agent | 99 个 macro 占约 71% 的 L 形区域；39 份布局；综合质量分 57.97，最强通用 agent GPT-6 Astra 为 31.17 | 物理设计的质量要由下游拥塞/时序证明，不是"工具跑通" |
+| Learn the Interface | 比较高抽象配置与直接生成 RTL | 配置表示零训练通过率 0.83；直接 RTL 最多 0.17；512-bit 设计 flat Verilog 需 44,237 token，配置仅 69 token；小模型 + 生成器达 0.89 形式等价，推理能耗约为 32B 模型的 1/1600 | **表示比训练更重要**；硬件 RSI 的突破口可能在"学接口，不学实现" |
+| BTTF | 用 agent 做 RTL 验证与波形调试 | 约 74.6% 的 EDA 研究集中在静态 RTL 生成；BTTF 在 150 条查询上 95.33% 执行准确率 | 验证是被低估的主战场，也是 RSI 的验证器来源 |
+| SECRTL-GEN | 评估 LLM 生成 RTL 的功能与安全 | 五个前沿模型功能测试通过约 73%–79%，安全测试仅 14%–35%；更强的功能模型并不更安全 | 流片后无法打补丁；安全必须前移为硬门 |
+| SpecRead | 分离"读懂规格"与"写出 RTL" | 3B 模型总体 33.2%；矛盾检测的假阳性率 51.2% | 规格理解是独立瓶颈，不能靠代码生成掩盖 |
+| WaveletECO | 闭环物理 ECO 修复 | 22 个设计、594 次评估；本地 9B 策略 79.63，GPT-6 Astra 77.44；INT8 推理成本约为后者的 1/147 | 专用小模型 + 闭环工具可以显著降本 |
+
+这些案例的共同点：**改动被限制在可验证的抽象层**（配置、RTL、floorplan、ECO、测试），验证器是仿真/形式化/物理检查，人在 sign-off 处。它们没有一个是"agent 自己决定流片"。
+
+严格说，这些多数是**AI 辅助设计/闭环优化**，不是严格意义的 RSI：要称为 RSI，还需要"经验库 + 策略更新"。AlphaChip 的预训练与经验复用、AI-HDL 的迭代 refine 更接近 RSI，但仍有人审与固定流程。
+
+#### 硬件 RSI 的瓶颈
+
+| 瓶颈 | 证据 | 为什么难 | 对 RSI 的含义 |
+|---|---|---|---|
+| 反馈周期与成本 | 设计到硅是周到月；制造级是资本密集 | 不能像软件一样每天试错 | RSI 税极高，只能做少量高价值实验 |
+| 验证 | 功能、形式化、DFM、DFT、安全、封装都要过；BTTF 指出验证研究不足 | 验证比生成更贵，且错误不可逆 | 验证器是第一瓶颈，不是模型 |
+| 规格理解 | SpecRead 的 33.2% 与 51.2% 假阳性 | 规格本身有歧义、跨文档、隐含约束 | "写对"之前先"读懂" |
+| 安全 | SECRTL-GEN 功能 73%–79%、安全 14%–35% | 流片后不能打补丁；供应链/IP 风险 | 安全必须是硬门，不能是后处理 |
+| 表示/抽象 | flat RTL 44,237 token vs 配置 69 token | 原始 RTL 又长又难验证 | 突破口在更高层抽象与生成器 |
+| 物理下游 | Nova-SI：相同利用率可能掩盖不同局部拥塞 | 质量要等下游实现才显现 | 仿真/代理指标不能替代物理验证 |
+| 数据/PDK/IP | 公开数据少，PDK/IP 多为专有 | 不能像软件那样抓 GitHub | 环境与数据供给是长期约束 |
+| 制造/良率 | 新工艺、mask、封装、测试 | 不是算法问题 | 制造级 RSI 不成立 |
+
+#### "芯片像 3D 打印"：一半成立，一半不成立
+
+| 维度 | 3D 打印 | 领先制程芯片 | 判断 |
+|---|---|---|---|
+| 定制粒度 | 单个物体 | 一套 mask + 整套工艺 | 芯片的"定制"是 mask 级，不是喷嘴级 |
+| 周期 | 小时 | 设计月级 + 流片/封装月级 | 设计可"分钟级"，硅不可以 |
+| 起步成本 | 几百到几万美元 | mask/tapeout 数百万到数千万美元量级（公开行业估算，随节点变化） | 不是桌面级 |
+| 物理 | 加法制造 | 光刻、掺杂、沉积、CMP、封装 | 原理不同，不能类比"打印" |
+| 验证 | 几何/材料 | 功能、形式化、DFM、DFT、安全、可靠性 | 验证成本远高于打印 |
+| 失败成本 | 低，可重打 | 高，可能报废整批 | 试错经济学完全不同 |
+| 规模 | 单件/小批 | 量产摊薄 | 小批量芯片仍贵 |
+
+**成立的部分**：在**原型、教学、小批量、成熟节点**上，确实出现了"3D 打印式"的民主化——Tiny Tapeout 用共享 shuttle 把"从想法到 GDS"压到分钟级，AI-HDL 让没有 Verilog 经验的学生完成 Sky130 sign-off 并送交流片；开源 PDK 与 MPW 把起步成本降到小团队可承受。但注意：**GDS 分钟级 ≠ 硅片分钟级**，流片与封装仍是周/月级。
+
+**不成立的部分**：领先制程的 AI 芯片不是"打印"出来的。它需要 EUV 光刻、昂贵 mask、良率工程、先进封装和长周期验证；这些是资本与工艺壁垒，不是 agent 能递归绕过的。所谓"定制芯片像 3D 打印"，更准确的版本是：**设计像 3D 打印一样被民主化，制造像航空发动机一样被集中化。**
+
+#### 规划：2026–2030
+
+| 时间 | 硬件 RSI 的可行形态 | 不该做什么 | 判据 |
+|---|---|---|---|
+| 2026–2027 | AI 辅助 RTL/验证、FPGA 原型、MPW 小批量、floorplan/ECO agent | 不要让 agent 决定流片；不要把仿真通过当硅验证 | 设计周期、验证覆盖率、first-pass silicon |
+| 2027–2029 | 专用小模型 + 闭环 EDA、形式化验证、chiplet/先进封装设计 | 不要承诺"领先制程 3D 打印" | PPA、良率、封装良率、安全覆盖 |
+| 2029–2032 | AI 架构搜索 + chiplet 组装 + 数字孪生；成熟节点"打印式"小批量 | 不要假设制造级递归 | 设计-制造闭环时延、单位成本 |
+| 2032+ | 设计级 RSI 可能高度自动化；制造级仍受 fab/工艺约束 | 不要用"软件速度"预测硅 | 资本开支、工艺节点、良率 |
+
+#### 对本书与 MaaS 团队的建议
+
+1. **不要为 RSI 自研 ASIC**：先用 GPU/FPGA 验证闭环；只有出货量、功耗或成本曲线明确需要时，才谈定制硅。
+2. **把"硬件变更面"限定在可重构层**：FPGA bitstream、kernel、编译器 flag、chiplet 配置；不要碰 mask/工艺。
+3. **验证器优先**：形式化/差分/安全测试在硬件里不是可选项；流片后没有"回滚"。
+4. **用 MPW/开源 PDK 做实验**：Tiny Tapeout、Sky130 适合原型与教学，不适合领先制程 AI 芯片。
+5. **关注三条突破线**：高抽象表示（配置/生成器）、形式化验证、chiplet/先进封装；这三条比"更大的 agent"更接近现实。
+6. **指标要换**：设计周期、验证覆盖率、first-pass silicon、PPA、单位成本、安全覆盖；不是"生成了多少 RTL"。
+
+更完整的逐任务评分、成本-周期模型与决策树见[深挖 · 硬件 RSI](/part6/hardware-rsi-deep-dive)；想动手的读者从[实验 20 · 丐版 RSI 芯片](/labs/rsi-chip-lite)开始。
+
+**本节判断**：**硬件 RSI 在设计级/可重构级有可行路径，制造级不成立。** 前者已有 AI 闭环设计案例，但多数仍是人审的闭环优化；后者是资本密集的慢循环。 "未来的定制芯片像 3D 打印"在原型/小批量/成熟节点上会越来越像，在领先制程 AI 芯片上不会——至少 2030 年前不会。
+
+## 小结
+
+- **RSI 不是无人化**：它是"可验证闭环 + 有界自治"；硬约束仍然一票否决。
+- **先分三层**：权重级不写；harness 级与平台级才是本书的范围。
+- **先看五道门**：验证器、可逆性、爆炸半径、可归因、责任；再决定 L1/L2/L3。
+- **统计门与 RSI 税都要算**：贪心门会把 45.59% 的劣质更新当改进；验证占成本大头，算不正就不要扩大自治。
+- **硬件 RSI 只到设计/可重构级**：制造级是慢循环；"芯片像 3D 打印"在原型/小批量成立，在领先制程不成立。
+
+## 参考资料
+
+- [SWE-bench: Can Language Models Resolve Real-World GitHub Issues?（ICLR 2024）](https://arxiv.org/abs/2310.06770)
+- [SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution（NeurIPS 2025）](https://arxiv.org/abs/2502.18449)
+- [Darwin Gödel Machine: Open-Ended Evolution of Self-Improving Agents（arXiv:2505.22954，预印本）](https://arxiv.org/abs/2505.22954)
+- [Evaluation-Free Recursive Self-Improvement for Coding Agents（arXiv:2611.21056，预印本）](https://arxiv.org/abs/2611.21056)
+- [ServerBench: How can your coding agents design specialized LLM serving systems?（arXiv:2611.06841，预印本）](https://arxiv.org/abs/2611.06841)
+- [Herschel: Continuous Optimization of Production LLM Inference through On-Demand Profiling（arXiv:2609.40247，预印本）](https://arxiv.org/abs/2609.40247)
+- [InfraRSI: Harnessing Recursive Self-Improvement for Training Infrastructure（arXiv:2611.11558，预印本）](https://arxiv.org/abs/2611.11558)
+- [The RSI Tax: When Recursive Self-Improvement Is Not Worth the Cost（arXiv:2611.13524，预印本）](https://arxiv.org/abs/2611.13524)
+- [Trustworthy Recursive Self-Improvement with Statistical Guarantees（arXiv:2611.10787，预印本）](https://arxiv.org/abs/2611.10787)
+- [Third Eye: Beyond Immediate Gains in Recursive Self-Improvement（arXiv:2611.12988，预印本）](https://arxiv.org/abs/2611.12988)
+- [Elicitation or Expansion? Demystifying Gains from Agent Harness Optimization（arXiv:2610.27889，预印本）](https://arxiv.org/abs/2610.27889)
+- [ROCm InferaSim: Cut LLM Serving Trial Costs and Deploy the Best Configuration（arXiv:2611.04032，预印本）](https://arxiv.org/abs/2611.04032)
+- [AlphaEvolve: A coding agent for scientific and algorithmic discovery（arXiv:2506.13131，白皮书）](https://arxiv.org/abs/2506.13131)
+- [LARK: Lean-Assisted Reasoning for LLM-Generated GPU Kernels（arXiv:2611.02028，预印本）](https://arxiv.org/abs/2611.02028)
+- [AIOpsLab: A Holistic Framework to Evaluate AI Agents for Enabling Autonomous Clouds（arXiv:2501.06706，预印本）](https://arxiv.org/abs/2501.06706)
+- [EviRCA: Decoupling Evidence Extraction from Reasoning for Microservice Root-Cause Analysis（arXiv:2609.19825，预印本）](https://arxiv.org/abs/2609.19825)
+- [When Agents Do Not Stop: Uncovering Infinite Agentic Loops in LLM Agents（arXiv:2607.01641，预印本）](https://arxiv.org/abs/2607.01641)
+- [Measuring AI Ability to Complete Long Software Tasks（NeurIPS 2025）](https://arxiv.org/abs/2503.14499)
+- [Is Recursive Self-Improvement Safe?（IEEE Intelligent Systems，待刊）](https://arxiv.org/abs/2611.10261)
+- [Automated Unit Test Improvement using Large Language Models at Meta（FSE 2024）](https://arxiv.org/abs/2402.09171)
+- [From Repositories to Training Environments: Scaling Long-Horizon Coding Agents with Environment Evolution Loop（arXiv:2611.21152，预印本）](https://arxiv.org/abs/2611.21152)
+- [Agent World Model in the Wild: Computer-Use Agent Environment Synthesis（arXiv:2610.26828，预印本）](https://arxiv.org/abs/2610.26828)
+- [Self-Improvement Memory Enables Continual Recursive Self-Improvement（arXiv:2611.18856，预印本）](https://arxiv.org/abs/2611.18856)
+- [JoMoHa: Joint Model--Harness Optimization with Reinforcement Learning（arXiv:2611.11499，预印本）](https://arxiv.org/abs/2611.11499)
+- [Meta²: Precomputing Reusable Knowledge for Online Harness Evolution in Long-Horizon Agents（arXiv:2611.05139，预印本）](https://arxiv.org/abs/2611.05139)
+- [HGM-Dual: Lineage-Aware Guided Agent Harness Optimization for Long-Horizon Planning（arXiv:2610.30042，预印本）](https://arxiv.org/abs/2610.30042)
+- [MaD-RSI: Model-as-Data for Recursive Self-Improvement of Agent Harnesses（arXiv:2610.28201，预印本）](https://arxiv.org/abs/2610.28201)
+- [BOXBOX: Recursive Harness Self-Improvement for Long-Running Performance Optimization（arXiv:2611.09218，预印本）](https://arxiv.org/abs/2611.09218)
+- [A Survey of Self-Evolving Agents: What, When, How, and Where to Evolve on the Path to Artificial Super Intelligence（TMLR 2026）](https://arxiv.org/abs/2507.21046)
+- [That Chip Has Sailed: A Critique of Unfounded Skepticism Around AI for Chip Design（arXiv:2411.10053）](https://arxiv.org/abs/2411.10053)
+- [From Prompts to Silicon: Scaling LLM-Assisted Chip Design with the AI Hardware Design League（arXiv:2610.18891，预印本）](https://arxiv.org/abs/2610.18891)
+- [Evaluating AI Agents for Industrial-Level Chip Floorplanning（arXiv:2611.12048，预印本）](https://arxiv.org/abs/2611.12048)
+- [Learn the Interface, Not the Implementation: Output Representation Dominates Training Regime in LLM-Based RTL Generation（arXiv:2610.25881，预印本）](https://arxiv.org/abs/2610.25881)
+- [Back to the Future: Rethinking EDA Infrastructure for Agentic Systems in Chip Design Verification（arXiv:2610.06790，预印本）](https://arxiv.org/abs/2610.06790)
+- [Unsaid, Unsafe? Implicit Security Obligations in LLM-Based RTL Code Generation（arXiv:2608.26588，预印本）](https://arxiv.org/abs/2608.26588)
+- [SpecRead: A Benchmark for Measuring Whether Language Models Understand Hardware Specifications（arXiv:2609.33699，预印本）](https://arxiv.org/abs/2609.33699)
+- [WaveletECO: A Closed-Loop Physical ECO Platform and a Specialized Local Language Model（arXiv:2609.23444，预印本）](https://arxiv.org/abs/2609.23444)
+- [Tiny Tapeout: open shuttles for low-cost chip prototyping](https://tinytapeout.com/)

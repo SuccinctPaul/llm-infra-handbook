@@ -71,7 +71,9 @@ Q 32KB + K 16KB + V 16KB + acc 64KB ≈ 128KB
 
 ## 2. Triton 前向实现
 
-### 2.1 完整 kernel（简化版，单头、连续 KV）
+### 2.1 概念伪码（单头、连续 KV；不可直接用于生产）
+
+> **边界声明**：下面的代码只表达 online softmax 的数据流，不是完整可运行的 Triton kernel。它省略了 batch/head base offset、Q/K/V/Out 的完整 stride、边界 mask、尾块处理和全 mask 行保护；不要直接复制到生产或把它当作性能结果。完整实现必须先通过 §2.3 的 B>1/H>1、非整块长度和数值对照验收。
 
 ```python
 import torch, triton, triton.language as tl
@@ -88,7 +90,9 @@ def _attn_fwd(Q, K, V, Out,
     start_m = tl.program_id(0)
     off_h = tl.program_id(1)
 
-    q_offset = off_h * stride_qm * 0   # 多头时改成 off_h * stride_qh
+    # 概念占位：真实布局必须显式传入 b/h 的 base offset，不能乘 0。
+    # 例如：q_offset = b * stride_qb + h * stride_qh；K/V/Out 也要分别计算。
+    q_offset = 0
     Q_blk = tl.make_block_ptr(
         base=Q + q_offset, shape=(N_CTX, HEAD_DIM),
         strides=(stride_qm, stride_qk),
@@ -110,6 +114,7 @@ def _attn_fwd(Q, K, V, Out,
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
 
+    # 概念伪码：真实实现必须使用 boundary_check=(0, 1)，并对尾部 Q 行做 mask。
     q = tl.load(Q_blk)
     q = (q * sm_scale).to(tl.float16)
 
@@ -135,7 +140,8 @@ def _attn_fwd(Q, K, V, Out,
         K_blk = tl.advance(K_blk, (BLOCK_N, 0))
         V_blk = tl.advance(V_blk, (BLOCK_N, 0))
 
-    acc = acc / l_i[:, None]
+    # 真实实现必须保护 l_i == 0（例如空序列/全 mask 行），否则会产生 NaN。
+    acc = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
     O_blk = tl.make_block_ptr(
         base=Out + q_offset, shape=(N_CTX, HEAD_DIM),
         strides=(stride_om, stride_ok),
@@ -144,7 +150,9 @@ def _attn_fwd(Q, K, V, Out,
     tl.store(O_blk, acc.to(tl.float16))
 ```
 
-启动：
+> **不可运行项再次确认**：本段没有提供完整的 batch/head strides，也没有在 `tl.load` 上实现 `boundary_check`、K/V 尾块 mask 或全 mask 行的稳定输出。因此这里的启动片段只用于说明 grid 形状，不应执行；真实 kernel 需要先补齐这些字段并通过 §2.3 的对照测试。
+
+启动（概念 grid，仅用于说明）：
 
 ```python
 grid = (triton.cdiv(N_CTX, BLOCK_M), batch * heads)
@@ -172,6 +180,19 @@ BF16 的 `atol=1e-2` 是常见口径；FP16 可以收紧到 `1e-3`。**先对齐
 | FP16 累加 | 长序列误差累积 | `acc` 用 FP32，`p` 转 FP16 再乘 V |
 | 因果掩码边界 | 最后一块多算/少算 | 用全局 `offs_m` 与 `start_n + offs_n` 比较 |
 | `HEAD_DIM` 非 16 倍数 | 编译失败或性能差 | padding 到 16/32/64/128 的倍数 |
+
+### 2.3 完整实现的最小验收矩阵
+
+只有补齐真实布局、mask 和尾块后，才允许把 kernel 标为可运行。至少跑下面四组对照；每组保存 shape、dtype、seed、GPU、Triton/CUDA 版本和 `torch.testing.assert_close` 的 max/percentile 误差：
+
+| 用例 | 必测条件 | 通过标准 |
+|---|---|---|
+| 多 batch | `B>1`、不同 batch 的输入不相同 | 改变 batch 0 不影响 batch 1；与 SDPA 对齐 |
+| 多头 | `H>1`，至少两个 head 的 Q/K/V 不同 | 不同 head 不读取同一 base offset；与 SDPA 对齐 |
+| 尾块 | `N_CTX` 不是 `BLOCK_M/BLOCK_N` 的整数倍 | 无越界、无 NaN，输出 shape 正确 |
+| 全 mask/空行 | 构造没有合法 key 的行或空序列 | 明确定义输出（通常为零或显式拒绝），不能产生 NaN |
+
+`tl.load`/`tl.store` 必须为 Q/K/V/Out 的尾块提供 boundary mask；真实实现还要显式传 `stride_qb/stride_qh/stride_kb/stride_kh/stride_vb/stride_vh/stride_ob/stride_oh`（具体布局按目标实现确定）。
 
 ## 3. split-KV decode
 

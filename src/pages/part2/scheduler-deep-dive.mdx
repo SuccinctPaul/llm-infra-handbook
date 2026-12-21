@@ -11,7 +11,9 @@ sidebar_position: 2.6
 ## 1. 问题定义
 
 
-> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+> **口径**：本页数字均来自公开来源或一阶模型的特定条件（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。V1 的策略、默认值和 flag 随版本演进：请在部署记录中冻结引擎 tag/commit、硬件/驱动、模型 revision，并以该版本官方文档、源码和 `/metrics` 为准。
+>
+> **延迟定义**：本文统一采用 `TTFT = 排队 + prefill +（PD 分离时）KV 传输 + 首个 decode step`；因此 `E2E = TTFT + (OSL - 1) × ITL + 尾部下发时间`。若某工具把排队或首个 decode step 排除在 TTFT 外，必须在报告中显式标注，不能再次相加。
 每个 step，调度器要决定：
 
 ```text
@@ -63,7 +65,7 @@ def schedule_step(self):
 
 三个要点：
 
-1. **decode 优先**是 V1 的默认策略——保证 ITL，代价是 TTFT 略升；
+1. 在本页所指的 V1 版本与配置中，**decode 优先**是观察到的策略——它通常保护 ITL，代价可能是 TTFT 上升；升级或改变调度策略后必须以源码/trace复核；
 2. **分块是预算的自然结果**：长 prompt 装不进剩余预算就切片，下次继续；
 3. **KV 检查在接纳之前**，避免分配后立刻抢占的抖动。
 
@@ -84,7 +86,7 @@ TTFT / TTFT_opt = max(n*, B+C) / C ，其中 C = T − B
 ITL P99 ≈ t(T) = max( 2·P_active·T/F_eff , W_bytes/Bw_eff )
 ```
 
-第二式值得单独记：**预算就是 ITL P99 的硬上界**——这一步最多塞这么多 token，最坏也就这么慢。所以"预算大导致 ITL 差"不是模糊经验，而是可以直接反解的上限：8B FP16 单卡、T=8192 时 `t(T) ≈ 266 ms`，任何"ITL 目标 30 ms"的说法都与这个配置不相容。
+第二式是一个**指定假设下的上界估算**，不是所有引擎的 ITL 定律：在 8B FP16 单卡、给定有效算力/带宽、未计 kernel 融合、batch 复用和调度重叠的算例中，T=8192 可能得到 `t(T) ≈ 266 ms`。实际 ITL 必须用目标版本的 step trace 与 SLO 压测验证；不能仅凭这个算例否定 30 ms 目标。
 
 调优方法：**先固定 SLO（如 ITL ≤ 30ms），用第二式反解预算上限，再用第一式确认 TTFT 没被切得过碎**——这就是"在约束下求最大吞吐"的工程版本。
 
@@ -121,7 +123,7 @@ TBO（重叠）：     decode 预算 B 与 prefill 预算 C 分离，
 
 公平性决定"谁先走"，deadline 与准入决定"要不要让它进来"。两者是独立的机制：不设 deadline，公平策略只是在错误的请求集合里排序；不设准入，deadline 只能靠抢占兑现——而 decode 中抢占 = recompute 全损。
 
-**SLO 分解**。端到端延迟 = 排队 W + TTFT 段 + OSL × ITL。把 P99 SLO 拆到每段：
+**SLO 分解**。按本页口径，`TTFT` 已包含排队、prefill、传输和首个 decode step，所以不能再把排队或首 token 计算重复加到 E2E。端到端延迟为 `E2E = TTFT + (OSL - 1) × ITL + 尾部下发时间`。把 TTFT 内部再拆成排队、prefill、传输和首步，用同一 trace 的时间戳计算 P99：
 
 ```text
 TTFT_deadline = SLO_P99 − t_prefill(ISL) − t_transfer（PD 分离时 + 20.5 篇时延分解）
@@ -134,9 +136,12 @@ ITL_deadline  = ITL SLO → 反解峰值批上限（token 预算章的 B_max）
 W_est = ⌈Q_tokens / C⌉ × t_prefill        # Q_tokens=队列 token 预算占用, C=每步预算
 准入: W_est + t_prefill + t_transfer ≤ TTFT_deadline
 
-例: 队列 30×2k = 61440 tok, C=8192 → 8 步 × 72 ms = 576 ms
-    576 + 72 + 54(全量后传) = 702 ms > 500 → 拒绝第 31 个请求
-    同队列但逐层流水(t_transfer≈1 ms): 649 ms 仍超 → 队列深到这个程度，流水线也救不了
+例（仅为 70B GQA / 8×H100、指定有效带宽和 `t_prefill=72 ms` 的一阶算例）：
+    队列 30×2k = 61440 tok, C=8192 → 8 步 × 72 ms = 576 ms
+    若该实现把全量传输计入 TTFT，`W_est + t_prefill + t_transfer`
+    = 576 + 72 + 54 = 702 ms > 500 → 拒绝后续请求
+    若采用逐层流水（假设 `t_transfer≈1 ms`），同一粗估仍为 649 ms；
+    实际应从 trace 读取排队、prefill、传输和首步时间，不能把这些示例数字当通用阈值
 ```
 
 三条工程纪律：

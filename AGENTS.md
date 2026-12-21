@@ -27,15 +27,16 @@ src/pages/
 ├── part3/                 第三部分 平台层：把引擎变成可运营的 MaaS
 ├── part4/                 第四部分 生态实践层：业界怎么做 · 端到端调优
 ├── part5/                 第五部分 自建机房生产级 MaaS（Capstone，5.1–5.11）
+├── part6/                 第六部分 RSI 自动化：系统迭代闭环（第 24 章）
 ├── delivery/              服务商篇：平台交付与代运营（6.1–6.10）
 ├── deploy-eng/            部署工程篇：交付现场技术参考（7.1–7.13）
-├── labs/                  实战实验室：19 个从零到生产的实验
+├── labs/                  实战实验室：20 个从零到生产的实验
 ├── appendix/              附录 A–H：术语表、参考资料、开源清单、基准、学习路径、代码映射、FAQ、速查卡片
 └── reference/             参考：API 索引、指标、连接器、配置词典、规格速查
 
 public/diagrams/         理论层的 SVG 图（attention、Transformer、三要素、生命周期与总览）
 
-structure.md               全书结构总纲（理论基础层 + 五部分 + 服务商篇 + 部署工程篇 + 附录 A–H），与实现同步
+structure.md               全书结构总纲（理论基础层 + 五部分 + 第六部分 RSI + 服务商篇 + 部署工程篇 + 附录 A–H），与实现同步
 ```
 
 页面命名：
@@ -47,7 +48,7 @@ structure.md               全书结构总纲（理论基础层 + 五部分 + �
 | 深挖页 | `partN/*-deep-dive.mdx` | `part1/attention-and-rope-deep-dive.mdx` |
 | 部分导言 | `partN/index.mdx` | `part3/index.mdx` |
 
-第零部分的 H1 是 `0.N 标题`，不是 `第 N 章`；它不参与 ARC-008 的 1–23 章对账，但必须登记 sidebar 与 `structure.md` §2.0.0。`0.10` 起的 `sidebar_position` 用引号保持两位小数。
+第零部分的 H1 是 `0.N 标题`，不是 `第 N 章`；它不参与 ARC-008 的 1–24 章对账，但必须登记 sidebar 与 `structure.md` §2.0.0。`0.10` 起的 `sidebar_position` 用引号保持两位小数。
 
 ## 2 · 命令
 

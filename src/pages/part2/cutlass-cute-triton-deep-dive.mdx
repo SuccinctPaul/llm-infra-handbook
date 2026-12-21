@@ -10,15 +10,15 @@ sidebar_position: 2.27
 >
 > 版本快照：CUTLASS 3.x、Triton 3.x、CUDA 12.x。API 与目录结构随版本变化，以官方仓库与文档为准（具体参数以官方文档为准）。
 >
-> **口径**：本页的加速比都是"相对 cuBLAS / SDPA 的比值"，来自公开文档与作者复现的混合；不同 GPU、CUDA、CUTLASS 版本不可直接比较。
+> **口径**：本页的加速比都是"相对 cuBLAS / SDPA 的比值"，来自公开文档与作者复现的混合；不同 GPU、CUDA、CUTLASS 版本不可直接比较。性能数字只作候选起点，选型前必须冻结 GPU/驱动/CUDA/CUTLASS/Triton 版本、shape、dtype、mask、warmup、重复次数和 SLO。
 
 ## 0. 一张图看懂三者分工
 
 ```text
-cuBLAS      闭源，形状标准时最快，不可改
+cuBLAS      闭源，先作为标准基线；是否最快要在目标 shape/dtype 上实测
 CUTLASS     开源 C++ 模板库，可改 tile/pipeline/epilogue，编译期展开
 CuTe        CUTLASS 3.x 的布局与张量代数层，描述“数据怎么排、指令怎么切”
-Triton      Python DSL，块级编程，运行时 JIT，改起来最快，极限性能略低
+Triton      Python DSL，块级编程，运行时 JIT；开发快，性能取决于编译器和配置
 ```
 
 选择顺序通常是：**cuBLAS → CUTLASS → Triton → 手写 CUDA**。越往后越自由，也越容易把时间花在错误的地方。
@@ -153,6 +153,8 @@ CUTLASS 用 `LinearCombination` 或 `EpilogueVisitorTree` 描述；Triton 则直
 ### 5.1 一个最小 matmul
 
 ```python
+# 概念伪码：不是可直接复制的生产kernel。固定Triton/CUDA/GPU版本后，
+# 还需要补dtype、stride、边界、NaN和torch.mm对照测试。
 import torch, triton, triton.language as tl
 
 @triton.jit
@@ -170,8 +172,17 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BK)):
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BK, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BK, other=0.0)
+        k_mask = offs_k < (K - k * BK)
+        a = tl.load(
+            a_ptrs,
+            mask=(offs_m[:, None] < M) & k_mask[None, :],
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptrs,
+            mask=k_mask[:, None] & (offs_n[None, :] < N),
+            other=0.0,
+        )
         acc += tl.dot(a, b)
         a_ptrs += BK
         b_ptrs += BK * N
@@ -202,25 +213,27 @@ matmul_kernel[grid](a, b, c, M, N, K, BM=128, BN=128, BK=32)
 
 三个坑：
 
-1. `key` 只包含运行时形状，不包含 dtype；换 dtype 会复用错误配置。
-2. 第一次运行包含编译与 autotune 开销，基准测试要预热。
-3. autotune 在真实服务里可能触发编译抖动；生产上应把选好的配置写成固定值。
+1. `key` 只包含运行时形状，不包含 dtype、设备架构和布局约束；实际实现应按 dtype/SM 架构拆分 kernel 或把这些维度纳入外部配置，不能跨配置复用结果。
+2. 第一次运行包含编译与 autotune 开销，基准测试要预热并记录缓存命中状态。
+3. autotune 在真实服务里可能触发编译抖动；生产上应保存目标 shape/dtype/架构的结果并在部署前预热，必要时固化配置。
+
+> 本节配置只是示例候选。`num_stages`、`num_warps`、SMEM、寄存器和 occupancy 受 GPU 架构与 Triton/CUDA 版本影响；切换架构或 dtype 后必须重新扫描。
 
 ### 5.3 Triton 与 CUTLASS 的差异
 
 | 维度 | CUTLASS | Triton |
 |---|---|---|
 | 抽象 | 布局代数 + 模板组合 | 块级张量 + 编译器生成 |
-| 极限性能 | 更高，能精确控制 pipeline 与指令 | 接近，但受编译器调度限制 |
+| 极限性能 | 可精确控制 pipeline 与指令；是否更快需按目标 shape 实测 | 可快速探索；性能取决于编译器、配置和目标架构 |
 | 开发速度 | 慢，编译期错误难读 | 快，Python 内联 |
-| 动态 shape | 需实例化多套 kernel | 天然支持 |
+| 动态 shape | 通常需实例化/选择多套 kernel | 通过JIT和配置候选支持，但仍需编译与缓存管理 |
 | 适合 | 固定形状、追求最后 20% | 新算子、快速验证、形状多变 |
 
 ## 6. 选型决策
 
 | 场景 | 首选 | 理由 |
 |---|---|---|
-| 标准 GEMM、形状固定 | cuBLAS | 厂商调优，通常最快 |
+| 标准 GEMM、形状固定 | cuBLAS作为基线 | 先测目标shape；不要把“通常最快”当作保证 |
 | 需要融合 epilogue / 特殊布局 | CUTLASS | 可改 epilogue 与 mainloop |
 | 新算子、研究原型、形状多变 | Triton | 开发快，动态 shape 友好 |
 | 需要 warp specialization / TMA 精细控制 | CUTLASS 或手写 CUDA | Triton 的调度可控性较弱 |
@@ -245,23 +258,29 @@ matmul_kernel[grid](a, b, c, M, N, K, BM=128, BN=128, BK=32)
 ### 8.1 Triton 版
 
 ```bash
-pip install triton
-python triton_matmul.py --m 4096 --n 4096 --k 4096 --dtype bf16
+# 先冻结环境；不要把占位版本直接复制执行
+: "${TRITON_VERSION:?set TRITON_VERSION to the tested release}"
+python -m pip install "triton==${TRITON_VERSION}"
+python triton_matmul.py --m 4096 --n 4096 --k 4096 --dtype bf16 \
+  --warmup 20 --repeat 100 --save-result results/triton.json
 ```
 
-应看到：脚本打印 `triton ms`、`torch.mm ms` 与 `ratio`；BF16、4096³ 上 Triton 通常能达到 cuBLAS 的 70–90%，具体随版本与卡型变化。
+应看到：脚本退出码为 0，并保存 `triton_ms`、`torch_ms`、`ratio`、GPU 型号、dtype、版本和原始重复结果。ratio 只是该 shape/设备的测量值，不代表 Triton 相对 cuBLAS 的通用比例。若安装或运行失败，先记录 `python --version`、`triton --version`、CUDA/驱动和 `nvidia-smi`，不要用另一版本的结果替代。
 
 ### 8.2 CUTLASS 版
 
 ```bash
-git clone https://github.com/NVIDIA/cutlass
-cd cutlass
-cmake -S . -B build -DCUTLASS_ENABLE_EXAMPLES=ON
+: "${CUTLASS_REF:?set CUTLASS_REF to a tested tag or commit}"
+rm -rf cutlass-$CUTLASS_REF
+# 概念命令：在受控临时目录中固定引用；生产脚本应先校验URL和SHA
+ git clone --branch "$CUTLASS_REF" --depth 1 https://github.com/NVIDIA/cutlass "cutlass-$CUTLASS_REF"
+cd "cutlass-$CUTLASS_REF"
+cmake -S . -B build -DCUTLASS_ENABLE_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target 00_basic_gemm -j
 ./build/examples/00_basic_gemm/00_basic_gemm
 ```
 
-应看到：示例跑完并打印 `Passed`；如果编译失败，先确认 CMake 与 CUDA 架构 flag，具体目标名以官方 README 为准。
+应看到：构建与示例退出码均为 0，并打印 `Passed`；同时保存 CUDA、GPU、架构 flag 和 CUTLASS ref。若目标不存在或编译失败，先查看该 ref 的官方 README/目标列表和 CUDA 架构支持，不要回退到默认分支假装通过。
 
 ## 9. 陷阱与边界
 

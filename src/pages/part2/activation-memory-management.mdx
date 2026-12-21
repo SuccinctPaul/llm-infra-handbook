@@ -96,8 +96,14 @@ OOM 报错时，先判断是哪一层爆了：
 ```bash
 # 定位工具
 nvidia-smi --query-gpu=memory.used --format=csv -l 1     # 观察增长形态（泄漏 vs 峰值）
-torch.cuda.memory_summary()                              # PyTorch 分配明细
-# 复现：--enforce-eager 排除 graph；小 budget 排除激活；batch=1 排除 KV
+python - <<'PY'                                             # PyTorch 分配明细
+import torch
+if not torch.cuda.is_available():
+    raise SystemExit("CUDA is unavailable")
+print(torch.cuda.memory_summary())
+PY
+# 复现：--enforce-eager 可暂时排除 graph；小 budget 可降低激活峰值；
+# batch=1 只会降低 KV 的增长量，不能排除 KV（仍需记录 KV cache 使用量）。
 ```
 
 ## 5. 内存泄漏与长稳

@@ -6,7 +6,9 @@ sidebar_position: 2.15
 
 # 深挖：CUDA Graph 与编译栈
 
-> 当 kernel 已经很快，延迟的大头往往是"启动 kernel 的 CPU 开销"。CUDA Graph 与编译优化针对的正是这部分。
+> 当 kernel 已经很快，延迟的大头可能转移到 kernel 提交和编译开销。CUDA Graph 与编译优化针对的是这类开销，但收益取决于目标引擎、形状、backend 和 SLO。
+>
+> **版本冻结模板（部署时必填）**：引擎/tag 或 commit：`<engine>/<tag-or-commit>`；PyTorch/CUDA/驱动：`<versions>`；GPU 与模型 revision：`<hardware/model>`；实际 `cudagraph_mode`、capture sizes、graph break 和 cache 目录：`<runtime evidence>`。本文的模式名、默认值和日志字段均以冻结版本的官方文档、源码和运行输出为准。
 
 ## 1. 问题：kernel launch 开销
 
@@ -43,7 +45,7 @@ prefill：形状随请求变化 → 不可直接捕获
 实践要点：
 
 - 桶的粒度是 tradeoff：太细 → 捕获太多、显存（graph 也占显存）；太粗 → padding 浪费；
-- **权重热更新后必须重建 graph**（权重地址变化）——这是 RL rollout 的常见坑（见 [Agentic 与 RL](/part4/agentic-rl-inference)）；
+- 权重或相关地址发生变化时，**目标实现通常需要重捕获或显式验证 graph 是否仍引用有效地址**；这是 RL rollout 的常见验收项（见 [Agentic 与 RL](/part4/agentic-rl-inference)），不能跨版本假定一定自动重建。
 - 大规模 EP 下动态 shape（专家数变化）会破坏 graph，需要自研 kernel 从显存读通信大小（NVIDIA 在 NVL72 的做法）。
 
 ## 4. 先分清：图捕获 ≠ 图优化
@@ -70,17 +72,16 @@ piecewise 捕获：
 attention 从固定缓冲读，中间缓冲全部由编译后端管理
 ```
 
-运行时模式（`cudagraph_mode`，**以官方文档为准**）是一根旋钮，五档：
+运行时模式（例如 `cudagraph_mode`）在不同引擎版本中可能有不同枚举、默认值和组合约束。下面只给出概念分类，不把它当作固定“五档”契约：
 
-| 模式 | uniform decode（纯 decode 批） | prefill / 混合批 | 适用 |
-|---|---|---|---|
-| `NONE` | eager | eager | 调试 |
-| `PIECEWISE` | 分段图 | 分段图 | 注意力后端兼容性最好 |
-| `FULL` | 整图（复用同尺寸批的图） | 整图 | 小模型 / 短 prompt |
-| `FULL_DECODE_ONLY` | 整图 | eager | **P/D 分离的 decode 实例**（省 prefill 侧图显存） |
-| `FULL_AND_PIECEWISE` | 整图 | 分段图 | **V1 默认**；最低时延，也最吃显存 |
+| 概念模式 | 典型行为 | 需要核验的字段 |
+|---|---|---|
+| eager / none | 不捕获，便于调试 | 实际枚举值、是否同时关闭 compile |
+| piecewise | 在可固定的片段捕获，attention 保留动态路径 | 切分点、backend兼容性、混合批行为 |
+| full decode | 仅固定形状的 decode 路径整图回放 | capture shape、batch桶、动态KV约束 |
+| full + piecewise | 不同阶段采用不同捕获策略 | 默认是否开启、显存预算、降级路径 |
 
-两个兼容性边界要记：**整图要求注意力后端本身支持 graph**（FlashAttention 3 支持；FlashInfer / FlashMLA / Mamba 只支持纯 decode 批整图）；**cascade attention 不兼容 graph**，命中即降级到 PIECEWISE。所以"看日志确认实际跑在哪一档"是排障第一步——降级不报错，只有时延变化。
+兼容性必须在冻结版本中验证：注意力 backend 是否支持 graph、cascade attention 是否触发降级、混合批是否回退 eager，以及日志/metrics 如何报告实际模式。不要仅凭模式名推断性能；升级后重新保存启动日志、graph break 和 capture 结果。
 
 ## 5. Graph 池的显存账
 
@@ -91,14 +92,21 @@ graph 池 ≈ Σ_b(桶) [ B_b × h × 2 B × n_buf ]
   B_b：该桶的 batch 上限；h：隐藏维（TP 后 h_local）；n_buf：持久缓冲数（量级 3–6）
 ```
 
-量级感受（口径：按公式推算，实际以引擎日志为准）：70B 单卡（h=8192）的 B=256 桶 ≈ 12–24 MiB；TP=8 时每卡 h_local=1024，同桶只要 1.5–3 MiB。默认捕获几十个桶（vLLM 的默认候选是 `[1, 2, 4]` + 8 的倍数到 256 + 16 的倍数到 512，共 30–50 个，随 `max_num_seqs` 收敛）→ 70B 单卡合计约 **0.5–1 GiB**；`FULL_AND_PIECEWISE` 因 decode 整图 + prefill 分段图两套并存，居上限。
+量级感受（仅按上面的简化公式推算，实际以冻结版本启动日志和显存快照为准）：单个桶的大小取决于 `h_local`、持久缓冲数和实现布局；不要把某一版本的桶数量或显存范围当作默认值。`capture_sizes`、最大并发和阶段模式共同决定 graph 池，`FULL_AND_PIECEWISE` 是否同时保留两套图也必须在目标版本验证。
 
 关键顺序：**启动时先捕获图、再从余量里开 KV 池**——启动日志里 "GPU KV cache size" 是扣完图池之后的数。所以：
 
 - 显存被吃了一块的直觉从哪来？先查图池：桶数 × 桶尺寸是可配置的（`cudagraph_capture_sizes`），砍掉用不到的大桶（如 P/D 的 decode 实例不会有 256 并发）能把空间还给 KV；
 - `FULL_DECODE_ONLY` 存在的意义就是这条账：decode 实例不需要 prefill 段的图，省下的就是它的池。
 
-验证步骤：改 `cudagraph_capture_sizes` 前后各记录一次启动日志的 KV cache size，差值就是被砍桶的图池——30 秒就能确认这条账。
+验证步骤（冻结版本后执行）：
+
+1. 保存启动日志、实际 capture sizes、`GPU KV cache size`、graph mode 和 graph-break/cache 目录；
+2. 只改变 capture sizes，分别冷启动并记录显存/缓存产物；
+3. 检查 `/metrics` 或 trace 中是否真的发生 graph replay，不能只看启动成功；
+4. 运行不支持的 backend、动态 shape、权重更新和 `enforce-eager` 对照，记录失败/降级路径。
+
+差值只能说明该次启动的显存变化，不能反推出所有版本的 graph 池大小。参数名和日志字段以冻结版本官方文档为准。
 
 ## 6. 编译栈三层
 

@@ -16,7 +16,7 @@ PD 分离与分级缓存要求引擎能把 KV Cache **导出**与**导入**，�
 |---|---|---|
 | `get_finished(finished_req_ids)` | 每步结束 | 通知已完成请求，触发异步保存 |
 | `start_load_kv(metadata)` | 请求调度前 | 发起后台加载（异步、layer-wise） |
-| `wait_for_layer_load()` | 每层前向之前 | 阻塞直到该层 KV 就位（实现流水线的关键钩子） |
+| `wait_for_layer_load(req_id, layer_id)` | 每层前向之前 | 阻塞指定请求直到该层 KV 就位（实现流水线的关键钩子） |
 | `save_kv_layer(layer, kv_layer)` | prefill 每层计算后 | 逐层保存（与计算重叠） |
 | `wait_for_save()` | 请求结束前 | 等待保存完成 |
 
@@ -75,6 +75,8 @@ transfer_engine:
 
 ## 自定义 Connector 实现骨架
 
+> 下面是**不可直接运行的概念骨架**：`MyStorageClient`、`metadata` 类型和回调调度由目标引擎/存储实现提供。接入前必须按冻结版本的官方接口补齐类型、错误处理、取消、超时、幂等和 mock 测试；不能把这段代码当作现成 vLLM 插件。
+
 ```python
 class MyKVConnector:
     """自定义 KV connector：把 KV 存到你自己的存储系统"""
@@ -83,6 +85,7 @@ class MyKVConnector:
         self.rank, self.world_size = rank, world_size
         self.client = MyStorageClient(config["remote_url"])
         self.pending = {}          # req_id -> 异步任务
+        self.chunk_size = int(config.get("chunk_size", 256))
 
     def start_load_kv(self, metadata):
         req_id = metadata.request_id
@@ -94,9 +97,12 @@ class MyKVConnector:
             chunks=hit_chunks, callback=self._on_layer_ready
         )
 
-    def wait_for_layer_load(self, layer_id):
+    def wait_for_layer_load(self, req_id, layer_id):
         """前向用到第 layer_id 层前调用：阻塞直到该层 KV 就位"""
-        self.pending.layer_barrier(layer_id)
+        task = self.pending.get(req_id)
+        if task is None:
+            raise KeyError(f"unknown request: {req_id}")
+        task.layer_barrier(layer_id)
 
     def save_kv_layer(self, layer_id, kv_tensor, metadata):
         """prefill 每层计算后调用：非阻塞提交，与下一层计算重叠"""

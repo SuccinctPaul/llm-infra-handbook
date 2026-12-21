@@ -19,7 +19,7 @@ sidebar_position: 2.35
 这样写，中间多了一次 HBM 往返，把省的带宽又花回去了
 ```
 
-结论先行：**低比特的收益只在你把 dequant 融进 GEMM 的 mainloop/epilogue 时才成立**，先解压再算等于没省。
+结论先行：**低比特的收益取决于压缩字节、dequant 的读写路径、kernel 是否融合以及实际瓶颈**。融合进 GEMM mainloop 通常更容易保住带宽收益；独立 dequant 也可能有净收益，但不能从位宽直接推出，必须在目标硬件和负载上测量。
 
 ## 1. 存储格式与加载路径
 
@@ -31,7 +31,7 @@ sidebar_position: 2.35
 | per-group | 每 128/256 个元素 1 个 scale | 中 | 中 | 中 |
 | per-token（激活侧） | 每个 token 1 个 scale | scale 随 M | 较细 | 动态 |
 
-**权重侧用 per-group、激活侧用 per-token** 是 FP8/INT4 GEMM 的常见组合：权重静态离线算 scale，激活动态在线算 scale。
+**权重侧用 per-group、激活侧用 per-token** 是一些 FP8/INT4 GEMM 实现中的常见组合；具体粒度、scale dtype、zero-point 和 kernel 支持随模型、硬件与库版本变化，不能当作所有后端的默认协议。
 
 ```text
 per-group INT4 的存储 = int4 数据(每字节 2 个) + scale(FP16，每 group 1 个)
@@ -78,20 +78,25 @@ per-group(128) 时 ≈ 2 / (64 + 2) ≈ 3%
 per-tensor 时 ≈ 2 / (N×0.5 + 2) → 趋于 0
 ```
 
-所以工业上几乎都选 per-group：用约 3% 的额外带宽，换来明显更好的精度。
+因此 per-group 常被作为候选折中，但是否值得取决于 scale/zero-point 开销、kernel 支持和质量门禁；“约 3%”仅是本节 FP16 scale、group=128 的字节算例，不是端到端性能保证。
 
 ## 3. 源码走读：dequant 融在哪
 
-### 3.1 CUTLASS 的 epilogue
+### 3.1 CUTLASS 的 dequant 路径（概念伪码）
 
-CUTLASS 把反量化放在 epilogue（MMA 之后的输出处理），避免 mainloop 里反复解压：
+> 下面只表达路径关系，不是可编译的 CUTLASS 代码。对 per-group 权重，scale/zero-point 通常必须在 MMA 前或主循环的库特定路径中参与解包；epilogue 可以处理输出侧缩放，但不能把任意权重 dequant 一概写成“在 MMA 后乘一次”。具体位置以目标 CUTLASS/TensorRT-LLM 版本的 layout、collective 和 kernel 实现为准。
 
 ```cpp
-// 伪码：epilogue 里对累加器做 scale + 类型转换
-// mainloop 用低比特数据直接喂 Tensor Core（Ampere 起的 IMMA/SPARSE）
-cute::copy(smem_g, gmem_g);          // 低比特权重进 SMEM
-auto acc = make_tiled_mma(...)(sA, sB, acc);   // MMA 直接算低比特
-acc = acc * scale;                    // epilogue 里反量化
+// 概念伪码：低比特权重进入 SMEM 后，在 MMA 前按 group 解包/缩放
+cute::copy(smem_packed, gmem_packed);
+for_each_group([&](auto group) {
+  auto w = unpack_int4(smem_packed[group]);
+  auto w_scaled = (w - zero_point[group]) * scale[group];
+  // 将 w_scaled 放入库要求的 fragment/register/layout
+  mma_accumulate(acc, a_fragment, w_scaled);
+});
+// epilogue 只示意输出侧 bias/scale/类型转换，不代表权重 dequant
+acc = apply_output_epilogue(acc);
 ```
 
 ### 3.2 KV FP8 的反量化账
@@ -115,7 +120,9 @@ NVFP4 = FP4 数据 + 每 32 元素 1 个 FP8 scale
 
 这条线把「量化」（FP4）和「稀疏」（2:4）绑在一起，是新一代硬件的核心：**低比特不再单独博弈，而是和稀疏联合供货**。
 
-## 5. 可运行示例：Triton 写 per-group INT4 dequant + matmul
+## 5. 形状伪码：Triton per-group INT4 dequant + matmul
+
+> 下面是 layout 说明伪码，不是可直接运行的 Triton kernel。真实实现必须明确 packed-K 的物理布局、M/N/K 的边界 mask、group 尾块、scale/zero-point dtype，以及不同 GPU/版本的 `tl.dot` 约束。
 
 ```python
 import torch, triton, triton.language as tl
@@ -129,24 +136,31 @@ def int4_gemm(A, B, B_scale, C, M, N, K, GROUP_K: tl.constexpr):
     acc = tl.zeros((64, N), dtype=tl.float32)
     for k in range(0, K, GROUP_K):
         offs_k = k + tl.arange(0, GROUP_K)
-        a = tl.load(A + offs_m[:, None] * K + offs_k[None, :])       # (64, GROUP_K)
-        b_packed = tl.load(B + offs_k[:, None] * N + offs_n[None, :])  # int8 打包
-        # 解包高低 4 bit
+        # 真实实现必须加 mask_m/mask_k，并按 packed-K 布局换算物理偏移
+        a = tl.load(A + offs_m[:, None] * K + offs_k[None, :],
+                    mask=(offs_m[:, None] < M) & (offs_k[None, :] < K), other=0.0)
+        b_packed = tl.load(B + packed_offset(offs_k, offs_n, K, N),
+                           mask=packed_mask(offs_k, offs_n, K, N), other=0)
+        # 解包高低 4 bit；zero/scale 的索引和尾组必须与真实布局一致
         b_lo = (b_packed & 0x0F).to(tl.float16)
         b_hi = (b_packed >> 4).to(tl.float16)
-        scale = tl.load(B_scale + (k // GROUP_K) * N + offs_n[None, :])
-        acc += tl.dot(a, (b_lo - 8).to(tl.float16) * scale)
-        acc += tl.dot(a, (b_hi - 8).to(tl.float16) * scale)
-    tl.store(C + offs_m[:, None] * N + offs_n[None, :], acc.to(tl.float16))
+        scale = tl.load(B_scale + group_offset(k, offs_n, GROUP_K, N),
+                        mask=scale_mask(k, offs_n, K, N), other=1.0)
+        zero = tl.load(B_zero + group_offset(k, offs_n, GROUP_K, N),
+                       mask=scale_mask(k, offs_n, K, N), other=0.0)
+        acc += tl.dot(a, (b_lo - zero).to(tl.float16) * scale)
+        acc += tl.dot(a, (b_hi - zero).to(tl.float16) * scale)
+    tl.store(C + offs_m[:, None] * N + offs_n[None, :], acc.to(tl.float16),
+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 ```
 
-数值对齐：与 `torch.matmul` 的 FP16 参考实现对照，`atol=1e-2` 量级；凑不齐先查 scale 的 group 大小与 zero-point 处理。
+`packed_offset`、`packed_mask`、`group_offset` 和 `scale_mask` 是故意省略的 layout-specific 伪函数，不可直接执行。数值对齐必须与 `torch.matmul` 的 FP16 参考实现比较，并覆盖：M/N/K 非 tile 整数倍、group 尾块、对称/非对称 zero-point、不同 dtype 和随机 seed；验收报告同时记录 max/percentile 误差、越界检查和端到端 ITL/吞吐。`atol=1e-2` 只能作为某个 FP16 toy 配置的示例，不是通用门禁。
 
 ## 6. 陷阱与边界
 
 | 陷阱 | 表现 | 根因与修法 |
 |---|---|---|
-| dequant 未融合 | 低比特反而更慢 | 中间多一次 HBM 往返；把反量化放进 epilogue |
+| dequant 路径不匹配 | 低比特收益低或反而变慢 | 可能有中间 HBM 往返、解包、scale/zero-point 读取或寄存器压力；按目标库把 dequant 放进支持的 mainloop/融合路径，并用 bytes/时间实测 |
 | per-tensor 精度崩 | 输出对不上参考 | 动态范围被一个 scale 压扁；改 per-group |
 | scale 带宽被忽略 | 收益不如预期 | group 太细时 scale 占比上升；量级预估先算 |
 | 非 128 对齐尾块 | 边界 shape 崩或变慢 | K/N 不整除 group 时的 padding 与掩码 |
@@ -155,8 +169,8 @@ def int4_gemm(A, B, B_scale, C, M, N, K, GROUP_K: tl.constexpr):
 ## 7. 适用条件
 
 ```text
-低比特收益成立 = decode 带宽受限 + dequant 已融合 + 精度经对齐全量评估
-失效 = prefill 算力受限、dequant 未融合、精度掉点超过评估门禁
+低比特收益的候选条件 = 读取字节减少 + dequant 路径开销可控 + 精度经全量评估
+可能失效 = prefill/compute 受限、解包/scale开销抵消带宽收益、或精度掉点超过门禁
 ```
 
 ## 小结

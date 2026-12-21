@@ -6,7 +6,7 @@ sidebar_position: 9.2
 
 # 指标与监控 API
 
-> 本页所有引擎指标名取自 vLLM V1 的指标定义（`vllm/v1/metrics/loggers.py`；投机解码三个另在 `vllm/v1/spec_decode/metrics.py`），抓取后即可用。**改名规则以你的引擎版本 `/metrics` 实际输出为准**——升级前后务必 diff 一次。
+> **版本冻结模板（部署时必填）**：组件/引擎：`<engine>`；版本 tag/commit：`<tag-or-commit>`；硬件与驱动：`<hardware/driver>`；核验日期：`<YYYY-MM-DD>`；`/metrics` 快照：`<artifact path or digest>`。本页只提供候选指标与查询示例，不承诺所有版本都导出相同名称、类型或标签；以该冻结版本的官方文档、源码和 `/metrics` 实际输出为准。升级前后保存快照并做 schema diff，尚未在当前部署确认的指标不得进入告警或计费契约。
 
 ## 命名规范
 
@@ -21,11 +21,11 @@ sidebar_position: 9.2
 
 1. **vLLM 的 Counter 在源码里不带 `_total`**，Prometheus 抓取时自动补。所以源码写 `vllm:prefix_cache_hits`，PromQL 里要写 `vllm:prefix_cache_hits_total`。
 2. **`vllm:iteration_tokens_total` 名字带 `_total`，但它是 Histogram 不是 Counter**——对它用 `rate()` 会静默返回错值，只能用 `_bucket`/`_sum`/`_count`。
-3. **`gpu_cache_usage_perc` 是旧名**，V1 已改为 `vllm:kv_cache_usage_perc`；网上大量 2024 年的看板还在用旧名，迁移时必查。
+3. **缓存占用指标的名称可能迁移**。不要根据旧看板或本文示例推断当前名称；在冻结版本中用 `/metrics` 和官方文档确认名称、类型与单位，并在升级时做差异检查。
 
-## 引擎指标（vLLM V1 实际导出）
+## 引擎指标（冻结版本中的观察样例）
 
-所有指标都带 `model_name` 与 `engine` 两个标签：`model_name` 是所服务模型名（多模型部署靠它分组），`engine` 区分同一实例内的多个引擎（PD 分离时 prefill/decode 各一个）。
+下表是某一冻结部署中可能观察到的指标样例，不是跨版本的稳定 API。标签集合、标签值和是否按模型/引擎分组，必须以冻结版本的 `/metrics` 快照和官方文档为准；不要假定每个指标都带 `model_name` 或 `engine`。缺少目标标签时，应在网关或平台埋点补充，而不是在 PromQL 中猜测。
 
 | 指标（抓取后名称） | 类型 | 含义 | 用途 |
 |---|---|---|---|
@@ -44,10 +44,10 @@ sidebar_position: 9.2
 | `vllm:prefix_cache_queries_total` / `prefix_cache_hits_total` | Counter | 前缀缓存查询 / 命中的 **token 数** | 缓存效率 |
 | `vllm:request_success_total{finished_reason}` | Counter | 按结束原因计数：`stop` / `length` / `abort` | 可用性（见下） |
 | `vllm:iteration_tokens_total` | **Histogram** | 每 engine_step 处理的 token 数分布 | 调度预算验证 |
-| `vllm:spec_decode_num_draft_tokens_total` / `spec_decode_num_accepted_tokens_total` | Counter | 投机解码草稿 / 接受 token 数（启用投机解码时由 SpecDecodingProm 导出，V1 定义于 `vllm/v1/spec_decode/metrics.py`，以官方仓库为准） | 接受率 α 验证（见投机解码数学） |
-| `vllm:time_per_output_token_seconds` | Histogram | 引擎侧逐步 TPOT（**V0 指标**，V1 已并入单请求版；命名以官方文档为准） | ITL 观测（旧看板沿用） |
+| `vllm:spec_decode_num_draft_tokens_total` / `spec_decode_num_accepted_tokens_total` | Counter（以冻结版本 `/metrics` 确认） | 投机解码草稿 / 接受 token 数（是否导出、类型、标签和名称以冻结版本官方文档/源码为准） | 接受率 α 验证（见投机解码数学） |
+| `vllm:time_per_output_token_seconds` | Histogram（以冻结版本 `/metrics` 确认） | 某些版本或旧看板中的逐步 TPOT 样例；不要据此推断当前版本仍导出 | ITL 观测（先核对冻结版本的等价指标） |
 
-> **没有 `request_failure_total`**。vLLM 用 `request_success_total` 的 `finished_reason` 标签表达结局，"失败"= `abort`。任何写着 `request_failure_total` 的看板都是从别处抄来的，跑出来是空集。
+> **失败指标必须在冻结版本中确认**。某些版本可能通过带结束原因的请求结局计数表达失败，也可能由网关自定义失败计数；不要假定存在或不存在 `request_failure_total`。先用 `/metrics` 快照和官方文档确认指标、标签、分母，再把失败率写入看板。
 
 > **ITL 与 TPOT 不等价**：`inter_token_latency_seconds` 每个流式事件采样一次；`request_time_per_output_token_seconds` 每个完成请求记一次。开启投机解码后一次事件可能吐出多个 token，两者会明显分叉——SLO 用哪个，签约前就要写清。
 
@@ -78,9 +78,9 @@ sidebar_position: 9.2
 ## PromQL 查询模板
 
 ```text
-# 1) P99 TTFT——vLLM 每个指标都带 model_name，多模型部署必须按它分组
-#    只按 (le) 聚合会把 7B 与 70B 的延迟混成一条线，
-#    结果是"平均值看着没事，每个模型都不达标"。
+# 1) P99 TTFT——只有冻结版本实际暴露 model_name 时才按它分组。
+#    如果 /metrics 没有这个标签，先删除 model_name 维度，或使用网关埋的 model 标签；
+#    不要在 PromQL 中凭空添加不存在的标签。
 histogram_quantile(0.99,
   sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
 
@@ -204,9 +204,9 @@ groups:
 
 ## 小结
 
-- 引擎指标一律 `vllm:` 前缀，带 `model_name` / `engine` 标签；旧看板里的 `request_failure_total`、`gpu_cache_usage_perc`、裸名指标需要整套替换。
-- 三个命名陷阱：Counter 源码不带 `_total`、`iteration_tokens_total` 是 Histogram、`gpu_` 前缀已废弃。
-- 命中率分母是查询 token 数（不是命中 + 查询）；失败率由 `finished_reason="abort"` 派生；goodput 必须用桶占比 × 吞吐自己算。
+- 指标名称、类型、标签和默认行为不是跨版本稳定契约；部署时必须冻结组件版本/tag/commit、硬件与核验日期，并保存 `/metrics` schema 快照。
+- Counter、Histogram、缓存命中和失败结局的具体语义，以冻结版本的官方文档、源码和实测分母为准；不要从旧看板或本文示例推断。
+- request-goodput/token-goodput 需要请求级 SLO 事件或明确的近似模型；PromQL 模板只能在分母、标签和时间窗口已验证后使用。
 
 ## 参考资料
 

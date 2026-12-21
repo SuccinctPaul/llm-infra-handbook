@@ -8,9 +8,11 @@ sidebar_position: 10.6
 
 ## 功能概述
 
-本附录维护"文档章节 ↔ 配套代码/实验"的对照表，保证每一章的原理都有可运行的最小实现或实验支撑。
+本附录维护“文档章节 ↔ 配套代码/实验”的对照表，说明当前实现、概念材料与规划项的边界。**本表不承诺每一章已经有可运行代码**；只有状态明确为“现有可运行”且列出入口、依赖、版本和验收命令的条目，才可按实验执行。
 
-## 仓库结构规划
+## 仓库结构规划（目标结构，非当前现状）
+
+> 下方目录是规划蓝图，不代表这些目录已经存在。当前可运行入口以 `src/pages/labs/` 各实验页、仓库实际文件和 CI 为准；规划项在实现前不得被引用为可运行代码。
 
 ```text
 llm-inference-handbook/
@@ -34,7 +36,7 @@ llm-inference-handbook/
 │   ├── batch-serving/         # 批通道参数、凑批窗口与成本测算（原 ch24）
 │   ├── guardrails/            # 级联审核成本延迟模型与误杀/漏放评测（原 ch24）
 │   ├── gpu-sharing/           # MIG profile 与多租户切分测算（原 ch25）
-│   ├── labs/                  # 实验 1–19 的可运行实现（mini 引擎 → 生产部署 → kernel 验收）
+│   ├── labs/                  # 实验 1–20 的可运行实现（mini 引擎 → 生产部署 → kernel 验收）
 │   ├── part5-capstone/        # 第五部分 Capstone 的 K8s 清单、values 与脚本
 │   ├── deploy-eng/            # 部署工程篇的端口表、TLS/备份/诊断脚本与模板
 │   └── delivery/              # 服务商篇的调研问卷、四域验收方案、巡检与报告模板
@@ -107,6 +109,7 @@ llm-inference-handbook/
 | 实验 17 · 引擎特性落地 | `code/labs/lab17-engine-feature` | 工程闭环 | 规划 |
 | 实验 18 · 计算通信 Overlap 微基准 | `code/labs/lab18-overlap` | 脚本 + 实验 | 规划 |
 | 实验 19 · 低比特与稀疏 Kernel 验收 | `code/labs/lab19-lowbit-sparse` | 脚本 + 实验 | 规划 |
+| 实验 20 · 丐版 RSI 芯片 | `code/labs/lab20-rsi-chip` | RTL + FPGA | 规划 |
 | 5.1 机房与异构机器部署架构 | `code/part5-capstone/architecture` | 清单 + 工具 | 规划 |
 | 5.2 机器资源管理 | `code/part5-capstone/resource-management` | 部署（K8s/Volcano 清单） | 规划 |
 | 5.3 vLLM 部署与调试 | `code/part5-capstone/vllm-deploy` | 部署 + 脚本 | 规划 |
@@ -147,7 +150,7 @@ llm-inference-handbook/
 2. 代码合并前必须通过对应章节文档中的"验收标准"；
 3. 每季度核对一次映射完整性，清理失效条目；
 4. 所有代码示例必须与文档中的命令保持一致（改一处必改另一处）；
-5. 第五部分、服务商篇、部署工程篇三个交付篇新增页面时，代码目录按 `part5-capstone/`、`delivery/`、`deploy-eng/` 三个前缀登记，不要新开 `chNN-` 目录——那套编号只属于第 1–23 章。
+5. 第五部分、第六部分、服务商篇、部署工程篇四个交付/工程篇新增页面时，代码目录按 `part5-capstone/`、`part6-rsi/`、`delivery/`、`deploy-eng/` 四个前缀登记，不要新开 `chNN-` 目录——那套编号只属于第 1–24 章。
 
 ## 环境基线
 

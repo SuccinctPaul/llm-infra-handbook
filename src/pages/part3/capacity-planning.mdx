@@ -24,17 +24,18 @@ sidebar_position: 3.8
 ## 2. 四步推导
 
 ```text
-步骤 1：单实例容量
-  goodput(B*) = 压测得到的 SLO 约束下最优吞吐（token/s；达标请求数占比另记）
-步骤 2：理论副本数
-  N_theory = 峰值 QPS × 平均服务时间 / 单实例并发上限
-步骤 3：排队论修正
-  目标利用率 ρ（60–80%）→ N_queue = N_theory / ρ
-步骤 4：工程冗余
-  × 故障域（AZ 分布、N+1）× 冷启动缓冲 × 大促系数
+模型 A：请求容量（request-goodput 口径）
+  1) 按 ISL/OSL 分桶，从单实例压测曲线取满足完整 SLO 的 request-goodput。
+  2) 对每个流量桶分别计算：N_bucket = 到达率_bucket / 单实例 request-goodput_bucket。
+  3) 取 P95/P99 工作点，并加入 headroom、故障域和冷启动约束。
+
+模型 B：token 容量（token-goodput 口径）
+  1) 按 P50/P90/P99 ISL/OSL 与 cache hit 分层，得到 prefill/decode token 需求。
+  2) 分别用 P 池和 D 池的 goodput 曲线求实例数；不能用平均服务时间替代两条曲线。
+  3) 对每个池加入 headroom、N+1/AZ 和传输/存储带宽约束。
 ```
 
-与第 16 章是同一方程的两种写法：单实例 goodput token/s 已经包含并发上限与 SLO 约束，`tps_per_instance` 取压测 goodput 曲线的工作点；理论副本数再除以目标利用率并打包冗余。不要把脚本的 `tps_per_instance` 当成无约束的原始吞吐，也不要把安全系数与利用率修正重复计算。
+两类模型不能混用：`request-goodput` 以达标请求数为分子，适合回答“需要多少副本”；`token-goodput` 以达标请求产生的 token 数为分子，适合回答“需要多少计算/传输容量”。Little's Law 只能提供在途请求的粗估上界，不能把平均 `ISL+OSL` 直接乘 QPS 后当成采购结论。生产规划必须使用 P50/P90/P99 分布、P/D goodput 曲线、cache hit、完整 SLO、headroom 和故障域约束。
 
 **用 Pareto 前沿先算再买卡，别用 GPU-hours 试错。** 上面的四步推导假设"单实例配置已经定了"（精度、并行度、批大小、缓存都选好了），但选型本身就是一个高维组合空间——精度 × TP/PP/EP 度 × 批大小 × chunk 预算 × 缓存策略，每一个轴都影响成本、延迟、吞吐三个目标，且三者互相冲突。逐个组合买卡压测（GPU-hours 试错）既慢又贵。正确做法是**先建 Pareto 前沿**：用吞吐/延迟解析模型（[推理数学工具箱](/part1/inference-math-toolkit)、[并行策略](/part2/multi-gpu-parallelism)、[PD 配比](/part2/pd-ratio-solving-deep-dive)）把组合空间映射成「成本-延迟-吞吐」权衡面，扫出非支配解集，再按业务 SLO 与预算选工作点，最后才为这个工作点采购并做一次确认性压测。这与[级联路由](/part3/model-routing-and-cascade) §2 的「成本-质量帕累托前沿」是同一套方法论，只是把"选模型"换成了"选配置"。
 
@@ -97,34 +98,80 @@ sidebar_position: 3.8
 
 ```python
 import math
+from dataclasses import dataclass
 
-def plan(peak_qps, avg_isl, avg_osl, tps_per_instance, target_util=0.75,
-         az=2, n_plus_1=True, burst_factor=1.2):
-    """从流量画像推导实例数（token/s 口径）"""
-    # 单请求平均 token 量（prefill + decode）
-    tokens_per_req = avg_isl + avg_osl
-    # 所需有效吞吐（token/s）
-    required_tps = peak_qps * tokens_per_req * burst_factor
-    # 理论实例数（按目标利用率摊薄）
-    n_theory = required_tps / tps_per_instance
-    n_util = n_theory / target_util
-    # 工程冗余：N+1 与 AZ 对齐
-    n = math.ceil(n_util)
+@dataclass
+class TrafficBucket:
+    name: str
+    arrival_rps: float
+    isl_p50: int
+    isl_p90: int
+    isl_p99: int
+    osl_p50: int
+    osl_p90: int
+    osl_p99: int
+    cache_hit_token_ratio: float
+    # 由同一完整 SLO、同一模型和同一版本压测得到
+    request_goodput_rps: float
+    prefill_token_goodput: float
+    decode_token_goodput: float
+
+
+def ceil_with_headroom(raw_instances, headroom=0.2, az=1, n_plus_1=False):
+    """工程上界：headroom/AZ/N+1均为项目输入，不是行业默认值。"""
+    if raw_instances < 0 or not 0 <= headroom < 1 or az < 1:
+        raise ValueError("invalid capacity inputs")
+    n = math.ceil(raw_instances * (1 + headroom))
     if n_plus_1:
         n += 1
-    n = math.ceil(n / az) * az          # 按 AZ 均匀
-    return dict(required_tps=round(required_tps), n_theory=round(n_theory, 1),
-                instances=n, per_az=n // az)
+    return math.ceil(n / az) * az
 
-# 例：峰值 120 QPS，平均 ISL 1500 / OSL 400，单实例 goodput 2200 token/s
-print(plan(120, 1500, 400, 2200))
-# → required_tps ≈ 273600；instances 数按公式给出
 
-def queue_wait(service_time_s, rho):
-    return service_time_s * rho / (1 - rho) if rho < 1 else float("inf")
+def plan_request_capacity(buckets, headroom=0.2, az=1, n_plus_1=False):
+    """模型A：按request-goodput估算副本；goodput必须满足完整SLO。"""
+    if not buckets:
+        raise ValueError("at least one traffic bucket is required")
+    rows = []
+    for bucket in buckets:
+        if bucket.request_goodput_rps <= 0:
+            raise ValueError(f"invalid request goodput: {bucket.name}")
+        raw = bucket.arrival_rps / bucket.request_goodput_rps
+        rows.append({"bucket": bucket.name,
+                     "raw_instances": raw,
+                     "instances": ceil_with_headroom(raw, headroom, az, n_plus_1)})
+    return rows
 
-for rho in (0.6, 0.7, 0.8, 0.9):
-    print(f"ρ={rho}: 排队 ≈ {queue_wait(2.0, rho):.1f}s（服务时间 2s）")
+
+def plan_token_capacity(buckets, headroom=0.2, az=1, n_plus_1=False):
+    """模型B：P/D分池按token-goodput估算；只作上界，不能替代仿真/压测。"""
+    if not buckets:
+        raise ValueError("at least one traffic bucket is required")
+    rows = []
+    for bucket in buckets:
+        prefill_tokens = bucket.arrival_rps * bucket.isl_p90 * (1 - bucket.cache_hit_token_ratio)
+        decode_tokens = bucket.arrival_rps * bucket.osl_p90
+        if bucket.prefill_token_goodput <= 0 or bucket.decode_token_goodput <= 0:
+            raise ValueError(f"invalid P/D goodput: {bucket.name}")
+        p_raw = prefill_tokens / bucket.prefill_token_goodput
+        d_raw = decode_tokens / bucket.decode_token_goodput
+        rows.append({"bucket": bucket.name,
+                     "prefill_raw_instances": p_raw,
+                     "decode_raw_instances": d_raw,
+                     "prefill_instances": ceil_with_headroom(p_raw, headroom, az, n_plus_1),
+                     "decode_instances": ceil_with_headroom(d_raw, headroom, az, n_plus_1)})
+    return rows
+
+# 示例只展示输入结构；数字必须替换为目标版本实测曲线，不作为采购结论。
+buckets = [TrafficBucket(
+    name="peak-p95", arrival_rps=0.0,
+    isl_p50=0, isl_p90=0, isl_p99=0,
+    osl_p50=0, osl_p90=0, osl_p99=0,
+    cache_hit_token_ratio=0.0,
+    request_goodput_rps=0.0,
+    prefill_token_goodput=0.0,
+    decode_token_goodput=0.0,
+)]
+# plan_request_capacity(buckets) / plan_token_capacity(buckets)
 ```
 
 ## 5. 缓存与 PD 配比的容量影响

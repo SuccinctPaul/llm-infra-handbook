@@ -1,0 +1,231 @@
+---
+title: 实验 20 · 丐版 RSI 芯片：从 Verilog 到 FPGA
+description: 用一块百元级 FPGA、开源 EDA 与 LLM agent，跑通"规格 → RTL → 仿真/形式化 → 综合 → FPGA →（可选）Tiny Tapeout"的硬件 RSI 闭环；以 MoE top-2 router 为最小可验证负载。
+sidebar_position: 8.20
+---
+
+# 实验 20：丐版 RSI 芯片——从 Verilog 到 FPGA
+
+> 目标：不流片、不买 ASIC，用一块百元级 FPGA 和开源工具链，把"硬件 RSI"跑成一个可演示的闭环。负载选 **MoE top-2 router**：小到能放进 FPGA，又和 MaaS 的专家路由直接相关。
+
+## 1. 实验目标与验收
+
+```text
+目标：
+  1) 写一份可验证的规格：8 个 8-bit 分数，输出 top-2 专家下标
+  2) 用 Python golden model + SystemVerilog testbench 做功能验证
+  3) 用 SymbiYosys 写 3 条形式化性质（互异、有序、最大）
+  4) 用 Yosys/nextpnr 综合到 FPGA，跑出 LUT/FF/Fmax
+  5) 让 agent 迭代 10 个 RTL 候选，记录接受/拒绝与 RSI 税
+  6) 可选：缩到 4 专家/4-bit，走 Tiny Tapeout
+
+验收标准：
+  □ 1000 组随机向量与 golden 完全一致
+  □ 3 条形式化性质通过（或明确记录未覆盖的边界）
+  □ FPGA bitstream 可烧录，板上输出与仿真一致
+  □ 至少 10 个候选、≥3 个被接受；负结果入库
+  □ 记录每个候选的 LUT/FF/Fmax 与 agent 成本
+```
+
+## 2. 为什么选 MoE top-2 router
+
+| 原因 | 说明 |
+|---|---|
+| MaaS 相关 | MoE 服务的专家路由是真实负载；top-2 是最小单元 |
+| 足够小 | 8 个 8-bit 分数、2 个输出下标；FPGA 上几百 LUT |
+| 可验证 | 输出互异、有序、确实是最大两个；可用形式化 |
+| 可度量 | LUT/FF、Fmax、延迟、吞吐、功耗估计 |
+| 可迭代 | 线性扫描、排序网络、树形比较等候选差异明显 |
+
+**不选什么**：不选完整 attention、不选 systolic array、不选“整颗 AI 芯片”。丐版的目标是**闭环**，不是性能。
+
+## 3. 丐版 BOM 与工具链
+
+| 项 | 丐版选择 | 量级 |
+|---|---|---|
+| FPGA 板 | iCEBreaker（iCE40UP5K，开源工具链成熟） | 约 $70 |
+| 更便宜替代 | Tang Nano 9K（Gowin，工具链较新） | 约 $15–30 |
+| 更多 I/O | Arty A7-35T（Vivado WebPACK） | 约 $300 |
+| 仿真/综合 | Verilator、Icarus、Yosys、nextpnr、SymbiYosys | $0 |
+| 可选流片 | Tiny Tapeout（Sky130/GF/IHP） | 数百美元级，以当期 shuttle 报价为准 |
+| LLM agent | 本地小模型或 API | $0–50 |
+
+> 价格是量级，不是报价；以厂商/当期 shuttle 为准。总丐版成本（不含 Tiny Tapeout）控制在 **$150 以内**是可行的。
+
+## 4. 规格与 golden model
+
+```python
+# golden.py —— top-2 的参考实现
+def top2(scores):
+    assert len(scores) == 8
+    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    return order[0], order[1]
+
+# 边界：并列时按“下标小者优先”，必须在规格里写死
+```
+
+**规格必须写死**：分数宽度、有无符号、并列规则、延迟/吞吐、复位行为。否则 agent 会在“看起来对”的实现之间摇摆。
+
+## 5. 基线 RTL
+
+```text
+// top2.sv —— 教学基线：线性扫描
+module top2 #(parameter int N = 8, W = 8) (
+  input  logic                 clk,
+  input  logic                 rst_n,
+  input  logic                 valid,
+  input  logic signed [N*W-1:0] scores,
+  output logic [$clog2(N)-1:0] idx0,
+  output logic [$clog2(N)-1:0] idx1,
+  output logic                 out_valid
+);
+  function automatic logic signed [W-1:0] score(input int k);
+    return scores[k*W +: W];
+  endfunction
+
+  logic signed [W-1:0] best0, best1;
+  int i;
+
+  always_comb begin
+    idx0 = 0; idx1 = 1;
+    best0 = score(0); best1 = score(1);
+    if (best1 > best0) begin
+      idx0 = 1; idx1 = 0;
+      best0 = score(1); best1 = score(0);
+    end
+    for (i = 2; i < N; i++) begin
+      if (score(i) > best0) begin
+        best1 = best0; idx1 = idx0;
+        best0 = score(i); idx0 = i[$clog2(N)-1:0];
+      end else if (score(i) > best1) begin
+        best1 = score(i); idx1 = i[$clog2(N)-1:0];
+      end
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) out_valid <= 1'b0;
+    else        out_valid <= valid;
+  end
+endmodule
+```
+
+这段是**基线**，不是最优。它的价值是给 agent 一个可比较的起点：LUT、Fmax、延迟都从这里量。
+
+## 6. 验证：仿真 + 形式化
+
+```bash
+# 1) 随机向量仿真（Icarus 或 Verilator）
+iverilog -g2012 -o tb_top2 tb_top2.sv top2.sv
+vvp tb_top2
+
+# 2) 形式化（SymbiYosys；性质写在 top2.sby）
+sby -f top2.sby
+```
+
+至少写三条性质：
+
+```text
+P1 互异：out_valid → idx0 != idx1
+P2 有序：out_valid → score(idx0) >= score(idx1)
+P3 最大：out_valid → 对所有 k ∉ {idx0, idx1}，score(idx1) >= score(k)
+```
+
+P3 在 SVA 里不好直接写“对所有 k”，可以用一个 generate 循环展开，或用一个参考模型做 `assert`。**形式化不是装饰**：top-2 的并列、负数、复位边界，靠随机向量很容易漏。
+
+## 7. FPGA 实现
+
+以 iCEBreaker 为例（其他板卡以厂商文档为准）：
+
+```bash
+yosys -p "read_verilog -sv top2.sv; synth_ice40 -top top2 -json top2.json"
+nextpnr-ice40 --up5k --package sg48 --json top2.json \
+  --pcf icebreaker.pcf --asc top2.asc
+icepack top2.asc top2.bin
+iceprog top2.bin
+```
+
+**板上测试**：丐版用“测试向量 ROM + LED”即可——把 8 个分数写进 ROM，上电后把 `idx0/idx1` 显示在 LED；有 UART 的板子可以做成 PC 输入分数、回读结果。先证明“硬件跑对了”，再谈性能。
+
+## 8. RSI 闭环：10 个候选
+
+让 agent 每次只改一个变量，记录完整账本：
+
+| 候选 | 改动 | 正确性 | LUT/FF | Fmax | 决策 |
+|---|---|---|---|---|---|
+| C0 | 线性扫描基线 | 通过 | 实测 | 实测 | baseline |
+| C1 | 排序网络 | 通过/失败 | 实测 | 实测 | 接受/拒绝 |
+| C2 | 树形比较 | 通过/失败 | 实测 | 实测 | 接受/拒绝 |
+| … | … | … | … | … | … |
+
+实验记录必须包含：
+
+```yaml
+candidate: C2
+change: "线性扫描改为树形比较"
+hypothesis: "减少关键路径，Fmax 提升"
+verification: "1000 随机向量 + P1/P2/P3"
+result: "通过/失败；LUT/FF/Fmax 由实测填入"
+decision: accept
+rsi_tax:
+  agent_tokens: 12000
+  synth_runs: 3
+  fpga_runs: 2
+  human_minutes: 20
+```
+
+**接受规则**：正确性先过；再看 Fmax/LUT/FF 是否超过噪声带；最后看 7 天复测是否仍成立。不要只看“综合通过了”。
+
+## 9. 可选：Tiny Tapeout
+
+把 top-2 缩到 **4 专家 / 4-bit 分数**，按 Tiny Tapeout 的引脚预算重排接口（可能需要分拍串行输入）；流程是 OpenLane/DRC/LVS，最后提交 shuttle。
+
+- 预期：GDS 通过 DRC/LVS；不代表硅验证；
+- 代价：数百美元级 + 月级周期；
+- 价值：把“硬件 RSI”从 FPGA 推到真实流片流程，体验 sign-off 与责任边界。
+
+## 10. 交付物
+
+- `top2.sv`、`tb_top2.sv`、`top2.sby`、`golden.py`；
+- 10 个候选的实验记录与 PPA 表；
+- FPGA bitstream 与板上测试照片/日志；
+- 可选：Tiny Tapeout GDS 与 DRC/LVS 报告；
+- 一页复盘：哪些候选被接受、为什么、RSI 税是多少。
+
+## 11. 边界
+
+- 这是 **top-2 router**，不是完整 MoE，也不是“RSI 芯片”；
+- FPGA 的 Fmax/LUT 不能外推到 ASIC；
+- Tiny Tapeout 的 sign-off ≠ 硅验证；
+- agent 不能签字流片；人负责规格、验收与责任；
+- 性能数字必须写清板卡、工具版本、时钟约束与测试向量。
+
+## 12. 10 分钟演示脚本
+
+1. **0:00 基线**：烧录 C0，拨/送 8 个分数，LED 显示 top-2；说明规格与 golden。
+2. **2:00 候选**：展示 C2 的 diff（树形比较），只改一个变量。
+3. **4:00 验证**：跑 1000 随机向量 + P1/P2/P3；失败候选当场丢进负结果库。
+4. **6:00 PPA**：Yosys/nextpnr 出 LUT/FF/Fmax；与 C0 同表对比。
+5. **8:00 决策**：接受/拒绝 + RSI 税；若做过 Tiny Tapeout，展示 GDS 与 DRC/LVS。
+
+这条演示线的价值不是"top-2 多快"，而是让观众看到：**规格、验证、PPA、接受/拒绝、成本，五件事在 10 分钟内闭环。**
+
+## 小结
+
+- 丐版 RSI 芯片的核心不是“造一颗芯片”，而是**把规格、RTL、验证、综合、FPGA、经验库连成闭环**。
+- top-2 router 足够小、足够真、足够可验证，是硬件 RSI 的最小可运行载体。
+- 一块百元级 FPGA + 开源 EDA + 10 个候选，就能演示“硬件迭代自动化”的完整故事。
+- 再往上才是 Tiny Tapeout、MPW、ASIC；每上一级，验证、成本与责任都指数上升。
+
+## 参考资料
+
+| 资源 | 用途 |
+|---|---|
+| [深挖 · 硬件 RSI：难点、可行性与定制芯片边界](/part6/hardware-rsi-deep-dive) | 设计边界、成本模型与决策树 |
+| [第 24 章 RSI 工程](/part6/rsi-iteration-automation) | 闭环、统计门与自治级别 |
+| [Tiny Tapeout](https://tinytapeout.com/) | 低成本 MPW/流片入口 |
+| [Yosys](https://github.com/YosysHQ/yosys) | 开源综合 |
+| [nextpnr](https://github.com/YosysHQ/nextpnr) | 开源布局布线 |
+| [SymbiYosys](https://github.com/YosysHQ/sby) | 形式化验证 |
+| [Verilator](https://github.com/verilator/verilator) | 仿真 |
+| [OpenLane](https://github.com/The-OpenROAD-Project/OpenLane) | RTL-to-GDS 流程 |

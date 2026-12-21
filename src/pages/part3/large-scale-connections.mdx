@@ -11,7 +11,7 @@ sidebar_position: 3.27
 ## 1. LLM 连接负载的特殊性
 
 
-> **口径**：本页数字均来自公开来源在特定条件下的测量值（硬件、版本、负载见各处标注），未经本机复现；生产决策以[附录 D](/appendix/benchmarks)的自测流程为准。
+> **口径**：本页的 fd、端口、TIME_WAIT、conntrack 和 worker 数字都只是环境快照或测量方法，不是内核默认值。生产决策必须记录内核/容器运行时/代理版本、节点拓扑、连接驻留时间 P50/P95/P99、事件大小、客户端提前停止率，并按[附录 D](/appendix/benchmarks)复测；sysctl 以目标内核与官方文档为准。
 | 维度 | 传统 API | LLM 流式服务 |
 |---|---|---|
 | 连接时长 | 毫秒–秒 | **秒–分钟**（整个生成过程） |
@@ -36,30 +36,31 @@ sidebar_position: 3.27
 ```
 
 ```bash
-# 诊断
-ulimit -n                          # 当前进程限制（默认常为 1024/256k 视环境）
-cat /proc/sys/fs/file-nr           # 已分配/空闲/最大
+# 诊断（先记录节点、容器运行时和进程 PID）
+ulimit -n                          # 当前 shell/进程限制；不要假定默认值
+cat /proc/sys/fs/file-nr           # 节点级：已分配/空闲/最大
+cat /proc/$(pidof gateway | awk '{print $1}')/limits | grep 'open files'  # 目标进程
 ss -s                              # socket 汇总
 
-# 修复（按层级）
-# 1) systemd 服务（生产正确做法）
-#    [Service] LimitNOFILE=1048576
-# 2) 容器（K8s）
-#    securityContext: sysctls: 或 startup 脚本 ulimit -n
-# 3) 系统级
-sysctl -w fs.file-max=2097152
+# 配置边界：systemd LimitNOFILE、容器 rlimit、节点 fs.file-max 是三层不同设置。
+# 不要在普通 Pod 内直接 sysctl -w；/proc/sys 可能只读，且键属于宿主 namespace。
+# 生产应在节点配置/特权 init 中按内核文档设置，变更需记录并重启验证：
+#   fs.file-max=<按节点实测与余量冻结的值>
+#   LimitNOFILE=<按进程 fd breakdown 冻结的值>
 
-# 验证：单进程可持有 fd 数 × 每进程连接 = 集群连接上限
+# 验证：记录“目标进程 fd 上限 - 非连接 fd 基线 - 余量”，再与活跃连接 P95 对比。
 ```
 
-**容量公式**：`集群最大连接 = 网关进程数 × 每进程 fd 上限 × (1 − 其他 fd 占比)`。按目标连接数反推 fd 限制，留 30% 余量。
+**容量公式**（起始估算，不是承诺）：
+`可用连接 ≈ (进程 fd 上限 − 非连接 fd 基线) × worker 数 × 安全系数`。
+安全系数、非连接 fd 基线和 worker 数必须由目标部署的长稳压测冻结；不能直接把 fd 上限乘成集群容量。
 
 ## 3. 问题二：端口耗尽与 TIME_WAIT
 
 ```text
 场景：网关（作为客户端）→ 引擎（作为服务端）的**东向连接**
-  短连接高频重建 → 本地端口耗尽（默认 ip_local_port_range 约 2.8 万）
-  TIME_WAIT 堆积（每个关闭连接占用 60s）
+  短连接高频重建 → 本地端口耗尽（端口范围由节点 sysctl/namespace 快照决定）
+  TIME_WAIT 堆积（持续时间由内核、协议和连接关闭路径决定；不要写死 60s）
 ```
 
 ```bash
@@ -68,13 +69,15 @@ ss -tan state time-wait | wc -l
 cat /proc/sys/net/ipv4/ip_local_port_range
 cat /proc/sys/net/ipv4/tcp_tw_reuse
 
-# 修复
-sysctl -w net.ipv4.tcp_tw_reuse=1        # 复用 TIME_WAIT（出向连接安全）
-sysctl -w net.ipv4.ip_local_port_range="10240 65535"
+# 配置边界（节点级示例，不要在普通 Pod 内直接执行）
+# tcp_tw_reuse 的行为随内核版本、时间戳和代理路径变化；先查官方文档与内核快照，
+# 不把它当作“出向连接安全”的通用保证，也不能替代连接池。
+# sysctl -w net.ipv4.tcp_tw_reuse=<按目标内核与安全评审决定>
+# sysctl -w net.ipv4.ip_local_port_range="<low> <high>"
 # 根本解法：连接池化 + keep-alive（不要让东向连接频繁重建）
 ```
 
-**东向连接设计原则**：网关到引擎必须长连接池（复用），池大小 = 引擎并发能力 × 冗余；禁止每请求新建连接。
+**东向连接设计原则**：网关到引擎优先使用长连接池；池大小是容量参数，需按引擎并发、连接复用率、连接建立 P95 和故障重连压力测量，不能写成固定乘数。
 
 ## 4. 问题三：conntrack 表打满
 
@@ -89,10 +92,11 @@ dmesg | grep conntrack
 cat /proc/sys/net/netfilter/nf_conntrack_count
 cat /proc/sys/net/netfilter/nf_conntrack_max
 
-# 修复
-sysctl -w net.netfilter.nf_conntrack_max=1048576
-# 或：对已 established 的连接设置更短超时
-sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=600
+# 配置边界：以下值必须按节点连接表、NAT路径、内核版本和长流SLO冻结；
+# 普通 Pod 内直接 sysctl 往往无效或改错 namespace。
+# sysctl -w net.netfilter.nf_conntrack_max=<按连接数与entry内存测算>
+# 缩短 established 超时会杀掉长 SSE，除非协议/心跳/客户端重连已验证：
+# sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=<按长流SLO测算>
 # 架构层：让流量尽量绕过 NAT（直通 Pod IP / DSR / X-Forwarded-For 透传）
 ```
 
@@ -109,7 +113,7 @@ sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=600
 | keep-alive | 客户端/网关/引擎全链路长连接 | 消除握手 |
 | 连接预热 | 启动时预建池 | 消除首批冷连接 |
 | TLS 会话复用 | session ticket/PSK | 省 1 RTT |
-| TCP_NODELAY | 禁用 Nagle | 消除小包 40ms 延迟 |
+| TCP_NODELAY | 在目标协议/事件大小上禁用 Nagle | 需按小包延迟与包数实测，不能承诺固定毫秒收益 |
 | 就近接入 | 多 Region + GSLB | 降 RTT |
 | 连接级 LB | L4 保持连接，L7 只做首包路由 | 减少 L7 建连开销 |
 
@@ -141,10 +145,11 @@ server {
 ```
 
 ```text
-容量规划（网关层）：
-  目标并发连接 C，单 worker 支持 c，需要 worker 数 = C / c × 1.5（冗余）
-  监控：活跃连接数（gauge）、每 worker 连接分布（不均=问题）、
-        写缓冲字节、慢客户端断开速率
+容量规划（网关层，起始估算）：
+  目标并发连接 C，单 worker 的 c 必须由目标 runtime、事件大小、CPU/内存和 P95 连接驻留压测得到；
+  worker 数 = ceil(C / c) 后，再按故障域和连接分布做余量，不固定乘 1.5。
+  监控：活跃连接数（gauge）、每 worker 连接分布、写缓冲字节、
+        慢客户端断开速率、CPU/内存和事件循环延迟。
 ```
 
 ## 7. 问题六：背压与慢客户端
@@ -156,9 +161,9 @@ server {
 
 ```text
 三级治理：
-  1) 有界写缓冲：超过阈值（如 1MB/连接）暂停该连接的引擎读取
-  2) 慢客户端断开：写延迟超阈值（如 5s）主动断开并取消引擎请求
-  3) 全局背压：总缓冲超阈值时降低接受新连接（入口限流）
+  1) 有界写缓冲：阈值按事件体积 P95 × 目标提前量设定；超过后暂停该连接的引擎读取
+  2) 慢客户端断开：写延迟阈值由租户/协议 SLO 冻结；触发后主动断开并取消引擎请求
+  3) 全局背压：总缓冲、事件循环延迟和错误预算共同触发入口限流；不能只看一个字节阈值
 关键：断开必须传播到引擎——否则请求跑完、KV 不释放（第 3.25 篇）
 ```
 
@@ -168,26 +173,41 @@ server {
 # conn_bench.py —— 专用连接数压测（不是 QPS 压测！）
 import asyncio, httpx, time
 
-async def hold_connection(client, url, hold_s=30):
-    """建立 SSE 连接并保持 hold_s 秒（模拟真实流式消费）"""
-    t0 = time.time()
+async def hold_connection(client, url, model, hold_s=30):
+    """建立 SSE 连接并保持 hold_s 秒；示例代码，需按网关契约填写鉴权和字段。"""
+    t0 = time.monotonic()
     try:
-        async with client.stream("POST", url, json={"stream": True, "max_tokens": 2000},
-                                 timeout=hold_s + 30) as resp:
+        async with client.stream(
+            "POST", url,
+            headers={"Accept": "text/event-stream"},
+            json={"model": model, "messages": [{"role": "user", "content": "ping"}],
+                  "stream": True, "max_tokens": 2000},
+            timeout=httpx.Timeout(connect=10, read=hold_s + 30, write=10, pool=10),
+        ) as resp:
+            resp.raise_for_status()
             async for line in resp.aiter_lines():
-                if time.time() - t0 > hold_s: break      # 模拟用户提前停止
-    except Exception:
-        pass
-    return time.time() - t0
+                if time.monotonic() - t0 > hold_s:
+                    break  # 模拟用户提前停止；生产必须同时验证取消传播
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        return {"ok": False, "error": type(exc).__name__}
+    return {"ok": True, "duration_s": time.monotonic() - t0}
 
-async def main(target_conns, url, model):
-    limits = httpx.Limits(max_connections=target_conns + 100)
+async def main(target_conns, url, model, max_inflight=1000):
+    # semaphore 防止压测客户端自身一次性创建过多任务；按客户端 fd/CPU 逐步放大。
+    limits = httpx.Limits(max_connections=max_inflight, max_keepalive_connections=max_inflight)
+    sem = asyncio.Semaphore(max_inflight)
     async with httpx.AsyncClient(limits=limits) as client:
-        tasks = [hold_connection(client, url, 30) for _ in range(target_conns)]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        ok = sum(1 for r in results if not isinstance(r, Exception))
-        print(f"目标 {target_conns} 连接：成功保持 {ok}，失败 {target_conns - ok}")
+        async def one():
+            async with sem:
+                return await hold_connection(client, url, model, 30)
+        results = await asyncio.gather(*(one() for _ in range(target_conns)))
+    ok = sum(1 for r in results if r.get("ok"))
+    errors = [r for r in results if not r.get("ok")]
+    print(f"目标 {target_conns} 连接：成功保持 {ok}，失败 {len(errors)}")
+    if errors:
+        raise SystemExit(1)
 
+# 概念示例：固定网关URL/model后执行；先从较小连接数开始，保存客户端/服务端指标。
 # asyncio.run(main(20000, "http://gateway:8000/v1/chat/completions", "qwen2.5-7b"))
 ```
 
@@ -199,7 +219,9 @@ async def main(target_conns, url, model):
 验收：目标连接数下错误率 ≈ 0，且 QPS 不因连接数下降而劣化
 ```
 
-## 9. 容量参考表（量级）
+## 9. 容量参考表（示例快照，非通用上限）
+
+> 下表只表达容量拆账方式；fd、LB连接表、引擎并发和副本数必须按目标节点、代理、内核、模型、SLO与长稳压测重新冻结。
 
 | 目标并发连接 | 网关 fd | LB 连接表 | 引擎并发（max_num_seqs） | 备注 |
 |---|---|---|---|---|

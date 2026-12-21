@@ -207,33 +207,41 @@ L0 VRAM（最快最贵） → L1 Host DRAM → L2 SSD/NVMe → L3 网络存储�
 
 ```python
 class BlockAllocator:
-    """mini PagedAttention：固定大小 block 的空闲链表 + 引用计数"""
+    """教学版：固定大小 block 的空闲链表 + 引用计数。"""
     def __init__(self, num_blocks, block_size):
         self.block_size = block_size
-        self.free = list(range(num_blocks))          # 空闲物理块
+        self.free_blocks = list(range(num_blocks))   # 空闲物理块
         self.refcnt = [0] * num_blocks               # 引用计数（前缀共享）
 
     def allocate(self, num_tokens):
         need = (num_tokens + self.block_size - 1) // self.block_size
-        if len(self.free) < need:
+        if len(self.free_blocks) < need:
             raise MemoryError("KV Cache 不足：触发抢占或排队")
-        blocks = [self.free.pop() for _ in range(need)]
+        blocks = [self.free_blocks.pop() for _ in range(need)]
         for b in blocks:
             self.refcnt[b] += 1
         return blocks                                 # 逻辑序列 → 物理块列表（block table）
 
-    def free(self, blocks):
+    def release(self, blocks):
         for b in blocks:
+            if self.refcnt[b] <= 0:
+                raise ValueError(f"block {b} 未被持有")
             self.refcnt[b] -= 1
             if self.refcnt[b] == 0:
-                self.free.append(b)
+                self.free_blocks.append(b)
 
 alloc = BlockAllocator(num_blocks=100, block_size=16)
 seq = alloc.allocate(100)      # 100 token → 7 个 block（可来自不连续物理块）
 print(len(seq), alloc.refcnt[seq[0]])  # 7 1
+alloc.release(seq)
+print(len(alloc.free_blocks))          # 100
+try:
+    BlockAllocator(num_blocks=1, block_size=16).allocate(17)
+except MemoryError:
+    print("oom")                       # 资源不足路径
 ```
 
-**应该看到什么**：输出 `7 1`——100 token 占 7 个 block（最后一个 block 只用了 4 个位置，这就是残留的内部碎片，上界为 block_size−1），且引用计数为 1。
+**应该看到什么**：依次输出 `7 1`、`100`、`oom`。100 token 占 7 个 block（最后一个 block 只用了 4 个位置，内部碎片上界为 `block_size−1`），释放后空闲块恢复为 100。这里仅演示分配、释放与引用计数，不实现真正的前缀块共享或 KV 数据存储。
 
 ## 小结
 

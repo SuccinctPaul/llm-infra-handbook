@@ -122,7 +122,7 @@ TP all-reduce 单步字节 ≈ 2 × (N-1)/N × 激活字节     （ring 算法�
 通信时间 ≈ 字节 / 有效互联带宽 + 固定时延
 ```
 
-NVLink 4 的单 GPU 双向带宽约 900 GB/s（H100 量级），而 PCIe Gen5 只有约 64 GB/s 单向——**同一份通信量，走 PCIe 比走 NVLink 慢一个数量级**。这就是"TP 要留在 NVLink 域内"的算术依据。
+NVLink 4 的单 GPU 双向带宽约 900 GB/s（H100 量级），而 PCIe Gen5 只有约 64 GB/s 单向。**默认优先把 TP 放在同一 NVLink 域内；跨节点 TP 不是逻辑上禁止，但只有在目标拓扑、NCCL 路径和完整 SLO 压测都通过时才允许。** 不要用单一规格数字替代有效带宽和通信 benchmark。
 
 ### 撞墙判据
 
@@ -188,23 +188,36 @@ GPU 的 boost 频率依赖功耗与温度余量。持续满载时，芯片会降
 ```python
 def walls(params_b, kv_kib_per_token, seq_len, concurrency,
           hbm_gbs=3350, pcie_gbs=64, net_gbs=12.5):
-    """量级估算：返回容量、带宽、网络三本账（不是性能承诺）。"""
+    """一阶上界：拆分单请求、聚合传输与batch=1/给定batch的decode账。
+
+    单位：weights/per-request/aggregate使用十进制GB近似；结果不是性能承诺。
+    """
     weights_gb = params_b * 2                       # FP16 权重
-    kv_gb = kv_kib_per_token * 1024 * seq_len * concurrency / 1e9
-    decode_tps = hbm_gbs / weights_gb               # 单请求上限（忽略 KV 读取）
-    transfer_s = kv_gb / net_gbs                    # 单请求 KV 传输下限
+    kv_per_request_gb = kv_kib_per_token * 1024 * seq_len / 1e9
+    aggregate_kv_gb = kv_per_request_gb * concurrency
+
+    # batch=1：权重 + 单请求 KV 的读取上界。
+    batch1_decode_tps = hbm_gbs / (weights_gb + kv_per_request_gb)
+    # 给定batch：权重由多个序列摊薄，但KV按每条序列读取。
+    batch_step_gb = weights_gb + kv_per_request_gb * concurrency
+    aggregate_decode_tps = hbm_gbs / batch_step_gb * concurrency
+    per_request_decode_tps = aggregate_decode_tps / concurrency
     return {
         "weights_gb": round(weights_gb, 1),
-        "kv_gb": round(kv_gb, 1),
-        "decode_tps_ceiling": round(decode_tps, 1),
-        "kv_transfer_s": round(transfer_s, 3),
+        "kv_per_request_gb": round(kv_per_request_gb, 1),
+        "aggregate_kv_gb": round(aggregate_kv_gb, 1),
+        "batch1_decode_tps_ceiling": round(batch1_decode_tps, 1),
+        "aggregate_decode_tps_ceiling": round(aggregate_decode_tps, 1),
+        "per_request_decode_tps_ceiling": round(per_request_decode_tps, 1),
+        "transfer_one_request_s": round(kv_per_request_gb / net_gbs, 3),
+        "transfer_aggregate_s": round(aggregate_kv_gb / net_gbs, 3),
     }
 
 print(walls(70, 320, 32768, 32))   # 70B、320 KiB/token、32k、并发 32
 print(walls(8, 128, 8192, 64))     # 8B、128 KiB/token、8k、并发 64
 ```
 
-**应该看到什么**：70B 在 32k × 32 并发下 KV 约 320 GiB，单卡放不下；8B 的 KV 约 64 GiB，仍超过单卡但可通过 TP/量化解决。decode 上限只与权重字节和带宽有关，与并发无关；KV 传输时间只与网络带宽有关，与 GPU 算力无关。
+**应该看到什么**：结果同时给出单请求 KV、聚合 KV、batch=1 的读取上界、给定 batch 的聚合/单流上界，以及单请求/聚合传输时间。`aggregate_kv_gb` 不能解释单请求传输；decode 结果仍是忽略 kernel、调度、通信和有效带宽折扣的一阶上界，不能当作性能承诺。
 
 若结果与你的直觉不符，先核对三个假设：每参数字节、每 token KV 字节、有效带宽折扣。**这三个数决定了所有结论**，不要用标称峰值替代有效值。
 

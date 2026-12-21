@@ -92,9 +92,20 @@ python warmup.py --top-n 50 --concurrency 8           # L2 命中率向目标爬
 argocd app set <app> --sync-policy none
 # 2. 回滚到上一版本——Git 即事实源
 argocd app sync <app> --revision <last-good-commit>
-# 3. 清问题缓存键：坏版本产出的 KV 必须全清（版本维度键设计见 multi-tenant-context）
-redis-cli --scan --pattern "kv:*:<bad-version>:*" | wc -l          # 先计数，确认范围再删
-redis-cli --scan --pattern "kv:*:<bad-version>:*" | xargs -n 100 redis-cli del
+# 3. 清问题缓存键：先 dry-run，再人工确认；生产必须使用TLS/ACL和租户授权
+pattern="kv:*:<bad-version>:*"
+keys_file=$(mktemp)
+trap 'rm -f "$keys_file"' EXIT
+redis-cli --scan --pattern "$pattern" > "$keys_file"
+count=$(wc -l < "$keys_file")
+printf '将删除 %s 个键（pattern=%s）\n' "$count" "$pattern"
+read -r -p '输入 DELETE 确认删除：' confirm
+if [ "$confirm" != "DELETE" ]; then
+  echo "已取消，未删除任何键" >&2
+  exit 1
+fi
+# xargs -r：空结果不执行 DEL；删除前应另行确认备份/租户范围
+xargs -r -n 100 redis-cli del < "$keys_file"
 # 4. 验证：golden set 跑一轮输出比对
 python eval_golden.py --baseline v1.2            # 通过率应回到基线（如 ≥95%）
 ```
