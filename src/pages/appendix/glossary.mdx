@@ -375,6 +375,9 @@ sidebar_position: 10.1
 | Dynamic Sampling | 丢弃奖励全同、无梯度贡献的组并补采的机制；把"无效组"变成常态 |
 | 有效组比例 | 有梯度贡献的组数占总组数的比例；rollout 侧真正该盯的指标，而不是 token 产出速率 |
 | 重要性采样校正 | 用 rollout 时的采样 logprob 修正陈旧策略造成的分布偏移；因此 rollout 路径必须回传每个 token 的 logprob |
+| Policy Revision | 产生轨迹或服务请求的策略权重版本；必须进入轨迹、缓存和发布记录 |
+| Staleness（策略滞后） | rollout 使用的策略版本相对 learner 当前版本的延迟；需要预算和监控 |
+| 有效样本吞吐 | 单位时间内真正通过 verifier、可用于更新的 trajectory 数，而不是原始 token/s |
 
 ## Prefill/Decode 与 kernel
 
@@ -428,6 +431,12 @@ sidebar_position: 10.1
 | 知识地图 | 按主题（而非目录）组织的交叉索引，手册的检索入口 |
 | 能力模型（L1–L5） | 推理工程师的五级成长阶梯：集成→运维→性能→架构→专家 |
 | 机架级系统 | NVL72 类 72 GPU 统一域；调度单位从"节点"变"机架" |
+| Master / Control Plane | 负责 API、调度、控制器、注册表、配额和审计的集群控制面；不等于 GPU worker |
+| Capability Vector | 描述 GPU 显存、带宽、dtype、互联、NIC、驱动和引擎能力的资源向量 |
+| Health Epoch | 节点或 GPU 最近一次通过健康检查的版本号；防止把过期健康状态用于新调度 |
+| Cordon / Drain | 分别表示禁止新调度、排空已有工作；维护或故障隔离的基本动作 |
+| Burn-in | 节点维修或升级后，在隔离池中用固定 workload 验证稳定性后再回生产 |
+| 故障域 | 共享电源、机架、交换机、节点、GPU 或软件栈的最小风险边界 |
 | 自调优推理 | 按流量画像自动搜索参数并按 regime 切换的系统能力 |
 
 ## 交付与运营

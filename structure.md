@@ -514,7 +514,7 @@
 > 本节是**当前篇目清单**（完整），按部分分组、按 `sidebar_position` 排序；每行给出文件路径，便于与 `src/pages` 直接对账。
 > 「补齐什么」一列：老篇目沿用历次规划文字，新增篇目取自该页 frontmatter 的 `description`。
 
-### 5.1 深挖篇（71 篇）
+### 5.1 深挖篇（73 篇）
 
 | 篇目 | 所属 | 文件 | 补齐什么 |
 |---|---|---|---|
@@ -525,6 +525,8 @@
 | 深挖 · 混合线性注意力与状态缓存 | 第一部分 | `part1/hybrid-linear-attention` | Gated DeltaNet / KDA 等线性注意力如何用固定大小递归状态替代 KV Cache，以及混合架构给前缀缓存带来的新问题 |
 | 深挖 · 扩散语言模型（dLLM）推理 | 第一部分 | `part1/diffusion-llm-inference` | 掩码扩散语言模型的生成机制、并行解码的系统代价、加速方法谱系与生产落地的边界条件 |
 | 深挖 · 世界模型与推理服务 | 第一部分 | `part1/world-model-inference-deep-dive` | 世界模型的状态—动作—后果接口、与 Agent/RL/dLLM 的边界、反事实评估和 MaaS 接入 |
+| 深挖 · Post-training 与推理运行时融合 | 第四部分 | `part4/post-training-inference-convergence-deep-dive` | rollout、训练、奖励、权重同步、logprob、KV 失效与在线推理的统一运行时边界 |
+| 深挖 · 千卡级异构 GPU 集群运维与调优 | 第四部分 | `part4/thousand-gpu-heterogeneous-operations-deep-dive` | master/control plane、能力池、故障域、维护环、goodput 容量模型与异构性能归因 |
 | 深挖 · 约束解码（结构化输出） | 第一部分 | `part1/constrained-decoding-deep-dive` | CFG 到 DFA 的形式化、logit mask 开销模型、压缩 FSM 的单步多 token 加速、与采样和批处理的交互 |
 | 深挖 · MLA 与矩阵吸收 | 第一部分 | `part1/mla-deep-dive` | MLA 的潜向量结构、解耦 RoPE、推理时的矩阵吸收（matrix absorption）数学、与 GQA 的计算-显存对比 |
 | 深挖 · KV 压缩与驱逐 | 第一部分 | `part1/kv-compression-and-eviction` | 驱逐（StreamingLLM/H2O/SnapKV）与压缩（KIVI/低秩）的机制对比，以及驱逐与前缀缓存、PD 传输的一致性陷阱 |

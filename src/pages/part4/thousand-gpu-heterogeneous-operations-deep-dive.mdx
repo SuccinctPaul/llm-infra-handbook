@@ -1,0 +1,190 @@
+---
+title: 深挖 · 千卡级异构 GPU 集群运维与调优
+description: 从 master/control plane 到异构 GPU worker 的故障域、调度、升级、容量、通信和性能调优闭环，面向千卡级推理与 rollout 集群。
+sidebar_position: 4.36
+---
+
+# 深挖 · 千卡级异构 GPU 集群运维与调优
+
+千卡级集群的难点不是把一千张卡接到同一个调度器，而是让不同代际、不同显存、不同互联和不同软件栈的卡，在故障、升级和负载波动下仍然可预测。本文把 master 理解为**控制面节点/控制面服务**，把 GPU worker 理解为执行数据面；不建议把控制面和高负载推理 Pod 混在同一故障域。
+
+## 1. 千卡集群的分层总图
+
+```text
+控制面：API server / scheduler / controller / registry / inventory / alert router
+        ↓ 声明、配额、健康状态、发布与回滚
+资源面：queue / quota / topology / GPU device plugin / RDMA fabric
+        ↓ 分配可用 GPU、CPU、HBM、NIC、NVLink/PCIe 域
+数据面：prefill / decode / rollout / cache / environment worker
+        ↓ 产生 token、KV、轨迹、日志、profile 和故障证据
+运维面：inventory → canary → drain → repair → burn-in → return
+```
+
+**master 不是“万能机器”**：它负责状态与调度，不承载大规模推理计算；控制面要多副本、独立升级和故障转移，worker 才承载 GPU 负载。
+
+| 层 | 关键对象 | 千卡级要求 |
+|---|---|---|
+| 控制面 | API、调度、控制器、注册表 | 多副本、状态备份、限速、审计 |
+| 调度面 | 队列、配额、拓扑、优先级 | 按能力池和故障域调度，避免跨域误拼 |
+| 节点面 | GPU、CPU、NIC、NVLink、磁盘 | 可观测、可隔离、可 drain、可替换 |
+| 运行时面 | 引擎、KV、rollout、环境 | 版本锁定、健康门、性能基线 |
+
+## 2. 异构 GPU 能力向量
+
+不要用“GPU 数量”描述异构集群。每个 worker 池至少登记：
+
+```text
+capability = {
+  gpu_model, memory_gb, memory_bandwidth,
+  compute_dtype, interconnect_domain, nic_model,
+  driver, cuda_or_rocm, engine_backend,
+  topology, power_state, health_epoch
+}
+```
+
+调度匹配应先筛选硬约束，再按软目标排序：
+
+1. 模型权重、KV 和 workspace 能否放下；
+2. 目标 kernel、dtype、并行策略和引擎 backend 是否支持；
+3. TP/EP/PD 组是否落在同一互联域；
+4. NIC、NUMA、存储和电力是否满足；
+5. 在同一 SLO 下，哪一个池的 goodput/成本更优。
+
+不能把 H100、A100、国产卡或不同 ROCm/CUDA 栈放进同一 TP 组后再期待“平均性能”。异构资源通常应按池隔离；跨池协同优先放在副本、PD 角色、批处理或 rollout 阶段边界。
+
+## 3. Master / control plane 设计
+
+### 3.1 不让 master 成为单点
+
+控制面至少要有：
+
+- API server 多副本和外部负载均衡；
+- scheduler/controller 多副本但带 leader election；
+- etcd 或等价状态存储的备份、恢复和容量告警；
+- 独立的 inventory、GPU health、发布和审计事件；
+- 控制面与 GPU worker 的网络、资源和升级故障域隔离。
+
+控制面健康不能只看进程存活。至少观察 API 延迟、调度队列延迟、事件写入延迟、leader 变化、状态存储空间和 watch 重连次数。
+
+### 3.2 控制面与数据面故障语义
+
+| 故障 | 允许继续做什么 | 必须停止什么 |
+|---|---|---|
+| API 只读或写入变慢 | 已运行请求继续完成、只读观测 | 新发布、扩缩容和高风险变更 |
+| scheduler 不可用 | 已绑定 Pod 继续运行 | 新任务入队或跨池迁移 |
+| inventory 过期 | 使用最后一次健康 epoch，但降低准入 | 把未知健康状态的卡加入新并行组 |
+| 单 worker 故障 | 其他故障域继续服务 | 继续把故障卡留在 TP/EP 组 |
+| fabric 局部异常 | 隔离受影响 rack/pod | 继续扩大跨故障域通信任务 |
+
+这类“停止扩张、保持存量”的策略比让控制面在不确定状态下继续调度更安全。
+
+## 4. 千卡维护闭环
+
+### 4.1 健康信号分层
+
+| 层级 | 信号 | 处置 |
+|---|---|---|
+| GPU | XID/ECC、温度、降频、显存错误 | cordon/drain、诊断、RMA 或 burn-in |
+| 节点 | kernel log、GPU 可见性、CPU/NUMA、磁盘 | 节点隔离、重装或更换 |
+| 网络 | link、CRC、PFC/ECN、RDMA error、带宽 | 端口/网卡/rack 隔离，重新跑 fabric test |
+| 运行时 | engine health、KV、错误率、P99 | 摘除实例，保留 profile 与日志 |
+| 业务 | goodput、SLO、租户错误率 | 降级、切池、暂停扩容 |
+
+单一 GPU utilization 不能作为健康判据：卡可能利用率很高但降频、通信错误或被错误的 topology 绑住。
+
+### 4.2 维护窗口与变更环
+
+千卡升级按环推进：
+
+```text
+实验池 → 单 rack canary → 同型号小池 → 同软件栈大池 → 全局
+```
+
+每一环都必须保存：版本 manifest、节点清单、前后健康快照、smoke workload、goodput/SLO 对比、回滚点和未覆盖的故障类型。没有 burn-in 和回滚证据的节点不能回到生产池。
+
+## 5. 性能调优闭环
+
+### 5.1 先按池建立基线
+
+每个能力池分别固定模型、引擎、dtype、并行、ISL/OSL、并发、请求率和 SLO，输出：
+
+```text
+goodput@SLO
+TTFT/ITL P50/P95/P99
+GPU memory / effective bandwidth / SM busy
+communication time / overlap ratio
+queue time / preemption / error rate
+$/effective token 或 $/effective trajectory
+```
+
+异构总容量不能简单相加。一个保守的池容量模型是：
+
+```text
+effective_capacity(pool) = replicas × goodput_at_SLO
+cluster_capacity = Σ effective_capacity(pool) × availability_factor(pool)
+```
+
+其中 `availability_factor` 必须来自该池的故障、维护和升级记录，而不是固定写成 1。
+
+### 5.2 瓶颈判定顺序
+
+| 现象 | 优先检查 |
+|---|---|
+| 队列高、GPU 低 | 准入、CPU、调度器、连接池和模型路由 |
+| GPU 高、带宽低 | kernel、形状、访存和 batch |
+| 通信高、计算低 | TP/EP/CP、拓扑、NIC、RDMA 和跨 rack 路径 |
+| 一部分卡高、一部分卡低 | MoE 路由、rank 映射、负载倾斜和故障降级 |
+| 同型号不同池差异大 | firmware、driver、power cap、NUMA、网络和软件版本 |
+| goodput 降但峰值吞吐不变 | 尾延迟、错误重试、SLO 过滤和缓存命中 |
+
+每次只改变一个变量，保留 profile、原始 CSV、配置 hash 和失败请求；不要把跨型号、跨版本、跨负载的结果放在一条曲线里。
+
+## 6. 最小验证手段
+
+在目标集群中先选择一个能力池和一个固定 workload，执行只读采集：
+
+```bash
+set -euo pipefail
+NAMESPACE="${NAMESPACE:?set NAMESPACE}"
+POOL="${POOL:?set POOL}"
+kubectl get nodes -l accelerator-pool="$POOL" -o wide
+kubectl get pods -n "$NAMESPACE" -l accelerator-pool="$POOL" -o wide
+kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -50
+```
+
+应看到：节点标签、GPU 池、Pod 分布和最近调度事件均可追溯；然后用同一模型、ISL/OSL、并发、SLO 跑基线，保存 `manifest + profile + raw CSV + goodput`。若同一池内结果超过预先设定的噪声带，先检查版本、power cap、NUMA、NIC 和健康 epoch，不要直接扩大并行度。
+
+## 7. 典型故障与恢复路径
+
+| 现象 | 优先检查 | 恢复动作 |
+|---|---|---|
+| TP 组启动后 hang | rank 映射、NCCL/RDMA、拓扑 | 故障域内重建，失败节点保持 cordon |
+| EP 某些 rank 长尾 | 专家 token 分布、padding、NIC | 调整专家布局或拆池，不直接加卡 |
+| 新节点跑分低 | power cap、driver、firmware、NUMA | 对照 golden profile，未通过不入池 |
+| master 调度延迟上升 | API、状态存储、watch、队列 | 限制新任务，扩控制面，保留存量服务 |
+| 维护后缓存命中异常 | model/runtime/layout revision | 切换 namespace，禁止跨 revision 复用 |
+| 异构池成本突然上升 | 路由、失败重算、SLO 达标率 | 按 goodput 重算，暂停低效池的扩容 |
+
+## 8. 与现有章节的衔接
+
+| 主题 | 详细内容 |
+|---|---|
+| GPU 故障、隔离与 RMA | [GPU 硬件运维](/deploy-eng/gpu-hardware-ops) |
+| GPU 调度与配额 | [GPU 资源管理](/part4/gpu-resource-management)、[5.2 资源管理](/part5/resource-management) |
+| 异构模型部署 | [多模型异构部署](/part5/multi-model)、[第 11 章](/part2/heterogeneous-compute) |
+| 通信与多卡 | [第 9 章](/part2/multi-gpu-parallelism)、[RDMA 深挖](/part2/rdma-collective-programming-deep-dive) |
+| 观测、SLO、容量 | [第 16 章](/part3/observability-slo)、[性能调优手册](/part4/performance-playbook) |
+| Post-training 与 rollout | [Post-training 与推理运行时融合](/part4/post-training-inference-convergence-deep-dive) |
+
+## 小结
+
+- 千卡级集群的基本单位不是 GPU 数，而是带能力向量、拓扑和健康 epoch 的资源池。
+- master/control plane 负责声明、调度、状态和审计，不应承载大规模推理计算，也不能成为单点。
+- 维护必须形成 inventory → canary → drain → repair → burn-in → return 的闭环。
+- 性能调优以能力池和 goodput@SLO 为单位；峰值 token/s 不能替代故障、维护和成本口径。
+
+## 参考资料
+
+- [GPU 资源管理](/part4/gpu-resource-management)｜[GPU 硬件运维与 RMA](/deploy-eng/gpu-hardware-ops)
+- [Kubernetes Scheduling](https://kubernetes.io/docs/concepts/scheduling-eviction/)｜[NVIDIA DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/)
+- [RDMA Core](https://github.com/linux-rdma/rdma-core)｜[NCCL](https://github.com/NVIDIA/nccl)

@@ -307,6 +307,8 @@ export default defineConfig({
             { text: '延伸 · 推理评测与质量闭环', link: '/part4/eval-quality-loop' },
             { text: '延伸 · 模型发布、灰度与回滚', link: '/part4/model-release-canary' },
             { text: '实战 · 复现实验手册（8×H100）', link: '/part4/reproduction-lab' },
+            { text: '深挖 · Post-training 与推理运行时融合', link: '/part4/post-training-inference-convergence-deep-dive' },
+            { text: '深挖 · 千卡级异构 GPU 集群运维与调优', link: '/part4/thousand-gpu-heterogeneous-operations-deep-dive' },
             { text: '专题 · 中国开源推理生态', link: '/part4/china-ecosystem' },
             { text: '专题 · 端云协同架构', link: '/part4/edge-cloud-collaboration' },
             { text: '专题 · 开源贡献指南', link: '/part4/opensource-contribution' },
