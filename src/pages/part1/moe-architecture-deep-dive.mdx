@@ -12,6 +12,39 @@ sidebar_position: 1.20
 
 ## 1. 基本结构
 
+### 1.1 先用 Dense FFN 对照
+
+Dense FFN 对每个 token 使用同一组权重：
+
+```text
+y_dense = W_down · activation(W_up · h)
+```
+
+MoE 把这一组 FFN 换成 `E` 组专家，再加一个路由器：
+
+```text
+scores = router(h)                         # E 个专家分数
+I = top_k(scores, k)                        # 选中的专家编号
+weights = normalize(scores[I])
+y_moe = Σ_{i∈I} weights[i] · Expert_i(h)
+```
+
+所以“稀疏”发生在**专家 FFN 的选择**，不是 attention、embedding 或整个 Transformer block 都只算一部分。一个 token 仍然要经过 layer norm、attention、router、被选专家和残差连接。
+
+### 1.2 一个 token 如何走过 MoE
+
+以 `E=4, k=2` 为例：
+
+| 步骤 | 数据 | 结果 |
+|---|---|---|
+| 1. router | `h → [0.1, 2.0, -0.3, 1.2]` | 专家 1、3 入选 |
+| 2. gate | 入选分数归一化 | `w1 + w3 = 1` |
+| 3. dispatch | token 写入专家 1、3 的输入桶 | 一个 token 可能出现两份 |
+| 4. expert | 两个 FFN 各自计算 | 其他专家不计算这个 token |
+| 5. combine | `w1·y1 + w3·y3` | 恢复一个 token 的 hidden state |
+
+这五步解释了系统侧的三个事实：token 会因为 `top_k` 被复制；专家输入桶大小不均；结果必须按原 token 顺序 scatter 回去。完整的 permute → GroupGEMM → scatter 见[MoE GroupGEMM 深挖](/part2/moe-grougemm-deep-dive)。
+
 ```text
 每层：h → router(h) → top-k 专家选择 → 加权合并
 y = Σ_{i ∈ top-k} g_i(h) · E_i(h) + Shared(h)
