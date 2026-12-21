@@ -309,6 +309,7 @@ export default defineConfig({
             { text: '实战 · 复现实验手册（8×H100）', link: '/part4/reproduction-lab' },
             { text: '深挖 · Post-training 与推理运行时融合', link: '/part4/post-training-inference-convergence-deep-dive' },
             { text: '深挖 · 千卡级异构 GPU 集群运维与调优', link: '/part4/thousand-gpu-heterogeneous-operations-deep-dive' },
+            { text: '深挖 · Agent Loop Benchmark 与 RSI 验证', link: '/part4/agent-loop-benchmarking-deep-dive' },
             { text: '专题 · 中国开源推理生态', link: '/part4/china-ecosystem' },
             { text: '专题 · 端云协同架构', link: '/part4/edge-cloud-collaboration' },
             { text: '专题 · 开源贡献指南', link: '/part4/opensource-contribution' },

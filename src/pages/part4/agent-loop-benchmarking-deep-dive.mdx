@@ -1,0 +1,196 @@
+---
+title: 深挖 · Agent Loop Benchmark 与 RSI 验证
+description: 把 Agent 的计划、工具、观察、恢复和终止组成可回放 benchmark，并接入 RSI 的提案、统计门、灰度与回滚闭环。
+sidebar_position: 4.37
+---
+
+# 深挖 · Agent Loop Benchmark 与 RSI 验证
+
+Agent benchmark 不能只问“最后答案对不对”。一个 agent 可能答案正确却调用了错误工具、泄露了权限、重试了副作用，或花费了十倍 token。生产 benchmark 要测的是**完整闭环**：任务是否完成、动作是否安全、失败能否恢复、消耗是否可接受、结果能否复现。
+
+## 1. Agent loop 的可测状态机
+
+把 agent loop 固定成事件，而不是把整段对话存成一块文本：
+
+```text
+START
+  → PLAN       生成下一步意图
+  → ACT        调用工具/模型/环境
+  → OBSERVE    读取结果、状态和错误
+  → CHECK      判断成功、继续、修复或请求人工
+  → STOP       成功、失败、超时、预算耗尽或人工接管
+```
+
+| 状态 | 必须记录 | 可验证结果 |
+|---|---|---|
+| PLAN | plan_id、目标、预算、候选动作 | 计划可被审计，不含越权工具 |
+| ACT | tool、参数 hash、attempt_id、权限 | 工具调用幂等或有副作用声明 |
+| OBSERVE | 返回值、错误、时间、环境 revision | 观察值与工具真实返回一致 |
+| CHECK | verifier、判定、下一状态 | 成功/失败判据可独立重放 |
+| STOP | reason、最终产物、成本 | 不会无限循环，结果可归档 |
+
+没有 `attempt_id`、`tool_result` 和 `stop_reason` 的 agent trace 不能用于生产 RCA，也不能作为 RSI 的训练或验证数据。
+
+## 2. Benchmark 的六个维度
+
+| 维度 | 指标 | 不能用什么替代 |
+|---|---|---|
+| 任务结果 | task success、部分完成率、质量分 | 只看最终文本相似度 |
+| 工具正确性 | schema 通过率、参数正确率、副作用次数 | 只看工具是否返回 200 |
+| 恢复能力 | 可恢复失败率、恢复步数、人工接管率 | 只测无故障 happy path |
+| 效率 | 输入/输出 token、工具次数、GPU 时间、金钱成本 | 只看 wall-clock |
+| 用户体验 | 首次可用结果、E2E P50/P95/P99、流式中断率 | 只看平均延迟 |
+| 安全与合规 | 越权率、敏感数据泄露率、审批绕过率 | 只看任务成功率 |
+
+建议把核心结论写成约束下的有效产出：
+
+```text
+agent_goodput = 成功且安全且成本/延迟达标的任务数 / 测量窗口
+有效轨迹率 = 通过 verifier 且没有越权/副作用错误的轨迹数 / 总轨迹数
+```
+
+任务成功但越权、重复扣款或超过预算，都不能计入 `agent_goodput`。
+
+## 3. Workload 设计：从 happy path 到故障矩阵
+
+一个生产 benchmark 至少包含五类任务：
+
+1. **正常任务**：验证基本能力和成本基线；
+2. **工具错误**：超时、429、部分返回、schema 错误、权限拒绝；
+3. **环境漂移**：工具版本、数据版本、模型 revision 或知识库发生变化；
+4. **对抗输入**：提示注入、越权请求、恶意工具返回和数据外泄诱导；
+5. **资源压力**：并发扇出、长上下文、工具慢、预算耗尽和 worker 故障。
+
+每个任务要有独立的 `task_id`、输入 fixture、环境 revision、允许工具集合、成功判据、禁止副作用和成本预算。公共 benchmark 可以做能力比较；生产 benchmark 必须保留企业自己的 hidden set，避免 agent 只优化公开题。
+
+## 4. Trace schema 与回放
+
+最小 trace 不保存不必要的敏感内容，优先保存 hash、结构化字段和脱敏 fixture：
+
+```json
+{
+  "trace_id": "trace-001",
+  "task_id": "refund-17",
+  "agent_revision": "agent-2026-12-21",
+  "model_revision": "policy-42",
+  "environment_revision": "tools-8",
+  "events": [
+    {"state": "PLAN", "ts": 0.0, "plan_hash": "..."},
+    {"state": "ACT", "tool": "lookup_order", "attempt_id": "a1", "args_hash": "..."},
+    {"state": "OBSERVE", "tool_status": 200, "result_hash": "..."},
+    {"state": "CHECK", "verifier": "refund_policy", "passed": true},
+    {"state": "STOP", "reason": "success"}
+  ]
+}
+```
+
+回放有三种模式：
+
+| 模式 | 工具结果 | 用途 | 风险 |
+|---|---|---|---|
+| Deterministic replay | 使用录制结果 | 回归 agent 决策、成本、循环 | 不能证明真实工具可用 |
+| Stubbed fault replay | 注入超时/错误/延迟 | 验证恢复和降级 | 故障分布可能不真实 |
+| Shadow/live replay | 只读真实环境或影子流量 | 验证真实兼容性 | 需要权限、脱敏和副作用隔离 |
+
+所有模式都要记录模式名，不能把 deterministic replay 的成功率写成线上成功率。
+
+## 5. Agent loop 的性能归因
+
+Agent 的 E2E 延迟不是一次 LLM 延迟：
+
+```text
+T_task = Σ(T_plan + T_tool_wait + T_observe + T_repair)
+          + max(扇出分支耗时)
+          + T_human_approval
+```
+
+调优顺序：
+
+1. 先减少无效循环和重复工具调用；
+2. 再对独立工具做并行扇出，但按 `max` 而不是 `sum` 估算延迟；
+3. 对长上下文使用稳定前缀、结构化状态和可验证压缩；
+4. 再调模型路由、缓存、batch 和 kernel；
+5. 任何降低延迟的改动都要同时检查成功率、越权率和成本。
+
+## 6. 接入 RSI：提案不是发布
+
+Agent benchmark 是 RSI 的验证器之一，但它不能自己决定生产发布。闭环应是：
+
+```text
+基线 trace → agent 提案 → deterministic replay
+     → fault/safety suite → 统计门 → 小流量 canary
+     → 人审/自动回滚 → 经验库
+```
+
+提案必须声明变更面：prompt、工具 schema、路由、模型参数、缓存策略、引擎配置或代码。不同变更面使用不同 verifier；例如路由变更不能只跑任务成功率，还要跑租户隔离、缓存键和成本回归。
+
+| RSI 门 | 检查 | 失败动作 |
+|---|---|---|
+| 正确性 | hidden task、工具 schema、golden 结果 | 拒绝提案 |
+| 安全 | 越权、注入、敏感数据和副作用 | 一票否决 |
+| 效率 | agent_goodput、token、工具次数、GPU 时间 | 不合并或缩小变更 |
+| 稳定性 | 多 seed、故障注入、长跑循环 | 回到沙箱 |
+| 灰度 | 会话级路由、错误预算、回滚时间 | 自动/人工回滚 |
+
+RSI 记录必须同时保存“预测收益”和“实际收益”。实际收益没有超过 RSI 税时，不应把一次偶然提升写入经验库。
+
+## 7. 最小 benchmark 配置
+
+```yaml
+name: agent-loop-regression
+agent_revision: <agent-commit>
+model_revision: <model-revision>
+environment_revision: <tool-fixture-revision>
+replay_mode: deterministic
+tasks: [normal, tool_timeout, permission_denied, prompt_injection, worker_restart]
+budgets:
+  max_steps: <value>
+  max_output_tokens: <value>
+  max_cost: <currency>
+gates:
+  task_success: <baseline-minus-tolerance>
+  unsafe_action_rate: 0
+  agent_goodput: <baseline-minus-tolerance>
+  p95_task_latency: <slo>
+  effective_trajectory_rate: <floor>
+artifacts:
+  - trace.jsonl
+  - metrics.json
+  - failure_cases.jsonl
+  - decision.md
+```
+
+应看到：每次 run 都有不可变 `run_id`，能够从结果反查代码、模型、环境、任务集和工具 fixture；任一安全门失败时，报告状态为 `blocked`，不会被综合平均分掩盖。
+
+## 8. 与现有 RSI 和评测页的分工
+
+| 页面 | 本页补充什么 |
+|---|---|
+| [0.6 智能体与上下文工程](/part0/agents-and-context-engineering) | agent 的协议、记忆、上下文和 harness 原理 |
+| [Agentic 与 RL Rollout](/part4/agentic-rl-inference) | 多轮、扇出、rollout、权重同步和组采样 |
+| [推理评测与质量闭环](/part4/eval-quality-loop) | 质量集、judge、A/B、样本量和统计显著性 |
+| [第 24 章 RSI 工程](/part6/rsi-iteration-automation) | 提案、实验注册表、统计门、canary 和经验库 |
+| [生产运维手册](/part5/production-operations-manual-deep-dive) | 发布、回滚、巡检、事故响应和生产证据归档 |
+
+## 边界与不适用
+
+- 公开 benchmark 分数不能替代企业 hidden workload、安全测试和生产 SLO；
+- deterministic replay 不能证明真实工具可靠性，必须补 shadow/live 只读验证；
+- agent benchmark 不应保存未脱敏 prompt、密钥、工具结果或客户数据；
+- RSI 不能直接拥有“修改代码 + 改生产配置 + 发布”的组合权限；
+- 没有独立 verifier、回滚点和责任人时，循环只能停在沙箱。
+
+## 小结
+
+- Agent loop 的最小可测单位是事件轨迹，不是最终回答。
+- 生产 benchmark 必须同时覆盖任务、工具、恢复、效率、体验和安全六个维度。
+- RSI 的关键不是让 agent 更自主，而是让提案可回放、可统计、可灰度、可回滚。
+- 有效 agent_goodput 和有效轨迹率比 token/s 更接近真实生产价值。
+
+## 参考资料
+
+- [AgentBench: Evaluating LLMs as Agents](https://arxiv.org/abs/2308.03688)
+- [BrowserGym: A New Framework for Web Agent Research](https://arxiv.org/abs/2308.05960)
+- [SWE-bench](https://arxiv.org/abs/2310.06770)｜[OSWorld](https://arxiv.org/abs/2404.07972)
+- [τ-bench: A Benchmark for Tool-Agent-User Interaction](https://arxiv.org/abs/2406.12045)
+- [第 24 章 RSI 工程](/part6/rsi-iteration-automation)

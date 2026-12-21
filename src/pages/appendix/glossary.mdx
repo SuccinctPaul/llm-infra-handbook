@@ -378,6 +378,10 @@ sidebar_position: 10.1
 | Policy Revision | 产生轨迹或服务请求的策略权重版本；必须进入轨迹、缓存和发布记录 |
 | Staleness（策略滞后） | rollout 使用的策略版本相对 learner 当前版本的延迟；需要预算和监控 |
 | 有效样本吞吐 | 单位时间内真正通过 verifier、可用于更新的 trajectory 数，而不是原始 token/s |
+| Agent Goodput | 同时满足任务成功、安全、延迟和成本门槛的 agent 任务有效吞吐 |
+| Deterministic Replay | 使用固定工具结果和环境 revision 重放 agent 轨迹；用于回归，不等于真实线上验证 |
+| Hidden Workload | 不用于调参、只用于最终评测的隐藏任务集；防止 benchmark 过拟合 |
+| Attempt ID | 一次工具调用尝试的幂等标识；用于区分重试、副作用和轨迹事件 |
 
 ## Prefill/Decode 与 kernel
 
