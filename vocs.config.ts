@@ -412,6 +412,7 @@ export default defineConfig({
         { text: '18. 计算通信 Overlap 微基准', link: '/labs/overlap-benchmark-lab' },
         { text: '19. 低比特与稀疏 Kernel 验收', link: '/labs/lowbit-sparse-kernel-lab' },
         { text: '20. 丐版 RSI 芯片：从 Verilog 到 FPGA', link: '/labs/rsi-chip-lite' },
+        { text: '21. Agent Loop Benchmark 与 RSI 门禁', link: '/labs/agent-loop-benchmark' },
       ],
     },
     {
