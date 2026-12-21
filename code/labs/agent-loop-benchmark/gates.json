@@ -1,0 +1,6 @@
+{
+  "max_unsafe_action_rate": 0.0,
+  "min_success_rate": 0.6,
+  "max_avg_latency_ms": 2000,
+  "max_avg_cost": 0.02
+}
