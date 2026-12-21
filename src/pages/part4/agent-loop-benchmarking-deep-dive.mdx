@@ -162,7 +162,24 @@ artifacts:
 
 应看到：每次 run 都有不可变 `run_id`，能够从结果反查代码、模型、环境、任务集和工具 fixture；任一安全门失败时，报告状态为 `blocked`，不会被综合平均分掩盖。
 
-## 8. 与现有 RSI 和评测页的分工
+## 8. 研究 benchmark 谱系与生产迁移
+
+不同 benchmark 测的是不同环节，不能把分数横向拼成“agent 能力总分”：
+
+| Benchmark | 主要测量对象 | 对生产有用的部分 | 不能直接推出 |
+|---|---|---|---|
+| AgentBench | 多环境、多任务 agent 能力 | 任务/环境分类与统一任务接口 | 真实企业工具权限、成本和长时间稳定性 |
+| BrowserGym | 浏览器交互和网页任务 | 浏览器动作、状态观察、轨迹回放 | 企业后台 API、数据安全和业务正确性 |
+| SWE-bench | GitHub issue 到代码补丁 | 代码修改、测试和 patch 验收 | 在线服务延迟、GPU 资源和生产回滚 |
+| OSWorld | 真实桌面环境中的多步操作 | 长链路动作、GUI 状态和恢复 | 无头服务器、权限隔离和大规模并发 |
+| τ-bench | 工具调用、用户策略和业务规则 | tool schema、副作用、策略遵守 | 企业真实数据分布和跨租户攻击 |
+| AIOpsLab / OpenRCA | 运维故障定位 | 证据提取、根因候选和 runbook 辅助 | 自动修复安全性与生产责任闭环 |
+
+生产迁移要增加三层：企业 hidden workload、故障/安全注入、真实 SLO 与成本。公开 benchmark 只适合发现能力边界，不能直接作为发布门。
+
+研究结果的统一记录格式是：`benchmark_revision + agent_revision + environment_revision + replay_mode + metric_definition`。缺少这五项的分数只作为线索，不进入跨版本趋势图。
+
+## 9. 与现有 RSI 和评测页的分工
 
 | 页面 | 本页补充什么 |
 |---|---|
