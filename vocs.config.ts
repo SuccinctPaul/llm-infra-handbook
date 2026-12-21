@@ -3,8 +3,11 @@ import { defineConfig } from 'vocs/config'
 export default defineConfig({
   title: '云端大模型推理手册',
   description: '从模型原理到 MaaS 平台，再到平台交付与私有化施工：系统讲解云端大模型推理的地基层、引擎层、平台层、生态实践层、RSI 自动化与三个交付篇。',
-  // 生产部署时取消注释并改为真实域名（sitemap.xml / robots.txt 需要 baseUrl）
-  // baseUrl: 'https://llm-inference-handbook.example.com',
+  // GitHub Pages 项目站点；本地开发保持根路径，CI 构建时使用仓库子路径。
+  basePath: process.env.GITHUB_ACTIONS ? '/llm-infra-handbook' : '/',
+  baseUrl: process.env.GITHUB_ACTIONS
+    ? 'https://succinctpaul.github.io/llm-infra-handbook'
+    : undefined,
 
   topNav: [
     { text: '全书地图', link: '/introduction/structure' },
