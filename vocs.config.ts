@@ -337,6 +337,7 @@ export default defineConfig({
         { text: '5.9 多租户管理：隔离、配额与公平', link: '/part5/multi-tenant' },
         { text: '5.10 多租户上下文管理：KV、会话与缓存污染', link: '/part5/multi-tenant-context' },
         { text: '5.11 多模型异构部署', link: '/part5/multi-model' },
+        { text: '深挖 · MaaS 生产运维手册与上线门禁', link: '/part5/production-operations-manual-deep-dive' },
       ],
     },
     {

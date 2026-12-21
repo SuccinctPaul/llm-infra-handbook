@@ -1,0 +1,204 @@
+---
+title: 深挖 · MaaS 生产运维手册与上线门禁
+description: 把自建 MaaS 的版本冻结、上线、灰度、回滚、巡检、扩缩容、故障响应和性能回归串成可执行的生产作业手册。
+sidebar_position: 5.12
+---
+
+# 深挖 · MaaS 生产运维手册与上线门禁
+
+架构图不能值班，只有作业手册能。本文是 [Part 5](/part5) 的生产总入口：它不替代 5.1–5.11 的施工细节，而是规定**什么时候可以上线、谁可以执行、执行后看什么、失败怎么回滚、证据存在哪里**。
+
+适用对象：平台 owner、SRE、推理引擎工程师、值班负责人和变更审批人。所有命令都使用环境变量表达客户差异；未填参数、未冻结版本或未完成 dry-run 时，禁止直接复制到生产环境。
+
+> **性能口径**：本文的 TTFT/ITL、goodput、错误率、质量分数和成本均是门禁字段，不提供跨模型或跨硬件的默认阈值。每次发布必须绑定模型 revision、硬件/引擎版本、ISL/OSL、并发或请求率、warmup、样本量、SLO 和统计窗口；基线与候选必须使用同一口径。
+
+## 1. 生产系统的事实源
+
+生产运维只认四类事实源：
+
+| 事实 | 权威产物 | 更新责任 |
+|---|---|---|
+| 版本和制品 | `stack-manifest.yaml`、镜像/权重 digest、模型注册表 | 发布负责人 |
+| 期望配置 | GitOps 仓库、Helm values、租户/配额声明 | 平台 owner |
+| 运行状态 | Prometheus、日志、trace、事件和节点健康快照 | 值班工程师 |
+| 决策与例外 | ADR、变更单、事故复盘、风险接受记录 | 变更审批人 |
+
+最低 manifest 必须绑定：
+
+```yaml
+release_id: maas-2026-12-21-001
+engine: {name: vllm, tag: <approved-tag>, digest: <image-digest>}
+runtime: {cuda: <version>, driver: <version>, kernel: <version>}
+model: {revision: <weight-revision>, tokenizer: <tokenizer-revision>, dtype: <dtype>}
+layout: {tp: <tp>, pp: <pp>, ep: <ep>, pd: <aggregate-or-split>}
+config_hash: <sha256>
+benchmark_report: <artifact-url>
+rollback_release: <last-known-good-release>
+```
+
+应看到：manifest 可以从制品仓库、Git commit 和 benchmark 报告反向定位一次部署。缺任一字段，发布状态只能是 `blocked`。
+
+## 2. 角色和权限
+
+| 动作 | 执行人 | 审批/陪同 | 必须留下的证据 |
+|---|---|---|---|
+| 只读巡检 | 值班 SRE | 无 | run ID、采集包、时间窗口 |
+| 单副本重启 | 值班 SRE | 业务 owner 知会 | Pod/实例前后指标 |
+| 模型或引擎发布 | 发布负责人 | 平台 owner + 业务 owner | manifest、canary、回滚点 |
+| 扩容/缩容 | 平台 SRE | 容量 owner | goodput、队列和成本对照 |
+| 节点 drain/隔离 | GPU 运维 | 资源 owner | 故障证据、PDB、恢复结果 |
+| 清理 KV/删除制品 | 数据 owner | 安全/业务审批 | dry-run、目标计数、执行日志 |
+
+生产权限按“读、操作、变更、破坏”分层。`kubectl delete`、整池 drain、清理跨租户缓存和修改计费契约不能由普通值班账号默认执行。
+
+## 3. 上线前门禁
+
+### 3.1 阶段门
+
+```text
+M0 物料完整       → M1 环境兼容       → M2 单实例 smoke
+   → M3 小流量 canary → M4 扩容观察 → M5 正式放量 → M6 复盘归档
+```
+
+| 门 | 必须通过 | 不通过时 |
+|---|---|---|
+| M0 | digest、权重 hash、tokenizer、License、SBOM、回滚制品齐全 | 不创建 Deployment |
+| M1 | driver/CUDA/engine/model/layout 组合与目标节点匹配 | 换池或重建制品 |
+| M2 | `/health`、`/ready`、最小请求、metrics、日志和 trace 全通 | 只在隔离环境修复 |
+| M3 | 1 个副本或 1% 流量，错误率、TTFT/ITL、质量和缓存无回归 | 立即回滚，不扩大流量 |
+| M4 | 目标并发和开环负载下 goodput@SLO 达标，队列有界 | 调整配置或容量，不直接放量 |
+| M5 | 5→25→50→100% 每档有观察窗口和自动/人工回滚信号 | 回到上一档或旧版本 |
+| M6 | 报告、变更、原始数据、异常和遗留项已归档 | 发布保持“未完成” |
+
+### 3.2 发布前只读检查
+
+```bash
+set -euo pipefail
+NAMESPACE="${NAMESPACE:?set NAMESPACE}"
+DEPLOYMENT="${DEPLOYMENT:?set DEPLOYMENT}"
+RELEASE_ID="${RELEASE_ID:?set RELEASE_ID}"
+kubectl config current-context
+kubectl get deployment "$DEPLOYMENT" -n "$NAMESPACE" -o wide
+kubectl get pods -n "$NAMESPACE" -l app="$DEPLOYMENT" -o wide
+kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -50
+kubectl rollout history deployment/"$DEPLOYMENT" -n "$NAMESPACE"
+```
+
+应看到：context、namespace、Deployment、Pod 数量和上一版 revision 均符合变更单。若出现 Pending、CrashLoopBackOff、PDB 不满足或 context 不正确，脚本必须停止。
+
+## 4. 发布、灰度和回滚
+
+### 4.1 灰度作业
+
+发布只改变一个主要变量：模型、引擎、硬件池、并行布局、KV 配置或网关路由不能在同一变更中同时改动。
+
+```bash
+set -euo pipefail
+NAMESPACE="${NAMESPACE:?set NAMESPACE}"
+DEPLOYMENT="${DEPLOYMENT:?set DEPLOYMENT}"
+IMAGE="${IMAGE:?set approved image digest}"
+kubectl -n "$NAMESPACE" set image deployment/"$DEPLOYMENT" \
+  vllm="$IMAGE" --record
+kubectl -n "$NAMESPACE" rollout status deployment/"$DEPLOYMENT" --timeout=15m
+kubectl -n "$NAMESPACE" get pods -l app="$DEPLOYMENT" -o wide
+```
+
+应看到：滚动更新完成、可用副本达到期望值、没有新的 OOM/探针失败、健康请求和 metrics 目标均为正常。然后按灰度比例放量，每档记录窗口起止时间、请求数、错误数、TTFT/ITL P99、goodput 和质量样本。
+
+### 4.2 回滚作业
+
+触发条件必须在变更单中冻结。默认观察信号包括：错误率越过门槛、SLO attainment 下降、队列持续增长、质量集回归、缓存命中异常或 GPU/NCCL 故障增加。
+
+```bash
+set -euo pipefail
+NAMESPACE="${NAMESPACE:?set NAMESPACE}"
+DEPLOYMENT="${DEPLOYMENT:?set DEPLOYMENT}"
+kubectl rollout history deployment/"$DEPLOYMENT" -n "$NAMESPACE"
+kubectl rollout undo deployment/"$DEPLOYMENT" -n "$NAMESPACE"
+kubectl rollout status deployment/"$DEPLOYMENT" -n "$NAMESPACE" --timeout=15m
+```
+
+应看到：旧 revision 完成、错误率回落、队列重新有界、流量路由恢复。回滚后不能直接清全局 KV；先确认权重、tokenizer、layout 和 cache namespace 是否一致，只清理受影响 revision 的缓存。
+
+## 5. 日常巡检和维护节奏
+
+| 周期 | 检查 | 证据 |
+|---|---|---|
+| 每班 | API/ready、错误率、队列、TTFT/ITL、GPU 温度/降频、KV 使用率 | 值班快照 + 异常链接 |
+| 每日 | Pod 重启、抢占、节点健康、RDMA/NIC 错误、磁盘和证书有效期 | 日报与待办 owner |
+| 每周 | 备份恢复抽检、容量曲线、缓存命中、成本、告警噪声 | 周报与趋势图 |
+| 每月 | 节点 burn-in、版本漂移、权限审计、PDB/降级/回滚演练 | 演练记录和整改项 |
+| 每季度 | 灰度升级、故障域演练、供应商/License/合规复核 | 评审纪要与新基线 |
+
+巡检的目标不是把所有指标变成绿色，而是发现“没有 owner 的异常”和“无法回滚的变化”。
+
+## 6. 事故响应：前 15 分钟
+
+### 6.1 先保服务，再定位
+
+| 顺序 | 动作 | 产物/判据 |
+|---|---|---|
+| 1 | 记录事故开始时间、影响租户/模型、当前 release 和最近变更 | 事故 ID、影响范围、时间线起点 |
+| 2 | 冻结继续发布和自动扩容 | 变更窗口锁定，事故面不再扩大 |
+| 3 | 确认故障层：网关、控制面、节点/GPU、网络、KV、引擎或下游 | 一条可验证的当前假设 |
+| 4 | 按故障域摘除异常实例或池 | 未知健康状态的节点不再接新任务 |
+| 5 | 启用预定义降级 | 降低上下文、切备用模型、关闭高成本特性或限制新请求 |
+| 6 | 每 5 分钟更新影响、动作、下一检查点和负责人 | 战情记录连续、责任人明确 |
+
+### 6.2 常见症状决策表
+
+| 症状 | 第一证据 | 第一动作 | 不要做 |
+|---|---|---|---|
+| TTFT 全局上升 | queue/prefill/网关分段 | 限制新流量，分层定位 | 盲目加 `max-num-seqs` |
+| ITL 长尾 | step trace、GPU/通信时间线 | 摘除异常池，降低批预算 | 只看 GPU utilization |
+| 多卡 hang | NCCL/RDMA/topology | 停止扩大并行组，隔离域 | 反复重启不留日志 |
+| OOM | KV/activation/workspace 账本 | 降准入或回退配置 | 直接提高显存利用率 |
+| 缓存命中暴跌 | model/runtime/layout/revision | 切 namespace，检查路由亲和 | 全局清缓存 |
+
+事故结束的判据：服务恢复、SLO 回到基线、影响范围明确、证据包归档、临时降级已撤除或转成正式变更。
+
+## 7. 性能回归门禁
+
+任何调优都要在同一 workload、同一 SLO、同一能力池比较：
+
+```text
+release_allowed =
+  error_rate ≤ budget
+  AND goodput_new ≥ goodput_baseline × (1 - allowed_regression)
+  AND TTFT_P99 / ITL_P99 ≤ SLO
+  AND quality_score_new ≥ quality_floor
+  AND cost_per_effective_token ≤ cost_budget
+```
+
+原始吞吐提升但 goodput 下降时，判定为回归。性能报告必须同时保存配置 hash、环境指纹、warmup、重复次数、原始 CSV、profile 和统计方法。
+
+## 8. 退役与交接
+
+模型、节点或组件退役前：
+
+- 停止新流量并等待在途请求达到 drain 条件；
+- 导出最后一份 manifest、指标、日志和成本数据；
+- 使旧模型/adapter/KV namespace 进入只读观察期；
+- 确认租户、备份、审计和 License 记录完整；
+- 更新 runbook、告警、容量模型、架构图和联系人。
+
+## 9. 边界与不适用
+
+| 情形 | 本页不替代的内容 | 应回到 |
+|---|---|---|
+| 客户使用非 Kubernetes 平台 | 本页命令以 Kubernetes/GitOps 语义为例 | 客户平台适配矩阵与对应官方 runbook |
+| 需要修改网络、证书或主机安全策略 | 本页只规定门禁和证据，不替代审批 | [部署工程篇](/deploy-eng) 与客户变更流程 |
+| 训练/rollout 与在线服务共用集群 | 资源隔离、策略滞后和 logprob 契约不能靠本页默认值解决 | [Post-training 与推理运行时融合](/part4/post-training-inference-convergence-deep-dive) |
+| 发生数据泄露、租户越权或不可逆删除 | 先执行安全与数据事件流程，不能按普通性能事故处理 | [安全治理](/part3/security-governance) 与客户事件预案 |
+
+## 小结
+
+- 生产手册的核心不是命令数量，而是每个动作都有前置、判据、证据和回滚。
+- 上线门禁必须把版本、制品、SLO、质量、成本和故障恢复放在同一张 release 记录里。
+- 日常运维以能力池和故障域为单位；扩容、隔离、升级和调优不能绕过 manifest 与基线。
+- 当原始吞吐和 goodput 冲突时，生产系统只认满足 SLO 的有效产出。
+
+## 参考资料
+
+- [第五部分 · 自建机房生产级 MaaS](/part5)｜[性能测试平台](/part5/benchmark-platform)｜[高可用与容灾](/part5/ha-dr)
+- [现场诊断 SOP](/deploy-eng/on-site-tuning)｜[GPU 硬件运维](/deploy-eng/gpu-hardware-ops)｜[事故管理与复盘](/part3/incident-management)
