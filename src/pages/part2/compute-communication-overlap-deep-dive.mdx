@@ -58,17 +58,11 @@ overlap： [ GEMM | all-reduce(上一步) ] [ GEMM | all-reduce(本步) ]
 
 `cp.async` 是「算内」最典型的类比：它把「全局→共享」的搬运藏进「上一块的计算」里，和把「跨卡通信」藏进「本卡计算」是同一个时序思想。
 
-### 2.3 warp specialization 的时序（Mermaid）
+### 2.3 warp specialization 的时序
 
-```mermaid
-sequenceDiagram
-    participant P as producer warp
-    participant C as consumer warp
-    P->>P: 发起 all-to-all (comm stream)
-    C->>C: 计算本 rank 的 GEMM
-    P->>P: arrive barrier
-    C->>C: wait barrier 后继续
-```
+![Warp specialization 中 producer/consumer 的计算通信重叠时序](../../diagrams/compute-communication-overlap.svg)
+
+*图 2.3-1：producer 负责通信，consumer 负责计算；通信完成后通过 barrier 交接数据。稳态收益来自把 `T_comm` 藏进上一块 GEMM，而不是把两个时间简单相加。*
 
 producer 用通信引擎（拷贝/网络），consumer 用 Tensor Core，两者不抢发射槽——这与 kernel 内 producer/consumer warp 的隔离完全相同。
 

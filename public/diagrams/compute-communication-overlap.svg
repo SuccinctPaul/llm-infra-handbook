@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="430" viewBox="0 0 1000 430" role="img" aria-labelledby="title desc">
+  <title id="title">Warp specialization 的计算通信重叠时序</title>
+  <desc id="desc">producer warp 发起通信并到达 barrier，consumer warp 同时计算上一块 GEMM，在数据就绪后等待 barrier 再消费下一块数据。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker>
+    <style>
+      .font { font-family: "Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif; fill: #0f172a; }
+      .title { font-size: 20px; font-weight: 700; }
+      .label { font-size: 15px; font-weight: 700; }
+      .small { font-size: 13px; fill: #475569; }
+      .tiny { font-size: 12px; fill: #475569; }
+      .producer { fill: #eff6ff; stroke: #2563eb; stroke-width: 2; }
+      .consumer { fill: #ecfdf5; stroke: #10b981; stroke-width: 2; }
+      .barrier { fill: #fff7ed; stroke: #ea580c; stroke-width: 2; stroke-dasharray: 5 4; }
+      .axis { stroke: #94a3b8; stroke-width: 1.5; }
+      .guide { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 4 4; }
+      .arrow { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1000" height="430" fill="#ffffff"/>
+  <text x="30" y="34" class="font title">Warp specialization：producer / consumer 的时序重叠</text>
+  <text x="30" y="60" class="font small">通信可以覆盖上一块计算；只有在 consumer 要使用新数据前，才通过 barrier 建立依赖。</text>
+
+  <text x="120" y="112" text-anchor="middle" class="font label">角色</text>
+  <text x="280" y="112" text-anchor="middle" class="font small">t₀</text>
+  <text x="460" y="112" text-anchor="middle" class="font small">t₁</text>
+  <text x="640" y="112" text-anchor="middle" class="font small">t₂</text>
+  <text x="820" y="112" text-anchor="middle" class="font small">t₃</text>
+  <line x1="190" y1="124" x2="900" y2="124" class="axis"/>
+  <line x1="370" y1="105" x2="370" y2="355" class="guide"/>
+  <line x1="550" y1="105" x2="550" y2="355" class="guide"/>
+  <line x1="730" y1="105" x2="730" y2="355" class="guide"/>
+
+  <text x="30" y="174" class="font label">producer warp</text>
+  <rect x="190" y="142" width="230" height="62" rx="9" class="producer"/>
+  <text x="305" y="169" text-anchor="middle" class="font label">发起 all-to-all</text>
+  <text x="305" y="190" text-anchor="middle" class="font small">comm stream · chunk k</text>
+  <rect x="440" y="142" width="190" height="62" rx="9" class="barrier"/>
+  <text x="535" y="169" text-anchor="middle" class="font label">arrive barrier</text>
+  <text x="535" y="190" text-anchor="middle" class="font small">数据写入完成</text>
+  <rect x="650" y="142" width="230" height="62" rx="9" class="producer"/>
+  <text x="765" y="169" text-anchor="middle" class="font label">发起下一次通信</text>
+  <text x="765" y="190" text-anchor="middle" class="font small">chunk k+1</text>
+  <line x1="420" y1="173" x2="440" y2="173" class="arrow"/>
+  <line x1="630" y1="173" x2="650" y2="173" class="arrow"/>
+
+  <text x="30" y="284" class="font label">consumer warp</text>
+  <rect x="190" y="252" width="230" height="62" rx="9" class="consumer"/>
+  <text x="305" y="279" text-anchor="middle" class="font label">计算 GEMM</text>
+  <text x="305" y="300" text-anchor="middle" class="font small">compute · chunk k−1</text>
+  <rect x="440" y="252" width="190" height="62" rx="9" class="barrier"/>
+  <text x="535" y="279" text-anchor="middle" class="font label">wait barrier</text>
+  <text x="535" y="300" text-anchor="middle" class="font small">确认 chunk k 就绪</text>
+  <rect x="650" y="252" width="230" height="62" rx="9" class="consumer"/>
+  <text x="765" y="279" text-anchor="middle" class="font label">计算 GEMM</text>
+  <text x="765" y="300" text-anchor="middle" class="font small">compute · chunk k</text>
+  <line x1="420" y1="283" x2="440" y2="283" class="arrow"/>
+  <line x1="630" y1="283" x2="650" y2="283" class="arrow"/>
+
+  <path d="M535 204 V252" class="arrow"/>
+  <text x="560" y="233" class="font tiny">依赖</text>
+  <text x="190" y="354" class="font small">有效收益：稳态墙钟时间接近 max(T_compute, T_comm)，而不是 T_compute + T_comm。</text>
+  <rect x="190" y="372" width="690" height="34" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="535" y="394" text-anchor="middle" class="font tiny">注意：没有独立 stream、分段依赖或足够大的计算块时，“overlap”可能只是排队。</text>
+</svg>
