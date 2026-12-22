@@ -6,7 +6,7 @@ export default defineConfig({
   // GitHub Pages 项目站点；本地开发保持根路径，CI 构建时使用仓库子路径。
   basePath: process.env.GITHUB_ACTIONS ? '/llm-infra-handbook' : '/',
   baseUrl: process.env.GITHUB_ACTIONS
-    ? 'https://succinctpaul.github.io/llm-infra-handbook'
+    ? 'https://succinctpaul.github.io'
     : undefined,
   renderStrategy: process.env.GITHUB_ACTIONS ? 'full-static' : 'dynamic',
 

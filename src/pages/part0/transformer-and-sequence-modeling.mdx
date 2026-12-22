@@ -41,7 +41,7 @@ sidebar_position: 0.1
 
 神经网络只接受张量，不接受字符串。把文本切成离散单元、再映射成整数 ID 的过程叫**分词（tokenization）**；执行它的组件叫**分词器（tokenizer）**。分词器不是模型的一部分，而是模型与文本之间的**契约**：词表、切分规则、特殊 token、chat template 一旦确定，训练与推理必须使用同一份。换模型时如果只换权重、不换 tokenizer，token 的含义就变了，输出会直接坏掉。
 
-![Tokenization 管道：原始文本经规范化、预切分、BPE 合并、词表映射，最后变成 token ID](../../../diagrams/tokenization-pipeline.svg)
+![Tokenization 管道：原始文本经规范化、预切分、BPE 合并、词表映射，最后变成 token ID](../diagrams/tokenization-pipeline.svg)
 
 *图 0.1-1：分词器把字符串变成整数序列；`merges.txt`/词表决定“怎么切”，embedding 表决定“切成什么向量”。*
 
@@ -188,7 +188,7 @@ V = X W_V,  W_V ∈ R^(d×d_v)
 Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V
 ```
 
-![注意力的一次前向：X 投影为 Q/K/V，打分后 softmax，再对 V 加权求和](../../../diagrams/attention-flow.svg)
+![注意力的一次前向：X 投影为 Q/K/V，打分后 softmax，再对 V 加权求和](../diagrams/attention-flow.svg)
 
 *图 0.1-2：注意力的形状链。Q/K 决定“看哪里”，V 决定“搬什么”，输出仍是每个位置一个向量。*
 
@@ -210,7 +210,7 @@ softmax 把每行分数变成非负、和为 1 的权重，输出是 V 的凸组
 
 **因果掩码**：自回归语言模型不能让位置 `i` 看到 `j > i` 的未来 token。做法是在 softmax 前把上三角的分数设为负无穷，归一化后这些位置的权重为 0。
 
-![因果掩码：下三角可见，上三角被 mask](../../../diagrams/causal-mask.svg)
+![因果掩码：下三角可见，上三角被 mask](../diagrams/causal-mask.svg)
 
 *图 0.1-3：位置 i 的注意力只落在 j ≤ i 上。掩码保证训练时每个位置只用自己的前缀，推理时才能逐 token 生成。*
 
@@ -225,7 +225,7 @@ head_i = Attention(X W_Q^i, X W_K^i, X W_V^i)
 MultiHead(X) = Concat(head_1, ..., head_h) W_O
 ```
 
-![多头注意力：每个头独立做 attention，再拼接并投影](../../../diagrams/multi-head.svg)
+![多头注意力：每个头独立做 attention，再拼接并投影](../diagrams/multi-head.svg)
 
 *图 0.1-4：每个头有自己的 Q/K/V 投影，`d_head = d / h`；拼接后用 `W_O` 融合。*
 
@@ -240,7 +240,7 @@ x = x + Attention(Norm(x))      # 注意力子层，残差连接
 x = x + FFN(Norm(x))            # 前馈子层，残差连接
 ```
 
-![一个 decoder-only Transformer 层：Pre-Norm、注意力、残差、FFN](../../../diagrams/transformer-block.svg)
+![一个 decoder-only Transformer 层：Pre-Norm、注意力、残差、FFN](../diagrams/transformer-block.svg)
 
 *图 0.1-5：Pre-Norm 把归一化放在子层之前；残差把输入直接加到子层输出上。整块重复 L 次。*
 
@@ -256,7 +256,7 @@ x = x + FFN(Norm(x))            # 前馈子层，残差连接
 
 ### 6. 三种结构：可见范围决定训练目标
 
-![三种 Transformer 结构：encoder-only、decoder-only、encoder-decoder](../../../diagrams/model-families.svg)
+![三种 Transformer 结构：encoder-only、decoder-only、encoder-decoder](../diagrams/model-families.svg)
 
 *图 0.1-6：编码器双向、解码器因果、编码器-解码器多一层交叉注意力；可见范围决定了能做什么任务。*
 
