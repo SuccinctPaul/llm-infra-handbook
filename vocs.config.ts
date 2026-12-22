@@ -76,7 +76,7 @@ export default defineConfig({
         { text: '5. 长上下文技术', link: '/part1/long-context' },
         { text: '6. 量化与压缩', link: '/part1/quantization' },
         {
-          text: '记忆形态：KV 与注意力',
+          text: '记忆：KV、注意力与长上下文',
           collapsed: false,
           items: [
             { text: '深挖 · 注意力机制与位置编码', link: '/part1/attention-and-rope-deep-dive' },
@@ -91,7 +91,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '激活形态与压缩',
+          text: '模型容量：MoE、稀疏与蒸馏',
           collapsed: false,
           items: [
             { text: '深挖 · MoE 架构原理', link: '/part1/moe-architecture-deep-dive' },
@@ -101,7 +101,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '生成形态与解码',
+          text: '生成：采样、约束与新范式',
           collapsed: false,
           items: [
             { text: '深挖 · 采样策略家族', link: '/part1/sampling-strategies-deep-dive' },
@@ -113,7 +113,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '成本与数值',
+          text: '算账与复现',
           collapsed: false,
           items: [
             { text: '深挖 · 推理定量工具箱', link: '/part1/inference-math-toolkit' },
@@ -134,7 +134,7 @@ export default defineConfig({
         { text: '8. 推理引擎架构解剖', link: '/part2/engine-internals' },
         { text: '9. 多卡协同：并行策略与通信', link: '/part2/multi-gpu-parallelism' },
         {
-          text: '多卡并行与通信',
+          text: '多卡：怎么把卡连起来',
           collapsed: false,
           items: [
             { text: '深挖 · 上下文并行（CP）系统工程', link: '/part2/context-parallelism' },
@@ -168,7 +168,7 @@ export default defineConfig({
         { text: '深挖 · 硬件与网络的六道墙', link: '/part2/hardware-network-walls-deep-dive' },
         { text: '深挖 · 单卡极致调优清单', link: '/part2/single-gpu-tuning' },
         {
-          text: '引擎实现脊柱：从读到写',
+          text: '引擎实现：从源码到 PR',
           collapsed: false,
           items: [
             { text: '深挖 · Kernel 编程入门：从 GEMM 到流水线', link: '/part2/kernel-programming-deep-dive' },
@@ -203,7 +203,7 @@ export default defineConfig({
         { text: '17. 成本优化与推理经济学', link: '/part3/cost-optimization' },
         { text: '架构 · 生产级 MaaS 架构（vLLM 参考实现）', link: '/part3/production-maas-architecture' },
         {
-          text: '接入与网关',
+          text: '接入：请求从哪里进来',
           collapsed: false,
           items: [
             { text: '深挖 · 请求生命周期与超时预算', link: '/part3/request-lifecycle' },
@@ -215,7 +215,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '路由与调度',
+          text: '调度：请求去哪里、何时扩容',
           collapsed: false,
           items: [
             { text: '延伸 · 多模型路由与级联推理', link: '/part3/model-routing-and-cascade' },
@@ -229,7 +229,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '缓存与模型品类',
+          text: '缓存与模型：状态放在哪里',
           collapsed: false,
           items: [
             { text: '延伸 · Prompt 缓存语义与计费', link: '/part3/prompt-cache-semantics' },
@@ -246,7 +246,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '观测 · 成本 · 治理',
+          text: '运营：看得见、算得清、管得住',
           collapsed: false,
           items: [
             { text: '延伸 · SLO 体系设计', link: '/part3/slo-design' },
@@ -276,7 +276,7 @@ export default defineConfig({
         { text: '22. 实战：从零搭建一个 MaaS 平台', link: '/part4/build-from-scratch' },
         { text: '23. 开放问题与未来趋势', link: '/part4/open-problems' },
         {
-          text: '落地链：从机房到 Goodput（工程深挖）',
+          text: '落地：从机房到 Goodput',
           collapsed: false,
           items: [
             { text: '专题 · 自建机房高性能计算架构', link: '/part4/datacenter-architecture' },
@@ -291,7 +291,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '证据层：社区生产故障库',
+          text: '故障案例：别人怎么修',
           collapsed: false,
           items: [
             { text: '案例 · vLLM 与 SGLang 生产故障库', link: '/part4/community-cases-vllm' },
@@ -300,7 +300,7 @@ export default defineConfig({
           ],
         },
         {
-          text: '专题与前沿',
+          text: '延伸阅读：新形态与方法',
           collapsed: false,
           items: [
             { text: '延伸 · Agentic 与 RL Rollout 推理', link: '/part4/agentic-rl-inference' },
