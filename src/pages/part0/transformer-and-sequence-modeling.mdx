@@ -43,7 +43,7 @@ sidebar_position: 0.1
 
 ![Tokenization 管道：原始文本经规范化、预切分、BPE 合并、词表映射，最后变成 token ID](../../diagrams/tokenization-pipeline.svg)
 
-*图 0.1-1：分词器把字符串变成整数序列；`merges.txt`/词表决定“怎么切”，embedding 表决定“切成什么向量”。*
+*图 0.1-1：分词器把字符串变成整数序列；tokenizer 的规则、词表与特殊 token 共同决定“怎么切”，embedding 表决定“切成什么向量”。规范化是否包含 NFKC、大小写折叠等步骤，必须以该 tokenizer 的配置为准。*
 
 #### 1.1 为什么需要子词
 
@@ -185,8 +185,10 @@ V = X W_V,  W_V ∈ R^(d×d_v)
 缩放点积注意力：
 
 ```text
-Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V
+Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k) + M) V
 ```
+
+其中 `M` 是可选的加性掩码：不需要屏蔽的位置为 0，需要屏蔽的位置为 `−∞`；decoder 的因果 mask 和 padding mask 都可以用这个位置表示。
 
 ### 3.1 “按相关性加权搬运”到底在搬什么
 
@@ -302,7 +304,7 @@ x = x + FFN(Norm(x))            # 前馈子层，残差连接
 - **Pre-Norm 与 Post-Norm**：原始 Transformer 用 Post-Norm（子层输出后归一化），需要 warmup 才能稳；现代 LLM 多用 Pre-Norm（子层输入前归一化），残差路径不被归一化打断，深层梯度更稳。代价是表达力略有变化，通常用 RMSNorm 与更深的堆叠补偿。
 
 - **归一化**：LayerNorm 对每个 token 的 `d` 维做归一化；RMSNorm 省掉均值中心化，只按均方根缩放，计算更省。现代大模型多用 Pre-Norm（先归一化再进子层），训练更稳定。
-- **前馈网络（FFN）**：逐 token 的两层 MLP，通常先把 `d` 扩到 `4d`，激活后再投回 `d`。它是参数量的主体，也是 MoE 替换的对象。
+- **前馈网络（FFN）**：逐 token 的 MLP，普通 FFN 常写成 `d → 4d → d`；SwiGLU 则有 gate/up 两个输入投影和一个 down 投影，记作 `d → m → d`，实际常取 `m≈8d/3` 以保持相近的参数量。它是参数量的主体，也是 MoE 替换的对象。
 
 **位置编码**：注意力本身对顺序不敏感——把 token 打乱，`softmax(QK^T)V` 的结果只跟着内容走。因此必须在输入或 Q/K 上注入位置信息：早期用正弦/可学习绝对位置编码，现代 decoder-only 模型普遍用旋转位置编码（RoPE），把位置变成 Q/K 的旋转角度，使点积只依赖相对位置。RoPE 的公式与长度外推见[0.2 的 §5](/part0/llm-architecture-scaling-and-decoding)。
 

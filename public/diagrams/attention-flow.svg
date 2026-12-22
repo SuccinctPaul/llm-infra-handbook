@@ -18,16 +18,18 @@
   <text x="255.0" y="195.04999999999998" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">线性投影</text>
   <text x="255.0" y="128" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#2563eb" font-weight="700">2</text>
   <rect x="350" y="140" width="130" height="88" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="415.0" y="172.95" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">Q, K, V</text>
-  <text x="415.0" y="195.04999999999998" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">n × d_k</text>
+  <text x="415.0" y="168" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">Q、K、V</text>
+  <text x="415.0" y="188" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">Q/K：n × d_k</text>
+  <text x="415.0" y="207" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">V：n × d_v</text>
   <text x="415.0" y="128" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#2563eb" font-weight="700">3</text>
   <rect x="510" y="140" width="130" height="88" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
   <text x="575.0" y="172.95" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">S = QKᵀ/√d_k</text>
   <text x="575.0" y="195.04999999999998" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">n × n</text>
   <text x="575.0" y="128" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#2563eb" font-weight="700">4</text>
   <rect x="670" y="140" width="130" height="88" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="735.0" y="172.95" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">A = softmax(S)</text>
-  <text x="735.0" y="195.04999999999998" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">因果 mask</text>
+  <text x="735.0" y="168" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">A = softmax(S + M)</text>
+  <text x="735.0" y="188" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">M：causal mask</text>
+  <text x="735.0" y="207" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#475569">或 padding mask</text>
   <text x="735.0" y="128" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#2563eb" font-weight="700">5</text>
   <rect x="830" y="140" width="130" height="88" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
   <text x="895.0" y="172.95" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">O = A V</text>
@@ -42,7 +44,7 @@
   <text x="575" y="270" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">每对 token 一个分数</text>
   <text x="735" y="270" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">每行归一化为权重</text>
   <rect x="200" y="310" width="600" height="52" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
-  <text x="500.0" y="336.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">Attention(Q, K, V) = softmax(Q Kᵀ / √d_k) V</text>
-  <text x="30" y="400" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">mask 把 j &gt; i 的分数置为 −∞；softmax 后这些位置权重为 0。</text>
+  <text x="500.0" y="336.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">Attention(Q, K, V) = softmax(Q Kᵀ / √d_k + M) V</text>
+  <text x="30" y="400" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#64748b" font-weight="400">M 是可选的加性 mask；在 causal attention 中把 j &gt; i 的位置置为 −∞，softmax 后权重为 0。</text>
 
 </svg>

@@ -24,7 +24,8 @@
   <line x1="450" y1="416" x2="450" y2="442" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
   <rect x="310" y="444" width="280" height="66" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
   <text x="450.0" y="466.6" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">FFN（SwiGLU）</text>
-  <text x="450.0" y="487.40000000000003" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="16" fill="#0f172a">d → 4d → d</text>
+  <text x="450.0" y="487.40000000000003" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">gate/up: d → m；down: m → d</text>
+  <text x="450.0" y="503.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#64748b">SwiGLU 常取 m≈8d/3；普通 FFN 才常写 4d</text>
   <line x1="450" y1="510" x2="450" y2="536" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
   <rect x="340" y="538" width="220" height="42" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
   <text x="450.0" y="559.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">⊕ 残差相加</text>

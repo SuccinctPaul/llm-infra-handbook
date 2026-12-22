@@ -7,7 +7,7 @@
   <text x="100.0" y="127.10000000000001" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">&quot;Lowest lower&quot;</text>
   <rect x="190" y="80" width="140" height="76" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
   <text x="260.0" y="108.9" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">规范化</text>
-  <text x="260.0" y="127.10000000000001" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">NFKC / 小写</text>
+  <text x="260.0" y="127.10000000000001" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">按 tokenizer 配置</text>
   <rect x="350" y="80" width="140" height="76" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
   <text x="420.0" y="108.9" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">预切分</text>
   <text x="420.0" y="127.10000000000001" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="14" fill="#0f172a">空格 / 标点</text>
@@ -26,8 +26,8 @@
   <line x1="650" y1="118" x2="670" y2="118" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
   <line x1="810" y1="118" x2="830" y2="118" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
   <rect x="470" y="210" width="220" height="58" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
-  <text x="580.0" y="230.55" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">merges.txt / vocab</text>
-  <text x="580.0" y="247.45000000000002" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">合并规则来自语料统计</text>
+  <text x="580.0" y="230.55" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">merges.txt / vocab.json</text>
+  <text x="580.0" y="247.45000000000002" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">规则与词表随 tokenizer 固定</text>
   <line x1="580" y1="210" x2="580" y2="158" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
   <text x="30" y="322" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="700">例：</text>
   <text x="82" y="322" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a" font-weight="400">&quot;lowest&quot;</text>
