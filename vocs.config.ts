@@ -8,6 +8,7 @@ export default defineConfig({
   baseUrl: process.env.GITHUB_ACTIONS
     ? 'https://succinctpaul.github.io/llm-infra-handbook'
     : undefined,
+  renderStrategy: process.env.GITHUB_ACTIONS ? 'full-static' : 'dynamic',
 
   topNav: [
     { text: '全书地图', link: '/introduction/structure' },
