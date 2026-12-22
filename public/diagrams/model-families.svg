@@ -1,58 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="540" viewBox="0 0 1000 540">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
+  <title id="title">三种 Transformer 结构与注意力可见范围</title>
+  <desc id="desc">Encoder-only 使用双向自注意力，Decoder-only 使用因果自注意力，Encoder-Decoder 由双向编码器和带因果自注意力、交叉注意力的解码器组成。</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
-    </marker>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker>
+    <marker id="blue-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/></marker>
+    <style>
+      .font { font-family: "Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif; fill: #0f172a; }
+      .title { font-size: 24px; font-weight: 700; }
+      .panel-title { font-size: 18px; font-weight: 700; fill: #1d4ed8; }
+      .label { font-size: 14px; }
+      .small { font-size: 13px; fill: #475569; }
+      .tiny { font-size: 12px; fill: #475569; }
+      .box { fill: #eff6ff; stroke: #2563eb; stroke-width: 2; }
+      .decoder { fill: #f0fdf4; stroke: #16a34a; stroke-width: 2; }
+      .cross { fill: #fff7ed; stroke: #ea580c; stroke-width: 2; }
+      .line { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .blue-line { stroke: #2563eb; stroke-width: 2; fill: none; marker-end: url(#blue-arrow); }
+      .grid { stroke: #cbd5e1; stroke-width: 1; }
+    </style>
   </defs>
-  <rect width="1000" height="540" fill="#ffffff"/>
-  <text x="30" y="34" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="20" fill="#0f172a" font-weight="700">三种 Transformer 结构：可见范围决定训练目标与推理方式</text>
-  <text x="30" y="78" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Encoder-only（BERT）</text>
-  <rect x="30" y="96" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="105.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">token 序列</text>
-  <rect x="230" y="88" width="210" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="335.0" y="115.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">双向自注意力</text>
-  <text x="335.0" y="134.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Encoder × N</text>
-  <rect x="490" y="96" width="170" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="575.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">[CLS] /  token 表示</text>
-  <rect x="710" y="96" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="780.0" y="125.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">分类 / 检索头</text>
-  <line x1="180" y1="125" x2="230" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="440" y1="125" x2="490" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="660" y1="125" x2="710" y2="125" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <text x="230" y="184" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">可见：左右两侧；一次前向出全部表示</text>
-  <text x="30" y="238" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Decoder-only（GPT / Llama）</text>
-  <rect x="30" y="256" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="105.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">token 前缀</text>
-  <rect x="230" y="248" width="210" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="335.0" y="275.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">因果自注意力</text>
-  <text x="335.0" y="294.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Decoder × N</text>
-  <rect x="490" y="256" width="170" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="575.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">下一个 token 分布</text>
-  <rect x="710" y="256" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="780.0" y="285.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">采样 / 输出</text>
-  <line x1="180" y1="285" x2="230" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="440" y1="285" x2="490" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="660" y1="285" x2="710" y2="285" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <text x="230" y="344" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">可见：只看左侧；逐 token 生成，需要 KV Cache</text>
-  <text x="30" y="398" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#2563eb" font-weight="700">Encoder-Decoder（T5 / Whisper）</text>
-  <rect x="30" y="416" width="140" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="100.0" y="445.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">源序列</text>
-  <rect x="200" y="408" width="150" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="275.0" y="435.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Encoder</text>
-  <text x="275.0" y="454.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">双向</text>
-  <rect x="390" y="408" width="150" height="74" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
-  <text x="465.0" y="430" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#0f172a">Cross-Attn</text>
-  <text x="465.0" y="446" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#0f172a">decoder Q</text>
-  <text x="465.0" y="462" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="12" fill="#0f172a">encoder K/V</text>
-  <rect x="580" y="408" width="150" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="655.0" y="435.25" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">Decoder</text>
-  <text x="655.0" y="454.75" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="15" fill="#0f172a">因果 + cross</text>
-  <rect x="770" y="416" width="150" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="845.0" y="445.0" text-anchor="middle" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="17" fill="#0f172a">目标序列</text>
-  <line x1="170" y1="445" x2="200" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="350" y1="445" x2="390" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="540" y1="445" x2="580" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <line x1="730" y1="445" x2="770" y2="445" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>
-  <text x="200" y="510" text-anchor="start" font-family="Noto Sans CJK SC, PingFang SC, system-ui, sans-serif" font-size="13" fill="#64748b" font-weight="400">编码一次，解码多次；编码器双向，解码器因果</text>
+  <rect width="1200" height="760" fill="#ffffff"/>
+  <text x="600" y="38" text-anchor="middle" class="font title">三种 Transformer 结构：可见范围决定训练目标与推理方式</text>
+  <text x="600" y="66" text-anchor="middle" class="font small">蓝色 = 编码器路径；绿色 = 解码器路径；橙色 = decoder block 内的交叉注意力子层</text>
 
+  <rect x="25" y="92" width="350" height="475" rx="14" fill="#f8fbff" stroke="#bfdbfe" stroke-width="2"/>
+  <text x="50" y="126" class="font panel-title">Encoder-only（BERT）</text>
+  <text x="50" y="151" class="font small">理解输入：每个位置可以看完整序列</text>
+  <rect x="55" y="176" width="290" height="58" rx="9" class="box"/><text x="200" y="211" text-anchor="middle" class="font label">输入 token：x₁ … xₙ</text>
+  <line x1="200" y1="234" x2="200" y2="264" class="line"/>
+  <rect x="55" y="264" width="290" height="78" rx="9" class="box"/><text x="200" y="294" text-anchor="middle" class="font label">双向自注意力</text><text x="200" y="318" text-anchor="middle" class="font small">Encoder × N</text>
+  <line x1="200" y1="342" x2="200" y2="372" class="line"/>
+  <rect x="55" y="372" width="290" height="58" rx="9" class="box"/><text x="200" y="407" text-anchor="middle" class="font label">h₁ … hₙ（上下文表示）</text>
+  <text x="55" y="463" class="font small">注意力可见性：全连接</text>
+  <g transform="translate(230 445)"><rect width="78" height="78" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/><path d="M0 26H78 M0 52H78 M26 0V78 M52 0V78" class="grid"/><text x="39" y="96" text-anchor="middle" class="font tiny">Key：x₁…xₙ</text><text x="-8" y="43" text-anchor="end" class="font tiny" transform="rotate(-90 -8 43)">Query</text></g>
+  <text x="55" y="550" class="font small">训练：掩码语言模型 / 分类 / 检索</text>
+
+  <rect x="405" y="92" width="350" height="475" rx="14" fill="#f8fffb" stroke="#bbf7d0" stroke-width="2"/>
+  <text x="430" y="126" class="font panel-title">Decoder-only（GPT / Llama）</text>
+  <text x="430" y="151" class="font small">生成输入：当前位置不能看未来 token</text>
+  <rect x="435" y="176" width="290" height="58" rx="9" class="decoder"/><text x="580" y="211" text-anchor="middle" class="font label">已有前缀：x₁ … xₜ</text>
+  <line x1="580" y1="234" x2="580" y2="264" class="line"/>
+  <rect x="435" y="264" width="290" height="78" rx="9" class="decoder"/><text x="580" y="294" text-anchor="middle" class="font label">因果自注意力</text><text x="580" y="318" text-anchor="middle" class="font small">Decoder × N</text>
+  <line x1="580" y1="342" x2="580" y2="372" class="line"/>
+  <rect x="435" y="372" width="290" height="58" rx="9" class="decoder"/><text x="580" y="407" text-anchor="middle" class="font label">p(xₜ₊₁ | x₁…xₜ)</text>
+  <text x="435" y="463" class="font small">注意力可见性：下三角（只看左侧）</text>
+  <g transform="translate(610 445)"><rect width="78" height="78" fill="#dcfce7" stroke="#16a34a" stroke-width="1.5"/><path d="M0 0L78 78L0 78Z" fill="#86efac" opacity="0.85"/><path d="M0 26H78 M0 52H78 M26 0V78 M52 0V78" class="grid"/><text x="39" y="96" text-anchor="middle" class="font tiny">Key：过去…当前</text><text x="-8" y="43" text-anchor="end" class="font tiny" transform="rotate(-90 -8 43)">Query</text></g>
+  <text x="435" y="550" class="font small">训练：下一 token 预测；推理：逐 token + KV Cache</text>
+
+  <rect x="785" y="92" width="390" height="475" rx="14" fill="#fffaf5" stroke="#fed7aa" stroke-width="2"/>
+  <text x="810" y="126" class="font panel-title">Encoder-Decoder（T5 / Whisper）</text>
+  <text x="810" y="151" class="font small">先编码源序列，再自回归生成目标序列</text>
+  <rect x="810" y="176" width="145" height="58" rx="9" class="box"/><text x="882.5" y="211" text-anchor="middle" class="font label">源序列 x</text>
+  <rect x="1005" y="176" width="145" height="58" rx="9" class="box"/><text x="1077.5" y="207" text-anchor="middle" class="font label">Encoder × N</text><text x="1077.5" y="226" text-anchor="middle" class="font tiny">双向自注意力</text>
+  <line x1="955" y1="205" x2="1005" y2="205" class="blue-line"/>
+  <rect x="810" y="280" width="145" height="58" rx="9" class="decoder"/><text x="882.5" y="315" text-anchor="middle" class="font label">目标前缀 y₁…yₜ</text>
+  <rect x="1005" y="264" width="145" height="52" rx="9" class="decoder"/><text x="1077.5" y="296" text-anchor="middle" class="font label">Decoder 自注意力</text>
+  <line x1="955" y1="309" x2="1005" y2="290" class="line"/>
+  <rect x="1005" y="330" width="145" height="62" rx="9" class="cross"/><text x="1077.5" y="354" text-anchor="middle" class="font label">交叉注意力</text><text x="1077.5" y="375" text-anchor="middle" class="font tiny">Q=decoder，K/V=encoder</text>
+  <path d="M1077.5 234V330" class="blue-line"/>
+  <line x1="1077.5" y1="316" x2="1077.5" y2="330" class="line"/>
+  <rect x="1005" y="410" width="145" height="52" rx="9" class="decoder"/><text x="1077.5" y="442" text-anchor="middle" class="font label">下一个 token 分布</text>
+  <line x1="1077.5" y1="392" x2="1077.5" y2="410" class="line"/>
+  <text x="810" y="495" class="font small">交叉注意力不是独立流水段</text><text x="810" y="518" class="font small">而是每个 Decoder block 的子层</text><text x="810" y="550" class="font small">训练：teacher forcing；推理：目标端自回归</text>
+
+  <rect x="25" y="610" width="1150" height="112" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="50" y="642" class="font label" font-weight="700">读图要点</text>
+  <text x="50" y="670" class="font small">1. 自注意力决定“同一序列内部谁能看谁”：Encoder 全可见，Decoder 受因果 mask 约束。</text>
+  <text x="50" y="694" class="font small">2. 交叉注意力决定“目标端去源序列哪里取信息”：decoder 的 Query 对 encoder 的 Key/Value 做注意力。</text>
+  <text x="50" y="718" class="font small">3. 因此 Encoder-only 偏理解，Decoder-only 偏生成，Encoder-Decoder 适合条件生成（翻译、摘要、语音识别）。</text>
 </svg>

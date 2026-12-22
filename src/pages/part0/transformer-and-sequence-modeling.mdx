@@ -310,7 +310,7 @@ x = x + FFN(Norm(x))            # 前馈子层，残差连接
 
 ![三种 Transformer 结构：encoder-only、decoder-only、encoder-decoder](../../diagrams/model-families.svg)
 
-*图 0.1-6：编码器双向、解码器因果、编码器-解码器多一层交叉注意力；可见范围决定了能做什么任务。*
+*图 0.1-6：编码器的自注意力全可见，解码器的自注意力受因果 mask 约束；Encoder-Decoder 的交叉注意力是每个 decoder block 内的子层，由 decoder 的 Q 读取 encoder 的 K/V。可见范围与信息流共同决定模型适合的任务。*
 
 - **Encoder-only**（BERT）：双向自注意力，每个位置能看全句；输出一组上下文表示，接分类/检索头。适合理解类任务，没有自回归解码。
 - **Decoder-only**（GPT/Llama）：因果自注意力，只能看左侧；输出下一个 token 分布，逐 token 生成。当前主流 LLM 都是这一类，训练目标统一、KV Cache 只服务一种解码循环。
