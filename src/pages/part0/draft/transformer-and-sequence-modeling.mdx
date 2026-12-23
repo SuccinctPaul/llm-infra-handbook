@@ -1,0 +1,518 @@
+---
+title: 0.1 Transformer 与序列建模
+description: 从 token、Token ID、Embedding 查表与反向传播，到 Attention、Transformer block、参数量、FLOPs 与推理成本。
+sidebar_position: 0.1
+---
+
+# 0.1 Transformer 与序列建模
+
+> 本章沿着真实的数据流理解 Transformer：文本分词、Token ID、Embedding 查表、梯度更新、Q/K/V、注意力、多头、残差与 FFN、堆叠。读完应能手算主要张量形状、参数量、FLOPs，并解释长上下文为什么昂贵。
+
+**计算口径**：稠密矩阵乘按 `2mnk` FLOPs 估算；忽略激活、归一化、偏置与通信；KV 字节按 FP16 计算。示例数字用于数量级判断，不是实测性能。示例 Token ID 与向量均为虚构教学数据。
+
+## 功能概述
+
+面向具备基本线性代数与 Python 经验的工程师，解决三个问题：文本如何变成可训练的向量；Transformer 如何在位置之间交换信息；这些操作如何转化为参数、计算和显存成本。
+
+| 读完能做什么 | 具体判据 |
+|---|---|
+| 追踪数据 | 解释文本 → Token → ID → Embedding → Hidden State |
+| 追踪梯度 | 推导 Embedding 查表反向传播与重复 ID 的梯度累加 |
+| 写公式 | 写出 scaled dot-product attention 与多头形状 |
+| 算成本 | 估算 `Vd`、`12Ld²`、`24nd² + 4n²d` |
+| 看结构 | 区分 encoder-only、decoder-only、encoder-decoder |
+| 判瓶颈 | 解释 prefill、decode 与 KV Cache |
+
+架构取舍见[0.2 大模型架构、三要素与解码](/part0/llm-architecture-scaling-and-decoding)，推理系统见[0.5 LLM 系统](/part0/llm-systems-training-and-inference)，注意力成本模型见[深挖 · 注意力家族推理成本模型](/part1/attention-family-cost-model)。
+
+## 本章地图
+
+```text
+文本 → Tokenizer → Tokens → Vocabulary → Token IDs
+                                          │
+                                          ▼
+                             Embedding Matrix E[V,d]
+                                          │ Lookup
+                                          ▼
+                                X[B,n,d] + 位置信息
+                                          │
+                                          ▼
+                                Q/K/V → Attention
+                                          │
+                                          ▼
+                              多头 → 残差 + FFN
+                                          │
+                                          ▼
+                               堆叠 L 层 → Logits
+                                          │
+                                          ▼
+                                 Loss（训练时）
+                                          │
+                        反向传播 → 更新 E 与其他权重
+```
+
+注意：RoPE 通常作用于注意力的 Q/K，而不是简单地加到输入 Embedding 上；上图的“位置信息”是逻辑概括。
+
+## 核心内容
+
+### 1. 文本先变成 token：tokenization 与 tokenizer
+
+神经网络接受数值张量，不直接接受字符串。**Tokenization** 将文本切成离散单元，再映射为整数 ID；**Tokenizer** 是执行这一过程的组件。词表、切分规则、特殊 token、chat template 构成模型输入的契约。训练和推理必须使用匹配的配置。
+
+![Tokenization 管道：规范化、预切分、BPE 合并、词表映射](../../diagrams/tokenization-pipeline.svg)
+
+*图 0.1-1：Tokenizer 决定如何切分与编号；Embedding Matrix 决定每个编号对应的可学习向量。规范化规则以实际配置为准。*
+
+#### 1.1 为什么需要子词
+
+词级分词会造成词表庞大和未登录词（OOV）；字符/字节级虽然覆盖广，却使序列更长。子词是折中：常见片段可以整体编码，少见词拆为更小片段。
+
+若文本长度为 `L` 个字符、平均每 token 含 `c` 个字符，则粗略有 `n ≈ L/c`。`n` 越大，标准全注意力的二次项 `O(n²d)` 越昂贵，KV Cache 也随 `n` 线性增长。
+
+| 粒度 | 词表 | 序列长度 | OOV | 典型问题 |
+|---|---|---|---|---|
+| 词级 | 大 | 较短 | 可能有 | 形态变化、专有名词 |
+| 子词 | 中 | 中 | 依实现而异 | 词表与语料敏感 |
+| 字符/字节 | 小 | 较长 | 字节级可覆盖任意字节 | 长序列成本 |
+
+#### 1.2 BPE：从基本符号开始合并
+
+BPE（Byte Pair Encoding）通过语料统计学习合并规则：
+
+1. 初始化为字符、字节或预切分后的基本符号。
+2. 统计相邻符号对的频率。
+3. 合并选定的高频符号对并记录合并顺序。
+4. 重复至达到目标词表规模；编码时按学习到的 merge rank 应用规则。
+
+简化语料 `low` 三次、`lower` 一次、`lowest` 一次：
+
+```text
+l o w / l o w e r / l o w e s t
+(l,o) → lo
+(lo,w) → low
+```
+
+合并结果受训练语料、词表大小、预切分、规范化与字节策略影响。Byte-level BPE 可以避免常规 OOV，但不意味着每个 Unicode 字符只占一个 token。规范化可能不是逐字节可逆的，工程上应保留原文。
+
+#### 1.3 工具链：谁实现 tokenizer
+
+| 工具 | 定位 | 工程注意 |
+|---|---|---|
+| SentencePiece | BPE/Unigram 等 | 空白与规范化行为由模型配置决定 |
+| Hugging Face `tokenizers` | 高性能 tokenizer 库 | 固定 `tokenizer.json` 及版本 |
+| tiktoken | BPE 实现 | 编码与对应模型绑定 |
+| WordPiece | 子词算法 | 常用最长匹配，可能有 `[UNK]` |
+| Unigram | 概率子词算法 | 使用训练好的词表与切分配置 |
+
+#### 1.4 从 Token 到 Token ID：Embedding 的入口
+
+以简化示例为例：
+
+```text
+"I love machine learning"
+       ↓ 切分
+["I", "love", "machine", "learning"]
+       ↓ 查 Vocabulary
+[12, 85, 203, 456]
+       ↓ 整数张量
+input_ids.shape = [1, 4]
+```
+
+| Token | ID（示例） |
+|---|---|
+| I | 12 |
+| love | 85 |
+| machine | 203 |
+| learning | 456 |
+
+**ID 是类别索引，不是语义坐标。** ID 12 与 13 接近不代表语义相似，456 也不是 12 的 38 倍“强度”。Tokenizer 决定 Token 的身份，Embedding Matrix 决定该身份对应的可学习向量。若换了 Tokenizer 却不换模型权重，同一个 ID 可能指向错误的 Token。
+
+#### 1.5 Token 数就是成本
+
+- **上下文**：128K 指 token 数而非字符数；同一篇文档在不同 Tokenizer 下长度不同。
+- **计费与延迟**：API 计费与推理负载常与 token 数相关。
+- **参数**：输入 Embedding 为 `Vd`；不共享输出权重时输入/输出两张矩阵合计 `2Vd`。
+- **缓存**：前缀缓存依赖实际 Token ID 序列及相关模型配置。
+- **多语言与代码**：不能只用英文文本估算 token 效率。
+
+### 2. Embedding：从离散 ID 到可训练向量
+
+#### 2.1 Embedding Matrix 与 Lookup
+
+定义词表大小 `V`、隐藏维度 `d`：
+
+$$E\in\mathbb{R}^{V\times d}$$
+
+第 `i` 行 `E[i]` 就是 Token ID `i` 的初始向量。假设 `V=10000, d=4`，输入 `[12,85,203,456]`：
+
+```text
+E[12]  = [ 0.2,  0.8, -0.3, 0.1]
+E[85]  = [ 0.6, -0.2,  0.4, 0.9]
+E[203] = [-0.1,  0.5,  0.7, 0.2]
+E[456] = [ 0.3,  0.1, -0.4, 0.8]
+```
+
+四行堆叠得到 `X ∈ R^(4×4)`。一般批量输入的形状是：
+
+```text
+Token IDs: [B, n]
+E:         [V, d]
+X = E[IDs]:[B, n, d]
+```
+
+这就是 **Embedding Lookup**：通过整数索引取行，而不是每次为 Token 运行一次独立的神经网络。
+
+#### 2.2 One-Hot 乘矩阵与查表等价
+
+若 `o_i ∈ R^V` 是 ID `i` 的 one-hot 行向量，则：
+
+$$x_i=o_iE=E[i]$$
+
+数学上等价，但工程上无需物化庞大的稀疏 one-hot 张量。直接索引可避免大量无意义的零元素。
+
+#### 2.3 初始化：向量不是 Tokenizer 算出来的
+
+从零训练时，`E` 通常随机初始化；预训练模型推理时加载已训练的 `E`。它是模型参数而非 Tokenizer 输出。
+
+```python
+import torch
+import torch.nn as nn
+
+embedding = nn.Embedding(num_embeddings=10000, embedding_dim=768)
+print(embedding.weight.shape)  # torch.Size([10000, 768])
+```
+
+此例包含 `10000 × 768 = 7,680,000` 个可学习参数。
+
+#### 2.4 Next-token Prediction：Loss 如何出现
+
+对于 decoder-only 语言模型，训练通常对序列的多个位置同时预测下一个 Token：
+
+```text
+IDs T → X=E[T] → Transformer fθ → H → 输出投影 → Logits
+                                                      │
+                                                      ▼
+                                                Cross-Entropy
+```
+
+单个位置的 logits `z ∈ R^V`，概率 `p=softmax(z)`，目标 Token ID 为 `y`：
+
+$$\mathcal{L}=-\log p_y$$
+
+实际训练常对有效位置求和或求平均，并忽略被 mask 的标签位置。
+
+#### 2.5 梯度怎样回到 Embedding Matrix
+
+简写前向：
+
+$$X=E[T],\qquad H=f_\theta(X),\qquad Z=HW_{out}$$
+
+$$\mathcal L=\operatorname{CE}(Z,Y)$$
+
+反向传播用链式法则从 Loss 经过输出层与 Transformer 回到 `X`，得到 `G_X = ∂L/∂X`。Embedding 查表的梯度规则是：
+
+$$\frac{\partial\mathcal L}{\partial E[j]}
+=\sum_{p:T_p=j}\frac{\partial\mathcal L}{\partial X_p}$$
+
+即**相同 ID 在所有输入位置的梯度累加到同一行**。例如 `T=[2,5,2]`，位置梯度分别为 `g₁,g₂,g₃`：
+
+```text
+∂L/∂E[2] = g₁ + g₃
+∂L/∂E[5] = g₂
+```
+
+仅就输入查表路径而言，未出现的 ID 对应行梯度为零。**重要例外**：若输出投影与输入 Embedding 共享权重（weight tying），共享矩阵还会从输出层接收梯度，因此不能笼统说整张矩阵只更新输入中出现的行。
+
+#### 2.6 优化器如何更新参数
+
+反向传播只计算梯度，优化器执行参数更新。SGD 的最简形式：
+
+$$E^{(t+1)}=E^{(t)}-\eta\nabla_E\mathcal L$$
+
+若 `E[2]=[0.2,0.5,-0.1]`，梯度 `[0.1,-0.2,0.3]`，学习率 `0.01`，则更新后为 `[0.199,0.502,-0.103]`。实际 LLM 常使用 AdamW，涉及动量、二阶矩和权重衰减；其更新不等同于纯 SGD，且优化器状态也占显存。
+
+#### 2.7 最小 PyTorch 实验：重复 ID 的梯度累加
+
+```python
+import torch
+import torch.nn as nn
+
+torch.manual_seed(42)
+emb = nn.Embedding(6, 3)
+ids = torch.tensor([2, 5, 2])
+before = emb.weight.detach().clone()
+
+x = emb(ids)
+loss = (x ** 2).sum()
+loss.backward()
+print('gradients:', emb.weight.grad)
+
+optimizer = torch.optim.SGD(emb.parameters(), lr=0.01)
+optimizer.step()
+changed = (emb.weight.detach() - before).abs().sum(dim=1) > 0
+print('changed rows:', changed.nonzero().flatten().tolist())  # [2, 5]
+```
+
+这是一个便于检查梯度的玩具 Loss，不是语言建模目标。完整 LLM 中，梯度先经过输出层、Transformer、Attention、FFN 等，再返回输入 Embedding。
+
+#### 2.8 为什么随机向量能学到语义
+
+模型没有直接收到“cat 和 dog 必须接近”的规则。训练目标反复要求模型根据上下文正确预测 Token，Embedding、Attention、FFN 与输出层共同调整，以形成有助于预测的内部特征。相似上下文可能产生相似的学习压力，但**语义相近不保证原始 Token Embedding 的余弦相似度一定高**。
+
+#### 2.9 静态 Token Embedding 与上下文表示
+
+考虑 `river bank` 与 `bank account`。若其中 `bank` 使用相同 Token ID，其初始 `E[bank]` 相同；但经 Transformer 后，隐藏状态会随上下文变化：
+
+$$E[t_{bank}]=E[t_{bank}],\qquad h_{bank}^{(1)}\ne h_{bank}^{(2)}\ \text{（通常）}$$
+
+| | Token Embedding | Contextual Representation |
+|---|---|---|
+| 来源 | Embedding Matrix | Transformer 前向计算 |
+| 依赖上下文 | 否 | 是 |
+| 本身是可训练参数 | 是 | 否，是计算结果 |
+| 相同 ID | 初始向量相同 | 输出可能不同 |
+
+#### 2.10 余弦相似度
+
+$$\cos(x,y)=\frac{x\cdot y}{\|x\|\|y\|}$$
+
+对非零向量，范围为 `[-1,1]`；1 为同向，0 为正交，-1 为反向。它不是概率。文本语义检索通常使用专门训练的句子/文本 Embedding，而非直接把生成式 LLM 的原始 Token Embedding 当作完整句意。
+
+#### 2.11 从 Word2Vec、RNN、LSTM 到 Transformer
+
+| 结构 | 核心机制 | 局限 |
+|---|---|---|
+| Word2Vec | 上下文预测学习静态词向量 | 一词多义 |
+| RNN | 递推隐藏状态 | 时间步串行、长程梯度问题 |
+| LSTM | 门控记忆 | 缓解梯度问题，但仍递推 |
+| Transformer | 注意力动态交换位置间信息 | 标准全注意力有二次序列成本 |
+
+Skip-Gram 的负采样目标（单个正例及 `k` 个负例）为：
+
+$$\log\sigma(u_o^Tv_c)+\sum_{j=1}^{k}\log\sigma(-u_j^Tv_c)$$
+
+RNN 隐状态：
+
+$$h_t=\tanh(W_xx_t+W_hh_{t-1}+b)$$
+
+LSTM 的典型门控：
+
+```text
+f_t = σ(W_f [h_(t-1), x_t] + b_f)
+i_t = σ(W_i [h_(t-1), x_t] + b_i)
+o_t = σ(W_o [h_(t-1), x_t] + b_o)
+g_t = tanh(W_g [h_(t-1), x_t] + b_g)
+c_t = f_t ⊙ c_(t-1) + i_t ⊙ g_t
+h_t = o_t ⊙ tanh(c_t)
+```
+
+Word2Vec 证明稠密向量可以学习有用特征；RNN/LSTM 通过递推注入上下文；Transformer 用可并行的注意力完成跨位置通信。**Embedding 解决如何表示 Token，Attention 解决 Token 如何根据上下文交换信息。**
+
+### 3. Attention：按相关性加权搬运
+
+Q（Query）表示“我要找什么”，K（Key）表示“我能被什么匹配”，V（Value）表示“匹配后提供什么”。对 `X ∈ R^(n×d)`：
+
+$$Q=XW_Q,\quad K=XW_K,\quad V=XW_V$$
+
+其中 `W_Q,W_K ∈ R^(d×d_k)`，`W_V ∈ R^(d×d_v)`。缩放点积注意力：
+
+$$\operatorname{Attention}(Q,K,V)=\operatorname{softmax}\left(\frac{QK^T}{\sqrt{d_k}}+M\right)V$$
+
+`M` 为可选加性掩码，允许位置为 0，禁止位置为负无穷。
+
+#### 3.1 “搬运”的到底是什么
+
+1. 当前隐藏状态通过 `W_Q` 形成查询。
+2. 各位置通过 `W_K` 形成可匹配的键。
+3. `QKᵀ` 计算匹配分数，softmax 归一化。
+4. 用权重对投影后的 V 加权求和，而不是复制原文。
+
+例如分数 `[4,1,-1]` 的 softmax 约为 `[0.946,0.047,0.006]`，输出接近第一个 Value，但仍是可微的软组合。注意力权重不应直接当作严格的因果解释。
+
+#### 3.2 为什么适合大规模序列建模
+
+| 特性 | 算法意义 | 工程意义 |
+|---|---|---|
+| 内容寻址 | 动态决定读取位置 | 长距离关系无需逐步递推 |
+| 短交互路径 | 位置可直接交互 | 有利于长程信息传播 |
+| 多头 | 并行学习不同匹配模式 | 批量矩阵乘 |
+| GEMM 友好 | `QKᵀ` 与 `AV` 规则 | GPU/TPU 高吞吐 |
+| 残差与归一化 | 稳定深层训练 | 易于堆叠和融合 |
+
+#### 3.3 其他网络没有“失败”
+
+CNN 适合局部网格；RNN/LSTM 适合流式与递推状态；线性注意力、状态空间模型在长序列成本上有不同折中。标准 Attention 的优势在于内容自适应寻址和矩阵并行性，但并非所有任务都最优。
+
+#### 3.4 注意力的三笔账
+
+- Prefill 中 `QKᵀ` 与 `AV` 带来 `O(n²d)` 计算。
+- 自回归 decode 要读取历史 K/V，KV Cache 随上下文增长。
+- softmax 的软路由不保证模型一定选对相关内容。
+
+FlashAttention 减少中间数据搬运，GQA/MQA/MLA 减少 KV 存储，PagedAttention 管理缓存内存，稀疏/线性方法改变参与计算或保存的状态。
+
+![注意力的一次前向：X 投影为 Q/K/V，打分、softmax、加权 V](../../diagrams/attention-flow.svg)
+
+*图 0.1-2：Q/K 决定看哪里，V 决定搬什么。*
+
+#### 3.5 形状、缩放与因果掩码
+
+| 步骤 | 形状 | 含义 |
+|---|---|---|
+| `X` | `n × d` | 输入 |
+| `Q,K` | `n × d_k` | 查询与键 |
+| `QKᵀ` | `n × n` | 位置对分数 |
+| `softmax` | `n × n` | 每行权重和为 1 |
+| `AV` | `n × d_v` | 聚合输出 |
+
+若 Q/K 各维近似独立、均值 0、方差 1，点积方差约 `d_k`；除以 `sqrt(d_k)` 可缓解 softmax 饱和。Decoder-only 模型使用因果掩码，使位置 `i` 只能关注 `j≤i`。
+
+![因果掩码：下三角可见，上三角被 mask](../../diagrams/causal-mask.svg)
+
+*图 0.1-3：因果掩码阻止训练位置访问未来 Token。*
+
+标准注意力的计算量为 `O(n²d)`；显式分数矩阵空间为每头 `O(n²)`，但 FlashAttention 等实现可避免完整物化。
+
+### 4. 多头注意力：并行看不同关系
+
+$$head_i=\operatorname{Attention}(XW_Q^i,XW_K^i,XW_V^i)$$
+
+$$\operatorname{MultiHead}(X)=\operatorname{Concat}(head_1,\ldots,head_h)W_O$$
+
+![多头注意力：每个头独立 attention，拼接后投影](../../diagrams/multi-head.svg)
+
+*图 0.1-4：常见配置 `d_head=d/h`。*
+
+标准 MHA 的 Q/K/V 头数相同；MQA/GQA 减少 KV 头数以节省 KV Cache。不同头可以学习不同关系，但不能保证每个头都有明确的人类可解释职责。
+
+### 5. Transformer block：注意力 + 前馈
+
+典型 decoder-only Pre-Norm block：
+
+```text
+x = x + Attention(Norm(x))
+x = x + FFN(Norm(x))
+```
+
+![Decoder-only Transformer 层：Pre-Norm、Attention、残差、FFN](../../diagrams/transformer-block.svg)
+
+*图 0.1-5：残差提供信息与梯度的直通路径；重复 L 次。*
+
+- **残差**：帮助深层梯度传播。
+- **归一化**：LayerNorm 归一化均值与方差；RMSNorm 基于均方根缩放。
+- **Pre/Post-Norm**：指归一化放在子层之前或之后；不同架构选择不同。
+- **FFN**：逐位置特征变换，普通 FFN 常为 `d→4d→d`；SwiGLU 有 gate/up/down 投影，常用不同中间宽度以匹配参数预算。
+- **位置**：注意力本身不包含绝对顺序；可以使用绝对位置编码或在 Q/K 上使用 RoPE。RoPE 相关细节见[0.2 的 §5](/part0/llm-architecture-scaling-and-decoding)。
+
+### 6. 三种结构：可见范围决定信息流
+
+![Encoder-only、Decoder-only、Encoder-Decoder](../../diagrams/model-families.svg)
+
+*图 0.1-6：Encoder 双向，Decoder 自注意力受因果掩码限制；交叉注意力由 Decoder Q 读取 Encoder K/V。*
+
+- **Encoder-only（如 BERT）**：双向自注意力，常用于表示、分类等任务。
+- **Decoder-only（如 GPT/Llama）**：因果自注意力，常用于自回归生成。
+- **Encoder-Decoder（如 T5）**：编码源序列，解码器通过交叉注意力读取编码结果并生成目标序列。
+
+### 7. 参数量与计算量：一次前向的账
+
+以标准 MHA、普通 `d→4d→d` FFN、忽略偏置与 Norm 为基线：
+
+| 模块 | 参数量 |
+|---|---|
+| `W_Q,W_K,W_V,W_O` | `4d²` |
+| FFN 两个投影 | `8d²` |
+| 每层合计 | `12d²` |
+| L 层 | `12Ld²` |
+| 输入 Embedding | `Vd` |
+| 未共享的输出投影 | 额外 `Vd` |
+
+若 `d=4096,L=32`：每层约 `2.01 亿`，32 层约 `64.4 亿`，尚未加词表参数。GQA、SwiGLU 等会改变常数。
+
+#### 7.1 Embedding 与输出权重共享
+
+`E ∈ R^(V×d)`，输出投影可写为 `W_out ∈ R^(d×V)`。不共享时两者合计 `2Vd`；weight tying 时 `W_out=Eᵀ`，共享参数合计 `Vd`（忽略额外偏置）。共享权重还意味着输入查表与输出投影两条路径的梯度共同作用于同一参数。
+
+若 `V=128000,d=4096`，输入 Embedding 为 `524,288,000` 参数；FP16 权重存储为 `1,048,576,000` 字节，约 `1 GiB`，不包括梯度与优化器状态。
+
+#### 7.2 FLOPs
+
+| 操作 | 近似 FLOPs |
+|---|---|
+| QKV 投影 | `6nd²` |
+| `QKᵀ` 与 `AV` | `4n²d` |
+| 输出投影 | `2nd²` |
+| FFN | `16nd²` |
+| 每层合计 | `24nd² + 4n²d` |
+
+`n=2048,d=4096` 时：线性投影和 FFN 约 `824.6 GFLOPs`，注意力约 `68.7 GFLOPs`，后者约占上述总 FLOPs 的 `7.7%`。但若显式保存注意力分数，`n=2048,h=32` 的单层矩阵包含 `134,217,728` 个元素，FP16 约 `256 MiB`；序列翻倍，分数矩阵空间变为四倍。该显存估算不适用于不物化完整分数矩阵的实现。
+
+### 8. 训练与推理看到的不是同一个形状
+
+**训练**：完整序列并行预测多个位置，计算 Loss、反向传播、更新参数；还需要保存或重算梯度所需激活。
+
+**推理**：只做前向传播，通常分为：
+
+- **Prefill**：处理整段 prompt，注意力具有 `n×n` 的逻辑交互，通常更偏计算密集。
+- **Decode**：每步新增一个 Token，Query 长度通常为 1，但需读取历史 KV；小 batch 时常受权重/KV 读取带宽限制。
+
+KV Cache 使历史 K/V 不必每步重新计算；其大小随层数、KV 头数、头维度与缓存 token 数增长。详见[第 2 章 · 推理的两阶段](/part1/prefill-and-decode)。
+
+### 9. 一个端到端的形状走查
+
+设 `B=2,n=1024,d=4096,h=32,d_head=128,L=32,V=128000`，使用标准 MHA：
+
+| 阶段 | 形状 | 备注 |
+|---|---|---|
+| Token IDs | `2 × 1024` | 整数，无普通连续梯度 |
+| Embedding Matrix | `128000 × 4096` | 可训练参数 |
+| Embedding 输出 | `2 × 1024 × 4096` | 每 Token 一个向量 |
+| Q/K/V | `2 × 32 × 1024 × 128` | 按头拆分 |
+| 注意力分数（逻辑） | `2 × 32 × 1024 × 1024` | 可不物化 |
+| 注意力输出 | `2 × 32 × 1024 × 128` | 拼接回 `B×n×d` |
+| FFN 中间 | `2 × 1024 × 16384` | 普通 4d FFN |
+| Hidden States | `2 × 1024 × 4096` | 依上下文变化 |
+| Logits | `2 × 1024 × 128000` | 对词表打分 |
+| Loss | 标量（均值归约时） | 反向传播起点 |
+
+训练反向传播中，Embedding 输出的梯度与输出同形状 `B×n×d`，Embedding 参数梯度与 `E` 同形状 `V×d`（具体存储可能是稀疏或稠密）。Logits 的逻辑梯度与 logits 同形状，但融合 Cross-Entropy 实现可能避免完整物化。输入 Token IDs 本身不通过梯度更新。
+
+### 10. 八个常见误解
+
+| 误解 | 纠正 |
+|---|---|
+| Tokenizer 直接生成 Embedding | Tokenizer 生成 ID，Embedding Layer 查表 |
+| Token ID 大小表示语义强弱 | ID 只是类别索引 |
+| Embedding 是固定数学编码 | 从零训练时通常初始化并通过梯度学习 |
+| 只有输入出现的 ID 对应行会更新 | 仅就输入查表路径而言；权重共享等会带来其他梯度 |
+| 注意力就是查表 | 注意力用连续权重聚合多个 Value |
+| 多头等于多个独立模型 | 多头是同层的多个投影与注意力计算 |
+| 参数量等于计算量 | 计算、显存流量与延迟受 batch、序列及实现影响 |
+| Transformer 只能生成 | Encoder 也可做分类、表示与检索 |
+
+## 小结
+
+- Tokenizer 将文本切成 Token 并映射为整数 ID；ID 本身没有数值语义。
+- Embedding Matrix `E∈R^(V×d)` 通过 Lookup 将 `B×n` 的 ID 转为 `B×n×d` 的浮点向量。
+- 训练时 Loss 的梯度经 Transformer 回传到 Embedding；重复 ID 的查表梯度累加，优化器更新参数。权重共享时还要考虑输出层梯度。
+- 静态 Token Embedding 与上下文相关的 Hidden State 不同。
+- Attention 负责跨位置交换信息，FFN 负责逐位置特征变换；多头、残差、归一化与位置机制支持深层序列建模。
+- 基线层参数约 `12d²`，前向 FLOPs 约 `24nd²+4n²d`；Embedding 参数为 `Vd`，输出权重是否共享影响总量。
+- Prefill 更适合大规模并行矩阵计算；Decode 常因反复读取权重与 KV 而受带宽限制。
+
+## 参考资料
+
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- [Neural Machine Translation of Rare Words with Subword Units (BPE)](https://arxiv.org/abs/1508.07909)
+- [SentencePiece](https://arxiv.org/abs/1808.06226)
+- [Hugging Face Tokenizers](https://huggingface.co/docs/tokenizers/index)
+- [Hugging Face LLM Course：Tokenizers](https://huggingface.co/learn/llm-course/zh-CN/chapter2/4)
+- [PyTorch nn.Embedding](https://docs.pytorch.org/docs/stable/generated/torch.nn.Embedding.html)
+- [PyTorch functional.embedding](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.embedding.html)
+- [Using the Output Embedding to Improve Language Models (Weight Tying)](https://arxiv.org/abs/1608.05859)
+- [tiktoken](https://github.com/openai/tiktoken)
+- [BERT](https://arxiv.org/abs/1810.04805)
+- [Neural Machine Translation by Jointly Learning to Align and Translate](https://arxiv.org/abs/1409.0473)
+- [Layer Normalization](https://arxiv.org/abs/1607.06450)
+- [Root Mean Square Layer Normalization](https://arxiv.org/abs/1910.07467)
+- [RoFormer / RoPE](https://arxiv.org/abs/2104.09864)

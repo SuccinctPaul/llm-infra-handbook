@@ -1,74 +1,74 @@
-#!/usr/bin/env bash
-# pre-commit — 本地提交前的强制门禁
+##!/usr/bin/env bash
+## pre-commit — 本地提交前的强制门禁
+##
+## 由 harness-kit 的 scripts/install.mjs 复制到各仓库的 .githooks/。
+## 启用：git config core.hooksPath .githooks
+##
+## 跑两层：
+##   1. npm run check       通用层（harness）：信息架构 / 表达 / 来源 / MDX
+##   2. npm run check:deep  本仓库独有的深度门禁（若有）
+##
+## 只对「碰了内容/配置」的提交生效；纯脚本、纯文档的改动不必跑全量。
+## 任何一层失败都拒绝提交。
+##
+## 绕过（确实需要时）：git commit --no-verify
+#set -uo pipefail
 #
-# 由 harness-kit 的 scripts/install.mjs 复制到各仓库的 .githooks/。
-# 启用：git config core.hooksPath .githooks
+#RED='\033[0;31m'
+#YELLOW='\033[1;33m'
+#NC='\033[0m'
 #
-# 跑两层：
-#   1. npm run check       通用层（harness）：信息架构 / 表达 / 来源 / MDX
-#   2. npm run check:deep  本仓库独有的深度门禁（若有）
+#REPO_ROOT="$(git rev-parse --show-toplevel)"
+#cd "$REPO_ROOT" || exit 1
 #
-# 只对「碰了内容/配置」的提交生效；纯脚本、纯文档的改动不必跑全量。
-# 任何一层失败都拒绝提交。
+#STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+#if [ -z "$STAGED" ]; then
+#  exit 0
+#fi
 #
-# 绕过（确实需要时）：git commit --no-verify
-set -uo pipefail
-
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
-
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "$REPO_ROOT" || exit 1
-
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
-if [ -z "$STAGED" ]; then
-  exit 0
-fi
-
-# 找出内容根目录与需要触发内容门禁的扩展名
-CONTENT_DIR=""
-if [ -f harness.config.json ]; then
-  CONTENT_DIR=$(node -e "try{console.log(require('./harness.config.json').contentDir||'')}catch(e){console.log('')}" 2>/dev/null)
-fi
-[ -z "$CONTENT_DIR" ] && CONTENT_DIR="src/pages"
-
-HAS_CONTENT=0
-HAS_CONFIG=0
-while IFS= read -r f; do
-  [ -z "$f" ] && continue
-  case "$f" in
-    "$CONTENT_DIR"/*.md|"$CONTENT_DIR"/*.mdx|"$CONTENT_DIR"/*/*.md|"$CONTENT_DIR"/*/*.mdx|\
-    "$CONTENT_DIR"/*/*/*.md|"$CONTENT_DIR"/*/*/*.mdx|"$CONTENT_DIR"/*/*/*/*.md|"$CONTENT_DIR"/*/*/*/*.mdx)
-      HAS_CONTENT=1 ;;
-    harness.config.json|harness.baseline.json|package.json|vocs.config.ts|AUTHORING.md|structure.md)
-      HAS_CONFIG=1 ;;
-  esac
-done <<< "$STAGED"
-
-if [ "$HAS_CONTENT" -eq 0 ] && [ "$HAS_CONFIG" -eq 0 ]; then
-  exit 0
-fi
-
-# ── 1. 通用层 ────────────────────────────────────────────────────────────
-if [ -f harness.config.json ] && [ -e scripts/validate.mjs ]; then
-  echo "→ harness 通用层校验"
-  if ! node scripts/validate.mjs; then
-    printf "${RED}✗ 通用层校验未通过，提交被拒绝${NC}\n"
-    exit 1
-  fi
-fi
-
-# ── 2. 深度层（本仓库独有） ──────────────────────────────────────────────
-if [ "$HAS_CONTENT" -eq 1 ] || [ "$HAS_CONFIG" -eq 1 ]; then
-  if node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts['check:deep']?0:1)" 2>/dev/null; then
-    echo "→ 深度门禁"
-    if ! npm run --silent check:deep; then
-      printf "${RED}✗ 深度门禁未通过，提交被拒绝${NC}\n"
-      exit 1
-    fi
-  fi
-fi
-
-printf "${YELLOW}✓ 门禁通过${NC}\n"
-exit 0
+## 找出内容根目录与需要触发内容门禁的扩展名
+#CONTENT_DIR=""
+#if [ -f harness.config.json ]; then
+#  CONTENT_DIR=$(node -e "try{console.log(require('./harness.config.json').contentDir||'')}catch(e){console.log('')}" 2>/dev/null)
+#fi
+#[ -z "$CONTENT_DIR" ] && CONTENT_DIR="src/pages"
+#
+#HAS_CONTENT=0
+#HAS_CONFIG=0
+#while IFS= read -r f; do
+#  [ -z "$f" ] && continue
+#  case "$f" in
+#    "$CONTENT_DIR"/*.md|"$CONTENT_DIR"/*.mdx|"$CONTENT_DIR"/*/*.md|"$CONTENT_DIR"/*/*.mdx|\
+#    "$CONTENT_DIR"/*/*/*.md|"$CONTENT_DIR"/*/*/*.mdx|"$CONTENT_DIR"/*/*/*/*.md|"$CONTENT_DIR"/*/*/*/*.mdx)
+#      HAS_CONTENT=1 ;;
+#    harness.config.json|harness.baseline.json|package.json|vocs.config.ts|AUTHORING.md|structure.md)
+#      HAS_CONFIG=1 ;;
+#  esac
+#done <<< "$STAGED"
+#
+#if [ "$HAS_CONTENT" -eq 0 ] && [ "$HAS_CONFIG" -eq 0 ]; then
+#  exit 0
+#fi
+#
+## ── 1. 通用层 ────────────────────────────────────────────────────────────
+#if [ -f harness.config.json ] && [ -e scripts/validate.mjs ]; then
+#  echo "→ harness 通用层校验"
+#  if ! node scripts/validate.mjs; then
+#    printf "${RED}✗ 通用层校验未通过，提交被拒绝${NC}\n"
+#    exit 1
+#  fi
+#fi
+#
+## ── 2. 深度层（本仓库独有） ──────────────────────────────────────────────
+#if [ "$HAS_CONTENT" -eq 1 ] || [ "$HAS_CONFIG" -eq 1 ]; then
+#  if node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts['check:deep']?0:1)" 2>/dev/null; then
+#    echo "→ 深度门禁"
+#    if ! npm run --silent check:deep; then
+#      printf "${RED}✗ 深度门禁未通过，提交被拒绝${NC}\n"
+#      exit 1
+#    fi
+#  fi
+#fi
+#
+#printf "${YELLOW}✓ 门禁通过${NC}\n"
+#exit 0

@@ -43,6 +43,7 @@ type Page =
   | { path: '/introduction/getting-started'; render: 'static' }
   | { path: '/introduction/knowledge-map'; render: 'static' }
   | { path: '/introduction/structure'; render: 'static' }
+  | { path: '/labs/agent-loop-benchmark'; render: 'static' }
   | { path: '/labs/benchmark-lab'; render: 'static' }
   | { path: '/labs/capstone-agentic-stack'; render: 'static' }
   | { path: '/labs/capstone-moe-serving'; render: 'static' }
@@ -63,6 +64,7 @@ type Page =
   | { path: '/labs/overlap-benchmark-lab'; render: 'static' }
   | { path: '/labs/project-ideas'; render: 'static' }
   | { path: '/labs/rdma-collective-lab'; render: 'static' }
+  | { path: '/labs/rsi-chip-lite'; render: 'static' }
   | { path: '/part0/agents-and-context-engineering'; render: 'static' }
   | { path: '/part0/compute-units-and-performance'; render: 'static' }
   | { path: '/part0/diffusion-language-models'; render: 'static' }
@@ -106,6 +108,7 @@ type Page =
   | { path: '/part1/spec-decoding-math'; render: 'static' }
   | { path: '/part1/tokenizer-deep-dive'; render: 'static' }
   | { path: '/part1/training-vs-inference'; render: 'static' }
+  | { path: '/part1/world-model-inference-deep-dive'; render: 'static' }
   | { path: '/part2/accelerators'; render: 'static' }
   | { path: '/part2/activation-memory-management'; render: 'static' }
   | { path: '/part2/aten-dispatch-deep-dive'; render: 'static' }
@@ -198,6 +201,7 @@ type Page =
   | { path: '/part3/speech-serving'; render: 'static' }
   | { path: '/part3/streaming-implementation'; render: 'static' }
   | { path: '/part3/troubleshooting'; render: 'static' }
+  | { path: '/part4/agent-loop-benchmarking-deep-dive'; render: 'static' }
   | { path: '/part4/agentic-rl-inference'; render: 'static' }
   | { path: '/part4/ai-gateway-selection'; render: 'static' }
   | { path: '/part4/build-from-scratch'; render: 'static' }
@@ -229,8 +233,10 @@ type Page =
   | { path: '/part4/outlook-2027'; render: 'static' }
   | { path: '/part4/paper-readings'; render: 'static' }
   | { path: '/part4/performance-playbook'; render: 'static' }
+  | { path: '/part4/post-training-inference-convergence-deep-dive'; render: 'static' }
   | { path: '/part4/reproduction-lab'; render: 'static' }
   | { path: '/part4/serving-frameworks'; render: 'static' }
+  | { path: '/part4/thousand-gpu-heterogeneous-operations-deep-dive'; render: 'static' }
   | { path: '/part4/trends-2026'; render: 'static' }
   | { path: '/part4/vllm-production-deploy'; render: 'static' }
   | { path: '/part5/ai-gateway'; render: 'static' }
@@ -243,8 +249,12 @@ type Page =
   | { path: '/part5/multi-tenant-context'; render: 'static' }
   | { path: '/part5/multi-tenant'; render: 'static' }
   | { path: '/part5/observability'; render: 'static' }
+  | { path: '/part5/production-operations-manual-deep-dive'; render: 'static' }
   | { path: '/part5/resource-management'; render: 'static' }
   | { path: '/part5/vllm-deploy-debug'; render: 'static' }
+  | { path: '/part6/hardware-rsi-deep-dive'; render: 'static' }
+  | { path: '/part6'; render: 'static' }
+  | { path: '/part6/rsi-iteration-automation'; render: 'static' }
   | { path: '/reference/connector-api'; render: 'static' }
   | { path: '/reference/engine-config-dictionary'; render: 'static' }
   | { path: '/reference'; render: 'static' }

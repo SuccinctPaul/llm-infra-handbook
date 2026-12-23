@@ -112,7 +112,7 @@ HBM = 权重 + KV + 激活峰值 + workspace + 框架开销
 
 ### 5. FlashAttention：不物化 n×n 矩阵
 
-标准注意力会显式计算 `S = QK^T`、`P = softmax(S)`、`O = PV`，把 `n×n` 矩阵写回 HBM。序列一长，HBM 读写成为瓶颈，显存也被 `n²` 吃掉。
+朴素的标准注意力实现会显式计算 `S = QK^T`、`P = softmax(S)`、`O = PV`，并把 `n×n` 的中间矩阵写回 HBM。序列一长，HBM 读写成为瓶颈，显存也被 `n²` 吃掉；具体实现也可以通过融合或重计算减少物化。
 
 FlashAttention 的做法是**分块 + 在线 softmax**：把 Q/K/V 切成能放进 SRAM 的 tile，逐块计算局部注意力，用 running max/sum 增量更新 softmax，最后得到与标准注意力**数学等价**的结果（浮点归约顺序不同，数值可能有微小差异），但从不把完整 `n×n` 矩阵写到 HBM。
 
